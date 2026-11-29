@@ -22,4 +22,6 @@ type ArbBinaryOrderRepo interface {
 	HasNonTerminalByMapKey(ctx context.Context, mapKey string) (bool, error)
 	// ListNonTerminalMapKeys 所有仍有未终态订单的 map_key（reconcile 刷入内存，WS 热路径只读内存）。
 	ListNonTerminalMapKeys(ctx context.Context) ([]string, error)
+	ListArbOppIDsPendingNotify(ctx context.Context, limit int) ([]uint, error)
+	MarkNotifySentByArbOppID(ctx context.Context, arbOppID uint) error
 }

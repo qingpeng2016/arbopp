@@ -174,6 +174,36 @@ func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, mapKey 
 	return n > 0, nil
 }
 
+func (r *ArbBinaryOrderImpl) ListArbOppIDsPendingNotify(ctx context.Context, limit int) ([]uint, error) {
+	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("DISTINCT arb_opp_id").
+		Where("notify_sent = 0").
+		Where("arb_opp_id > 0").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM orders o2
+			WHERE o2.arb_opp_id = orders.arb_opp_id
+			  AND UPPER(TRIM(o2.status)) NOT IN ?
+		)`, orderTerminalStatuses).
+		Order("arb_opp_id asc")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var ids []uint
+	if err := q.Pluck("arb_opp_id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppID(ctx context.Context, arbOppID uint) error {
+	if arbOppID == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("arb_opp_id = ?", arbOppID).
+		Update("notify_sent", 1).Error
+}
+
 func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]string, error) {
 	var keys []string
 	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).

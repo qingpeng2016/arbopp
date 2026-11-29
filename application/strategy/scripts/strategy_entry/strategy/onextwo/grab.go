@@ -210,12 +210,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	if saved {
 		go NotifyGrab(ctx, mapKey, bestHit)
 	}
-	if ordered {
-		go NotifyOrderResult(ctx, mapKey, GrabHit{
-			Pick: tradePick, Limits: lim, DryRun: false, Fills: fills, FillErrs: fillErrs, Sends: sends,
-			Legs: r.snapTripleLegs(tradePick),
-		})
-	}
 }
 
 func sameTriple(a, b TriplePick) bool {

@@ -274,14 +274,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	if saved {
 		go NotifyGrab(ctx, mapKey, bestHit)
 	}
-	if ordered {
-		go NotifyOrderResult(ctx, mapKey, GrabHit{
-			Pick: tradePick, MaxCost: lim.MaxCost, FillShareMismatchPct: lim.FillShareMismatchPct,
-			YesFill: yesFill, NoFill: noFill, YesErr: yesErr, NoErr: noErr,
-			YesSend: yesRes, NoSend: noRes, DryRun: false,
-			Leg1: r.mustSnap(tradePick).l1, Leg2: r.mustSnap(tradePick).l2,
-		})
-	}
 }
 
 type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }

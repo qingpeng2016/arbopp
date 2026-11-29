@@ -29,24 +29,27 @@ var terminalStatuses = map[string]struct{}{
 // Sync 按 orders.platform_order_id 回查各平台成交，补全 trade_qty / trade_price / trade_amount / status / fee；
 // 同一 arb_opp_id 全部终态后回写 arb_binary_opportunity.arb_profit_amount。
 type Sync struct {
-	orderRepo   persistentrepo.ArbBinaryOrderRepo
-	oppRepo     persistentrepo.ArbBinaryOpportunityRepo
-	accountRepo persistentrepo.AccountRepo
-	poly        httprepo.PolymarketRepo
-	predict     httprepo.PredictRepo
-	sxbet       httprepo.SxbetRepo
+	orderRepo     persistentrepo.ArbBinaryOrderRepo
+	oppRepo       persistentrepo.ArbBinaryOpportunityRepo
+	accountRepo   persistentrepo.AccountRepo
+	thresholdRepo persistentrepo.ConfigStrategyThresholdRepo
+	poly          httprepo.PolymarketRepo
+	predict       httprepo.PredictRepo
+	sxbet         httprepo.SxbetRepo
 }
 
 func NewSync(
 	orderRepo persistentrepo.ArbBinaryOrderRepo,
 	oppRepo persistentrepo.ArbBinaryOpportunityRepo,
 	accountRepo persistentrepo.AccountRepo,
+	thresholdRepo persistentrepo.ConfigStrategyThresholdRepo,
 	poly httprepo.PolymarketRepo,
 	predict httprepo.PredictRepo,
 	sxbet httprepo.SxbetRepo,
 ) *Sync {
 	return &Sync{
 		orderRepo: orderRepo, oppRepo: oppRepo, accountRepo: accountRepo,
+		thresholdRepo: thresholdRepo,
 		poly: poly, predict: predict, sxbet: sxbet,
 	}
 }
@@ -160,8 +163,10 @@ func (s *Sync) Run(ctx context.Context) {
 			profitN++
 		}
 	}
+	notifyN := s.notifyPendingOrderResults(ctx)
 	logger.InfoZ(ctx, "order_fill_sync-done",
 		zap.Int("ok", okN), zap.Int("err", errN), zap.Int("skip", skipN), zap.Int("profit", profitN),
+		zap.Int("notify", notifyN),
 		zap.Int("batch", len(list)), zap.Duration("elapsed", time.Since(start)))
 }
 

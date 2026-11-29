@@ -76,55 +76,6 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	})
 }
 
-// NotifyOrderResult 下单结果专用通知（order_webhook_url）。
-// 各平台成交份额 (max-min)/max ≤ FillShareMismatchPct → 套利成功；否则未套利成功。
-func NotifyOrderResult(ctx context.Context, mapKey string, hit GrabHit) {
-	a, b := hit.Pick.Yes, hit.Pick.No
-	aPx, bPx := SidePx(a.Side, hit.Pick.YesBuyYes), SidePx(b.Side, hit.Pick.NoBuyYes)
-	errA, errB := "", ""
-	if hit.YesErr != nil {
-		errA = hit.YesErr.Error()
-	}
-	if hit.NoErr != nil {
-		errB = hit.NoErr.Error()
-	}
-	fields := []notification.FieldPair{
-		{Key: "map_key", Value: mapKey},
-		{Key: "side_a", Value: sideLabel(a.Platform, hit.Pick.YesBuyYes)},
-		{Key: "side_b", Value: sideLabel(b.Platform, hit.Pick.NoBuyYes)},
-		{Key: "limit_a", Value: strconv.FormatFloat(aPx, 'f', -1, 64)},
-		{Key: "limit_b", Value: strconv.FormatFloat(bPx, 'f', -1, 64)},
-		{Key: "order_qty", Value: strconv.FormatFloat(hit.Pick.Qty, 'f', -1, 64)},
-		{Key: "fill_a", Value: strconv.FormatFloat(hit.YesFill, 'f', -1, 64)},
-		{Key: "fill_b", Value: strconv.FormatFloat(hit.NoFill, 'f', -1, 64)},
-		{Key: "err_a", Value: errA},
-		{Key: "err_b", Value: errB},
-	}
-	matched, ok := FillsAligned([]float64{hit.YesFill, hit.NoFill}, hit.FillShareMismatchPct)
-	title := "strategy_entry 下单结果：未套利成功"
-	if ok {
-		costSum := aPx*hit.YesFill + bPx*hit.NoFill
-		profit := matched - costSum
-		title = "strategy_entry 下单结果：套利成功"
-		fields = append(fields,
-			notification.FieldPair{Key: "matched_qty", Value: strconv.FormatFloat(matched, 'f', -1, 64)},
-			notification.FieldPair{Key: "cost_sum", Value: strconv.FormatFloat(costSum, 'f', -1, 64)},
-			notification.FieldPair{Key: "arb_profit", Value: strconv.FormatFloat(profit, 'f', -1, 64)},
-		)
-	} else {
-		// 下单瞬间尚无 trade_price 回补：trade_amount ≈ limit*fill
-		est := EstProfitMaxQtyMinusCost(
-			[]float64{hit.YesFill, hit.NoFill},
-			[]float64{aPx * hit.YesFill, bPx * hit.NoFill},
-			[]float64{hit.YesSend.Fee, hit.NoSend.Fee},
-		)
-		fields = append(fields,
-			notification.FieldPair{Key: "note", Value: "各平台成交份额差异超出容忍或未成交，未形成完整套利"},
-			notification.FieldPair{Key: "预计利润", Value: strconv.FormatFloat(est, 'f', -1, 64)},
-		)
-	}
-	_ = notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields)
-}
 
 // EstProfitMaxQtyMinusCost 预计利润 = max(trade_qty) - Σtrade_amount - Σfee。
 func EstProfitMaxQtyMinusCost(tradeQtys, tradeAmounts, fees []float64) float64 {
