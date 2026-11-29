@@ -4,6 +4,7 @@
 cp .deploy.env.example .deploy.env
 # 爱尔兰 POLY + 东京 PRED：NODE_*_HOST=公网 SSH；NODE_*_SSH_KEY=各区域 pem
 chmod +x deploy-service.sh deploy-backend.sh
+./deploy-service.sh v2 deploy ALL
 ./deploy-service.sh v2 deploy POLY
 ./deploy-service.sh v2 deploy PRED
 ```
@@ -14,12 +15,23 @@ chmod +x deploy-service.sh deploy-backend.sh
 ./deploy-service.sh <分支> [deploy|restart|stop|status] [POLY|PRED|SXBET|ALL]
 ```
 
-| 第三参 | SSH 目标 | 远端启动 |
-|--------|----------|----------|
-| `POLY` | `NODE_POLY_HOST` | `--node=POLY` |
-| `PRED` | `NODE_PRED_HOST` | `--node=PRED` |
-| `SXBET` | `NODE_SXBET_HOST` | `--node=SXBET` |
-| 省略 / `ALL` | `SSH_HOST` | `--node=ALL`（默认） |
+| 第三参 | SSH 目标 | 远端启动 | 业务 YAML |
+|--------|----------|----------|-----------|
+| `ALL` | `NODE_ALL_HOST`（或 `SSH_HOST`） | `--node=ALL` | `conf/test.conf.yaml`（git 或上传） |
+| `POLY` | `NODE_POLY_HOST` | `--node=POLY` | 服务器上 `test.poly.conf.yaml` → `test.conf.yaml` |
+| `PRED` | `NODE_PRED_HOST` | `--node=PRED` | 服务器上 `test.pred.conf.yaml` → `test.conf.yaml` |
+| `SXBET` | `NODE_SXBET_HOST` | `--node=SXBET` | 同 ALL |
+| 省略节点 | 同 `ALL` | `--node=ALL` | 同 `ALL` |
+
+单机 ALL 示例（`ubuntu@54.170.28.253`，密钥 `~/.ssh/id_rsa`）：
+
+```bash
+# .deploy.env: NODE_ALL_HOST=54.170.28.253 NODE_ALL_SSH_KEY=~/.ssh/id_rsa
+DEPLOY_UPLOAD_CONF=1 ./deploy-service.sh v2 deploy ALL   # 上传本机 conf/test.conf.yaml
+./deploy-service.sh v2 deploy ALL                        # 仅用 git 里 conf/test.conf.yaml
+# 远端: go run main.go --run_conf=test --run_bot=true --node=ALL
+# 等价 SSH: ssh -i ~/.ssh/id_rsa ubuntu@54.170.28.253
+```
 
 - 爱尔兰 Poly + 东京 Predict（**relay 私网**）：`docs/sql/node_route_install_2node_ie_jp_private.sql`
 - 公网联调 POLY + SXBET：`docs/sql/node_route_install_2node_public_test.sql`
@@ -39,7 +51,7 @@ chmod +x deploy-service.sh deploy-backend.sh
 ./deploy-service.sh v2 restart POLY
 ```
 
-SSH：默认 `SSH_KEY`；指定 `POLY|PRED|SXBET` 时用对应 `NODE_*_SSH_KEY`（可覆盖 `SSH_KEY`）。未配置密钥则用 `SSH_PASS` + `sshpass`/`expect`。
+SSH：指定节点时用对应 `NODE_*_SSH_KEY`（`ALL` 用 `NODE_ALL_SSH_KEY`）；未设则回退 `SSH_KEY`。未配置密钥则用 `SSH_PASS` + `sshpass`/`expect`。
 
 服务器执行：`go run main.go --run_conf=test --run_bot=true --node=POLY`（由第三参决定）。
 

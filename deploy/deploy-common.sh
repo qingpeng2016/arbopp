@@ -9,7 +9,11 @@ deploy_apply_node_host() {
   case "$raw" in
     ""|ALL)
       RUN_NODE="ALL"
-      : "${SSH_HOST:?请在 .deploy.env 设置 SSH_HOST，或指定节点 POLY/PRED/SXBET}"
+      if [[ -n "${NODE_ALL_HOST:-}" ]]; then
+        SSH_HOST="$NODE_ALL_HOST"
+      else
+        : "${SSH_HOST:?请在 .deploy.env 设置 NODE_ALL_HOST 或 SSH_HOST}"
+      fi
       ;;
     POLY)
       RUN_NODE="POLY"
@@ -47,6 +51,7 @@ deploy_apply_node_host() {
 deploy_resolve_node_ssh_key() {
   local node_key=""
   case "${RUN_NODE:-ALL}" in
+    ALL) node_key="${NODE_ALL_SSH_KEY:-}" ;;
     POLY) node_key="${NODE_POLY_SSH_KEY:-}" ;;
     PRED) node_key="${NODE_PRED_SSH_KEY:-}" ;;
     SXBET|SX) node_key="${NODE_SXBET_SSH_KEY:-}" ;;
@@ -137,6 +142,8 @@ deploy_common_init() {
   REMOTE_SUDO="${REMOTE_SUDO:-0}"
 
   # 分布式：SSH 用公网 IP；可选每节点独立 pem（NODE_*_SSH_KEY）
+  NODE_ALL_HOST="${NODE_ALL_HOST:-}"
+  NODE_ALL_SSH_KEY="${NODE_ALL_SSH_KEY:-}"
   NODE_POLY_HOST="${NODE_POLY_HOST:-}"
   NODE_POLY_SSH_KEY="${NODE_POLY_SSH_KEY:-}"
   NODE_PRED_HOST="${NODE_PRED_HOST:-}"
@@ -150,8 +157,12 @@ deploy_common_init() {
   if [[ -n "$DEPLOY_NODE" ]]; then
     deploy_apply_node_host "$DEPLOY_NODE"
   else
-    : "${SSH_HOST:?请在 .deploy.env 设置 SSH_HOST，或 deploy 第三参指定 POLY/PRED/SXBET}"
     RUN_NODE="ALL"
+    if [[ -n "${NODE_ALL_HOST:-}" ]]; then
+      SSH_HOST="$NODE_ALL_HOST"
+    else
+      : "${SSH_HOST:?请在 .deploy.env 设置 NODE_ALL_HOST 或 SSH_HOST，或 deploy 第三参指定 POLY/PRED/SXBET}"
+    fi
   fi
   deploy_resolve_node_ssh_key
   deploy_build_ssh_scp_opts
