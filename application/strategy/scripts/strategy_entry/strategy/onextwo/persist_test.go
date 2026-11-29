@@ -85,7 +85,9 @@ func TestSaveGrabHitPersistsTripleLegPlatforms(t *testing.T) {
 	}
 	t.Run("live", func(t *testing.T) {
 		repo := &captureOpportunityRepo{}
-		SaveGrabHit(t.Context(), persistDeps{opp: repo}, "test-map", hit)
+		liveHit := hit
+		liveHit.DryRun = false
+		SaveGrabHit(t.Context(), persistDeps{opp: repo}, "test-map", liveHit)
 		if len(repo.rows) != 1 {
 			t.Fatalf("saved %d opportunities, want 1", len(repo.rows))
 		}

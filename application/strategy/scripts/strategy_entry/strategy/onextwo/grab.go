@@ -150,13 +150,9 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
 	r.recent.Prune(all[0].At)
-	var bestHit GrabHit
-	var saved bool
+	var tradeHit GrabHit
+	var haveTrade bool
 	for _, p := range all {
-		key := watchgroup.HitKey{
-			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
-			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty,
-		}
 		isTrade := ordered && sameTriple(p, tradePick)
 		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true}
 		canAll := true
@@ -208,20 +204,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			hit.SkipOrderReason = "not_selected_for_order"
 			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{"skip_order_reason": hit.SkipOrderReason})
 		}
-		if hit.DryRun {
-			if r.recent[key].IsZero() {
-				r.recent[key] = p.At
-				SaveGrabHitAsync(deps, mapKey, hit)
-			}
-		} else {
-			SaveGrabHitAsync(deps, mapKey, hit)
-		}
-		if !saved || p.Per < bestHit.Pick.Per {
-			bestHit, saved = hit, true
+		if isTrade {
+			tradeHit, haveTrade = hit, true
 		}
 	}
-	if saved {
-		go NotifyGrab(ctx, mapKey, bestHit)
+	if haveTrade {
+		SaveGrabHitAsync(deps, mapKey, tradeHit)
+		go NotifyGrab(ctx, mapKey, tradeHit)
 	}
 }
 

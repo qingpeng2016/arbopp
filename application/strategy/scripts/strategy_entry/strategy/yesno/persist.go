@@ -55,13 +55,6 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	}
 	title := "strategy_entry 跨所下单"
 	mode := "live"
-	if hit.DryRun {
-		title = "strategy_entry 套利命中（未发单）"
-		mode = "dry_run"
-		if hit.SkipOrderReason != "" {
-			mode = hit.SkipOrderReason
-		}
-	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, []notification.FieldPair{
 		{Key: "mode", Value: mode},
 		{Key: "map_key", Value: mapKey},
@@ -177,8 +170,11 @@ func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, o
 	return row.ID, nil
 }
 
-// SaveGrabHitAsync Fire 后异步落库，不占用 WS→下单热路径。
+// SaveGrabHitAsync Fire 后异步落库，不占用 WS→下单热路径（未发单不写机会表）。
 func SaveGrabHitAsync(d PersistGrab, mapKey string, hit GrabHit) {
+	if hit.DryRun {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -299,6 +295,9 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	if d.BacktestTaskID > 0 && d.BacktestOppRepo != nil {
 		return saveBacktestGrabHit(ctx, d, mapKey, hit)
+	}
+	if hit.DryRun {
+		return false
 	}
 	if d.OppRepo == nil {
 		return false

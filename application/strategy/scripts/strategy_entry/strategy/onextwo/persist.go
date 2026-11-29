@@ -62,13 +62,6 @@ func (r *Runner) persistDeps() persistDeps {
 func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	title := "strategy_entry 跨所下单"
 	mode := "live"
-	if hit.DryRun {
-		title = "strategy_entry 套利命中（未发单）"
-		mode = "dry_run"
-		if hit.SkipOrderReason != "" {
-			mode = hit.SkipOrderReason
-		}
-	}
 	pick := hit.Pick
 	tripleSide := "NO"
 	if pick.BuyYes {
@@ -94,6 +87,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 
 
 func SaveGrabHitAsync(d persistDeps, mapKey string, hit GrabHit) {
+	if hit.DryRun {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -107,6 +103,9 @@ func SaveGrabHitAsync(d persistDeps, mapKey string, hit GrabHit) {
 func SaveGrabHit(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bool {
 	if d.task > 0 && d.btOpp != nil {
 		return saveBacktest(ctx, d, mapKey, hit)
+	}
+	if hit.DryRun {
+		return false
 	}
 	if d.opp == nil {
 		return false
