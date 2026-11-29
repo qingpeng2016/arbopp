@@ -7,12 +7,25 @@ import (
 	"sync"
 )
 
-var db *gorm.DB
-var once sync.Once
+var (
+	dbMaster *gorm.DB
+	dbLocal  *gorm.DB
+	onceM    sync.Once
+	onceL    sync.Once
+)
 
+// GetDBClient 业务主库（market、strategy、orders、node_config 等）。
 func GetDBClient() *gorm.DB {
-	once.Do(func() {
-		db = mysqlclient.NewDB(conf.GetMysqlMasterConf(), conf.GetMysqlReplicaConf())
+	onceM.Do(func() {
+		dbMaster = mysqlclient.NewDB(ResolveMysqlMaster(), conf.GetMysqlReplicaConf())
 	})
-	return db
+	return dbMaster
+}
+
+// GetDBLocalClient 本机库（默认 bot_schedule_config）；未配 db_local 时与主库相同。
+func GetDBLocalClient() *gorm.DB {
+	onceL.Do(func() {
+		dbLocal = mysqlclient.NewDB(conf.GetMysqlLocalConf(), nil)
+	})
+	return dbLocal
 }

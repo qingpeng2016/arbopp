@@ -10,8 +10,10 @@ type NodeConfig struct {
 	NodeName       string    `gorm:"column:node_name"`
 	Region         string    `gorm:"column:region"`
 	VpcCidr        string    `gorm:"column:vpc_cidr"`
-	RelayListen    string    `gorm:"column:relay_listen"`
-	PeerIP         string    `gorm:"column:peer_ip"`
+	RelayListen      string    `gorm:"column:relay_listen"`
+	PeerIP           string    `gorm:"column:peer_ip"`
+	SharedMysqlHost  string    `gorm:"column:shared_mysql_host"`
+	IsMysqlPrimary   int       `gorm:"column:is_mysql_primary"`
 	RunConf        string    `gorm:"column:run_conf"`
 	Description    string    `gorm:"column:description"`
 	IsEnabled      int       `gorm:"column:is_enabled"`

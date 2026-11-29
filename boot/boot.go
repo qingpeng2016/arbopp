@@ -22,6 +22,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/interfaces/rest"
 
@@ -63,6 +64,9 @@ func BuildContainer() *dig.Container {
 	})
 	_ = c.Provide(wsbookqueue.New)
 	_ = c.Provide(NewDBClient)
+	_ = c.Provide(func() repository.BotScheduleConfigRepo {
+		return mysql.NewBotScheduleConfigImpl(mysql.GetDBLocalClient())
+	})
 	_ = c.Provide(mysql.NewPlatformImpl)
 	_ = c.Provide(mysql.NewAccountImpl)
 	_ = c.Provide(mysql.NewConfigStrategyThresholdImpl)
@@ -70,7 +74,6 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(mysql.NewConfigStrategyImpl)
 	_ = c.Provide(mysql.NewStatKVImpl)
 	_ = c.Provide(mysql.NewConfigMarketCategoryImpl)
-	_ = c.Provide(mysql.NewBotScheduleConfigImpl)
 	_ = c.Provide(mysql.NewMarketImpl)
 	_ = c.Provide(mysql.NewMarketOutcomeImpl)
 	_ = c.Provide(mysql.NewOrderBookImpl)

@@ -25,6 +25,7 @@ func Get_RUN_CONF() string {
 type Config struct {
 	ServerConf       *Server       `mapstructure:"server"`
 	MysqlMasterConf  *Mysql        `mapstructure:"db"`
+	MysqlLocalConf   *Mysql        `mapstructure:"db_local"`
 	RedisConf        *Redis        `mapstructure:"redis"`
 	NotificationConf *Notification `mapstructure:"notification"`
 }
@@ -49,6 +50,8 @@ type Mysql struct {
 	MaxIdleConn int    `mapstructure:"max_idle_conn"`
 	MaxOpenConn int    `mapstructure:"max_open_conn"`
 	LogMode     bool   `mapstructure:"log_mode"`
+	// BootstrapHost host=auto 时先连此地址读 node_config（通常为 is_mysql_primary 节点内网 IP）
+	BootstrapHost string `mapstructure:"bootstrap_host"`
 }
 
 // Redis config
@@ -166,6 +169,17 @@ func GetMysqlReplicaConf() *Mysql {
 		return nil
 	}
 	return GlobalConf.MysqlMasterConf
+}
+
+// GetMysqlLocalConf 本机库（bot_schedule_config）；未配置则回退业务 db（单机开发）。
+func GetMysqlLocalConf() *Mysql {
+	if GlobalConf == nil {
+		return nil
+	}
+	if GlobalConf.MysqlLocalConf != nil {
+		return GlobalConf.MysqlLocalConf
+	}
+	return GetMysqlMasterConf()
 }
 
 func GetRedisConf() *Redis {

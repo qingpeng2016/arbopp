@@ -34,6 +34,7 @@ func main() {
 		{"orders.notify_sent", ensureOrdersNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
+		{"node_config.shared_mysql", ensureNodeConfigSharedMysql},
 	}
 
 	for _, s := range steps {
@@ -429,6 +430,25 @@ func ensureOrdersIsSim(db *gorm.DB) error {
 WHERE is_sim = 0 AND (platform_order_id LIKE 'sim-%' OR client_order_id LIKE 'sim-%')`).Error
 	if !hasIndex(db, "orders", "idx_orders_is_sim") {
 		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_is_sim (is_sim, sent_at)`).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureNodeConfigSharedMysql(db *gorm.DB) error {
+	if !hasTable(db, "node_config") {
+		return nil
+	}
+	if !hasColumn(db, "node_config", "shared_mysql_host") {
+		if err := db.Exec(`ALTER TABLE node_config
+  ADD COLUMN shared_mysql_host varchar(64) NOT NULL DEFAULT '' COMMENT '业务 MySQL 内网 host' AFTER peer_ip`).Error; err != nil {
+			return err
+		}
+	}
+	if !hasColumn(db, "node_config", "is_mysql_primary") {
+		if err := db.Exec(`ALTER TABLE node_config
+  ADD COLUMN is_mysql_primary tinyint(1) NOT NULL DEFAULT 0 COMMENT '1=本机承载主库 MySQL' AFTER shared_mysql_host`).Error; err != nil {
 			return err
 		}
 	}
