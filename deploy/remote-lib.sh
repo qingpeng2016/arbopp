@@ -15,6 +15,13 @@ git_prepare_for_pull() {
   if [[ "${clean_bin}" == "1" ]]; then
     git clean -fd bin/ 2>/dev/null || true
   fi
+  # 曾 scp/上传的节点 conf 未入库时，pull 入库同名文件会失败
+  for f in conf/test.poly.conf.yaml conf/test.pred.conf.yaml; do
+    if [[ -f "${APP_DIR}/${f}" ]] && ! git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+      echo ">>> [服务器] 移除未跟踪 ${f}（将由 git pull 覆盖）"
+      rm -f "${APP_DIR}/${f}"
+    fi
+  done
 }
 
 git_fetch_with_timeout() {
