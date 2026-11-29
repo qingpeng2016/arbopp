@@ -24,7 +24,7 @@ type Ops struct {
 	MapKeyHasOpenOrders func(mapKey string) bool
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
-	// TryConsumeOrderSlot 实盘 Fire 前占坑；false=已达 max_order_count，只写机会表。
+	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
 	TryConsumeOrderSlot func() bool
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。
 	OrderCountSnapshot func() (placed, max int64)

@@ -62,7 +62,7 @@ type Entry struct {
 	openOrderKeysBox atomic.Value
 	// warnKalshiKey 没有 Kalshi 签名账户时只打一次日志。
 	warnKalshiKey atomic.Bool
-	// orderCount 本进程已发起的实盘下单次数（Fire 前 CAS 占坑；上限来自 Params.MaxOrderCount）。
+	// orderCount 本进程实盘 Fire 占坑次数（模拟盘不占坑、不计数）。
 	orderCount       atomic.Int64
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
@@ -212,9 +212,13 @@ func (e *Entry) OrderCount() int64 {
 
 // TryConsumeOrderSlot 下单前占一次名额：已达 MaxOrderCount 则 false（只写机会表）。
 // MaxOrderCount≤0 表示不限制，仍递增计数。热路径不读库。
+// 模拟盘不占配额、不因上限挡 Fire（仍走 SimulateSend / HEDGE / 落库 is_sim=1）。
 func (e *Entry) TryConsumeOrderSlot() bool {
 	if e == nil {
 		return false
+	}
+	if e.Params().SimOrdersEnabled {
+		return true
 	}
 	max := e.Params().MaxOrderCount
 	if max <= 0 {
