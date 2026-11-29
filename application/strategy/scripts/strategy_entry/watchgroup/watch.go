@@ -42,8 +42,10 @@ type Ops struct {
 	BookAgeMs func(platform string) int64
 	// AwaitFireArbOppID Fire 窗口内等待异步占位完成的 opportunity.id（仅 opp 表 Save 用；orders 只写 arb_opp_no）。
 	AwaitFireArbOppID func(maxWait time.Duration) uint
-	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type（跨腿 HEDGE 关联用）。
-	WithFireArbID func(arbID, strategyType string, fn func())
+	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type；triggerUnixMs=本次 WS 触发毫秒时间戳。
+	WithFireArbID func(arbID, strategyType string, triggerUnixMs int64, fn func())
+	// FireTimeListJSON Fire 窗口结束后的 orders.time_list JSON（发起方多平台 key）。
+	FireTimeListJSON func() string
 	// SimOrdersEnabled 当前是否模拟下单（写 orders.is_sim）。
 	SimOrdersEnabled func() bool
 	OppRepo               func() persistentrepo.ArbBinaryOpportunityRepo

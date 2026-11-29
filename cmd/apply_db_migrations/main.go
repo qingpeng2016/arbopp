@@ -33,6 +33,7 @@ func main() {
 		{"orders.is_sim", ensureOrdersIsSim},
 		{"orders.node", ensureOrdersNode},
 		{"orders.arb_opp_no", ensureOrdersArbOppNo},
+		{"orders.time_list", ensureOrdersTimeList},
 		{"orders.notify_sent", ensureOrdersNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
@@ -490,6 +491,21 @@ func ensureNodeConfigDropSharedMysql(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensureOrdersTimeList(db *gorm.DB) error {
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	if hasColumn(db, "orders", "time_list") {
+		return nil
+	}
+	after := "arb_opp_no"
+	if !hasColumn(db, "orders", "arb_opp_no") {
+		after = "strategy_type"
+	}
+	return db.Exec(`ALTER TABLE orders
+  ADD COLUMN time_list text NULL COMMENT 'ordertimelist.TimeList JSON' AFTER ` + after).Error
 }
 
 func ensureOrdersArbOppNo(db *gorm.DB) error {

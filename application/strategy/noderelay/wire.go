@@ -55,6 +55,8 @@ type HedgeCmd struct {
 	ClientOrderID           string  `json:"client_order_id,omitempty"`
 	// InitiatorArbOppID 发起方 Fire 前写入共享库的 arb_binary_opportunity.id；对端 RELAY_IN 复用。
 	InitiatorArbOppID uint `json:"initiator_arb_opp_id,omitempty"`
+	// HedgeRecvUnixMs 对端 TCP 收到 HEDGE 帧的本地毫秒时间戳（落库 time_list.trigger_ms）。
+	HedgeRecvUnixMs int64 `json:"hedge_recv_unix_ms,omitempty"`
 }
 
 // HedgeAck 历史帧类型；执单结果只写共享库 orders，不再经 TCP 回传。

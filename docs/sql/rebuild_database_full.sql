@@ -325,6 +325,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `backtest_task_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '0=实盘',
   `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO',
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'arb_binary_opportunity.arb_opp_no',
+  `time_list` text NULL COMMENT 'ordertimelist.TimeList JSON',
   `map_key` varchar(192) NOT NULL,
   `side_no` tinyint unsigned NOT NULL COMMENT '组合腿序号 1..3',
   `platform` varchar(32) NOT NULL,

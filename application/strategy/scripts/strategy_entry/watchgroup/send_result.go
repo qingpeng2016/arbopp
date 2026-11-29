@@ -1,5 +1,12 @@
 package watchgroup
 
+// LegTiming 单腿耗时（毫秒 Unix）；合并进 orders.time_list。
+type LegTiming struct {
+	PreAPIMS   int64
+	ExchangeMS int64
+	KnownMS    int64
+}
+
 // SendResult 单腿发单回报（fill 已折成策略净兑付口径）。
 type SendResult struct {
 	Fill            float64
@@ -7,4 +14,5 @@ type SendResult struct {
 	ClientOrderID   string
 	Fee             float64 // 结算币手续费；下单瞬间常为 0，由 sync_order_fills 回补
 	RoutedPeer      bool    // 对端节点代发单（HEDGE），本进程无直连平台回报
+	Timing          LegTiming
 }

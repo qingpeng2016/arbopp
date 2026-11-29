@@ -30,7 +30,7 @@ func TestSaveInboundHedgeReusesInitiatorArbOppID(t *testing.T) {
 		BuyYes: true, Px: 0.5, Qty: 10, StrategyType: strategyTypeYesNo, SideNo: 1,
 	}
 	send := watchgroup.SendResult{Fill: 10, PlatformOrderID: "sim-x", ClientOrderID: "PRED-arb-test|t1"}
-	if err := saveInboundHedge(t.Context(), d, "mk", cmd, send, nil); err != nil {
+	if err := saveInboundHedge(t.Context(), d, "mk", cmd, send, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(opp.rows) != 0 {
@@ -56,7 +56,7 @@ func TestSaveInboundHedgeResolvesByArbID(t *testing.T) {
 		BuyYes: true, Px: 0.5, Qty: 10, StrategyType: strategyTypeYesNo, SideNo: 1,
 	}
 	send := watchgroup.SendResult{Fill: 10, PlatformOrderID: "sim-x"}
-	if err := saveInboundHedge(t.Context(), d, "mk", cmd, send, nil); err != nil {
+	if err := saveInboundHedge(t.Context(), d, "mk", cmd, send, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(opp.rows) != 1 {

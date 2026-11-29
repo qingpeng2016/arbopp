@@ -48,6 +48,8 @@ type GrabHit struct {
 	ReservedOppID uint
 	// ArbOppNo Fire 前内存单号（与 arb_id 同值）；跨节点 orders 主关联键。
 	ArbOppNo string
+	// TimeListJSON orders.time_list（发起方 Fire 全腿时间线）。
+	TimeListJSON string
 }
 
 // TryPickForOutcome 盘口更新后试算最优组合（回测扫描等只读路径，不落库）。
@@ -177,8 +179,12 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			fireFn := func() {
 				yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 			}
+			triggerMs := start.UnixMilli()
+			if triggerMs <= 0 {
+				triggerMs = time.Now().UnixMilli()
+			}
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
 			} else {
 				fireFn()
 			}
@@ -213,6 +219,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		if isTradeLeg {
 			hit.DryRun = false
 			hit.ArbOppNo = arbID
+			if r.w.Ops.FireTimeListJSON != nil {
+				hit.TimeListJSON = r.w.Ops.FireTimeListJSON()
+			}
 			hit.YesFill, hit.NoFill, hit.YesErr, hit.NoErr = yesFill, noFill, yesErr, noErr
 			hit.YesSend, hit.NoSend = yesRes, noRes
 			hit.SkipOrderReason = ""

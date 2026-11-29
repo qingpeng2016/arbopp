@@ -19,8 +19,9 @@ type GrabHit struct {
 	Fills           [3]float64
 	FillErrs        [3]error
 	Sends           [3]watchgroup.SendResult
-	ReservedOppID uint
-	ArbOppNo      string
+	ReservedOppID  uint
+	ArbOppNo       string
+	TimeListJSON   string
 }
 
 func (r *Runner) grabOne(outcomeID uint, platform string, start time.Time) {
@@ -128,8 +129,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				strategyType = StrategyTypeNoTriple
 			}
 			fireFn := func() { fills, fillErrs, sends = fireTriple(r, tradePick) }
+			triggerMs := start.UnixMilli()
+			if triggerMs <= 0 {
+				triggerMs = time.Now().UnixMilli()
+			}
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyType, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyType, triggerMs, fireFn)
 			} else {
 				fireFn()
 			}
@@ -190,6 +195,9 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		} else if isTrade {
 			hit.DryRun = false
 			hit.ArbOppNo = arbID
+			if r.w.Ops.FireTimeListJSON != nil {
+				hit.TimeListJSON = r.w.Ops.FireTimeListJSON()
+			}
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
 			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)

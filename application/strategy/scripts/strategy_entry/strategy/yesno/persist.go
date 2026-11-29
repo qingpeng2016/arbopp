@@ -287,11 +287,11 @@ func SaveGrabHitAsync(d PersistGrab, mapKey string, hit GrabHit) {
 }
 
 // SaveInboundHedgeAsync 对端 TCP HEDGE 在本机 broker 成交后异步落库（单腿 + 关联 arb_id）。
-func SaveInboundHedgeAsync(d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error) {
+func SaveInboundHedgeAsync(d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error, timeListJSON string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := saveInboundHedge(ctx, d, mapKey, cmd, send, sendErr); err != nil {
+		if err := saveInboundHedge(ctx, d, mapKey, cmd, send, sendErr, timeListJSON); err != nil {
 			notification.SendErrorLog(ctx, "strategy_entry-SaveInboundHedgeFailed",
 				zap.String("map_key", mapKey),
 				zap.String("arb_id", cmd.ArbID),
@@ -300,7 +300,7 @@ func SaveInboundHedgeAsync(d PersistGrab, mapKey string, cmd noderelay.HedgeCmd,
 	}()
 }
 
-func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error) error {
+func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error, timeListJSON string) error {
 	if d.OppRepo == nil || d.OrderRepo == nil {
 		return nil
 	}
@@ -338,7 +338,7 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	}
 	legCID := relayOrderClientOrderID(cmd)
 	ord := &persistententity.ArbBinaryOrder{
-		StrategyType: strategyType, ArbOppNo: arbOppNo, MapKey: mapKey, SideNo: sideNo,
+		StrategyType: strategyType, ArbOppNo: arbOppNo, TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
 		PlatformMarketOutcomeID: pmo,
 		TokenID:                 tokenID,
@@ -432,7 +432,7 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	arbNo := arbOppNoForHit(hit)
 	if !hit.DryRun && d.OrderRepo != nil && arbNo != "" {
-		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, arbNo, now,
+		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, arbNo, hit.TimeListJSON, now,
 			a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend,
 			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
 		if len(orders) == 0 {
@@ -469,24 +469,24 @@ func backtestOrderForSide(strategyType string, backtestTaskID uint, mapKey strin
 }
 
 // OrderForSide 实盘组合腿（写 orders）。
-func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
-	return orderForSide(d, strategyType, backtestTaskID, mapKey, arbOppNo, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
+func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo, timeListJSON string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+	return orderForSide(d, strategyType, backtestTaskID, mapKey, arbOppNo, timeListJSON, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
 }
 
-func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo string, sentAt time.Time,
+func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo, timeListJSON string, sentAt time.Time,
 	a ExecSide, aYes bool, qty, aPx, aFill float64, aErr error, aSend watchgroup.SendResult,
 	b ExecSide, bYes bool, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
 	var out []*persistententity.ArbBinaryOrder
-	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
+	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
 		out = append(out, o)
 	}
-	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
+	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
 		out = append(out, o)
 	}
 	return out
 }
 
-func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo, timeListJSON string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
 	if send.RoutedPeer {
 		return nil
 	}
@@ -498,7 +498,7 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	tp, ta, tq := orderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
-		ArbOppNo: strings.TrimSpace(arbOppNo), MapKey: mapKey, SideNo: sideNo,
+		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
 		Platform: s.Platform, PlatformMarketOutcomeID: s.MarketID,
 		TokenID: sideToken(s.Platform, s.YesToken, s.NoToken, buyYes),
 		ClientOrderID: send.ClientOrderID, PlatformOrderID: send.PlatformOrderID,

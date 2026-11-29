@@ -251,7 +251,7 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		if !hit.Pick.BuyYes {
 			strat = StrategyTypeNoTriple
 		}
-		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit, live.SnapshotAt)
+		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit.TimeListJSON, hit, live.SnapshotAt)
 		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
 		} else if d.onOrdersWritten != nil {
@@ -332,7 +332,7 @@ func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPers
 	return
 }
 
-func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo string, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
+func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeListJSON string, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
 	pick := hit.Pick
 	out := make([]*persistententity.ArbBinaryOrder, 0, 3)
 	for i, leg := range pick.Legs {
@@ -346,7 +346,7 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo string
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
 			out = append(out, o)
 		}
 	}

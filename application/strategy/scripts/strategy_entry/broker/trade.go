@@ -54,6 +54,7 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 	if poly == nil || token == "" || qty <= 0 || !cred.OK {
 		return out, nil
 	}
+	preAPI := time.Now().UnixMilli()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	req := httpentity.PlaceOrderReq{
@@ -78,6 +79,8 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 		if oid := orderIDFromErrMsg(err.Error()); oid != "" {
 			out.PlatformOrderID = oid
 		}
+		known := time.Now().UnixMilli()
+		out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 		return out, err
 	}
 	out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
@@ -95,6 +98,8 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 		}
 	}
 	out.Fill = fill
+	known := time.Now().UnixMilli()
+	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 	return out, nil
 }
 
@@ -104,6 +109,7 @@ func SendKalshi(kalshi httprepo.KalshiRepo, cred KalshiCreds, oc *persistententi
 	if kalshi == nil || oc == nil || qty <= 0 || !cred.OK {
 		return out, nil
 	}
+	preAPI := time.Now().UnixMilli()
 	ticker := strings.TrimSpace(oc.PlatformMarketOutcomeID)
 	side := "bid"
 	px := price
@@ -134,6 +140,8 @@ func SendKalshi(kalshi httprepo.KalshiRepo, cred KalshiCreds, oc *persistententi
 		if err == nil {
 			err = errEmptyOrder
 		}
+		known := time.Now().UnixMilli()
+		out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 		return out, err
 	}
 	out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
@@ -141,6 +149,8 @@ func SendKalshi(kalshi httprepo.KalshiRepo, cred KalshiCreds, oc *persistententi
 		out.ClientOrderID = cid
 	}
 	out.Fill = book.ParseNum(resp.FillCountFp)
+	known := time.Now().UnixMilli()
+	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 	return out, nil
 }
 
@@ -162,6 +172,7 @@ func SendPredict(predict httprepo.PredictRepo, cred PredictCreds, oc *persistent
 	if !yes {
 		token = strings.TrimSpace(oc.NoTokenID)
 	}
+	preAPI := time.Now().UnixMilli()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	resp, err := predict.PlaceMarketOrder(ctx, cred.Account, httprepo.PredictMarketOrderReq{
@@ -179,6 +190,8 @@ func SendPredict(predict httprepo.PredictRepo, cred PredictCreds, oc *persistent
 		if err == nil {
 			err = errEmptyOrder
 		}
+		known := time.Now().UnixMilli()
+		out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known}
 		return out, err
 	}
 	// Predict 查单走 hash；成交以 GetOrderByHash.amountFilled 为准（受理≠成交）。
@@ -186,23 +199,25 @@ func SendPredict(predict httprepo.PredictRepo, cred PredictCreds, oc *persistent
 	if out.PlatformOrderID == "" {
 		out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
 	}
+	var exchangeMS int64
 	if out.PlatformOrderID != "" {
-		out.Fill = pollPredictFill(ctx, predict, cred.Account, out.PlatformOrderID, qty)
+		out.Fill, exchangeMS = pollPredictFill(ctx, predict, cred.Account, out.PlatformOrderID, qty)
 	}
+	known := time.Now().UnixMilli()
+	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: exchangeMS}
 	return out, nil
 }
 
 // pollPredictFill 下单后短轮询查单：FILLED/有 amountFilled 即返回；CANCELLED 等终态停。
-func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc httpentity.PredictAccount, orderHash string, qty float64) float64 {
+func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc httpentity.PredictAccount, orderHash string, qty float64) (fill float64, exchangeMS int64) {
 	if predict == nil || strings.TrimSpace(orderHash) == "" {
-		return 0
+		return 0, 0
 	}
-	var fill float64
 	for i := 0; i < 6; i++ {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
-				return fill
+				return fill, exchangeMS
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
@@ -215,18 +230,27 @@ func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc http
 			if qty > 0 && fill > qty {
 				fill = qty
 			}
+			if exchangeMS == 0 {
+				exchangeMS = time.Now().UnixMilli()
+			}
 		}
 		st := strings.ToUpper(strings.TrimSpace(d.Status))
 		switch st {
 		case "FILLED":
 			if fill > 0 {
-				return fill
+				if exchangeMS == 0 {
+					exchangeMS = time.Now().UnixMilli()
+				}
+				return fill, exchangeMS
 			}
 		case "CANCELLED", "CANCELED", "EXPIRED", "INVALIDATED":
-			return fill
+			if exchangeMS == 0 {
+				exchangeMS = time.Now().UnixMilli()
+			}
+			return fill, exchangeMS
 		}
 	}
-	return fill
+	return fill, exchangeMS
 }
 
 func orderIDFromErrMsg(msg string) string {

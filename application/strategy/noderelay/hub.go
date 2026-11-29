@@ -182,6 +182,9 @@ func (h *Hub) serveConn(c net.Conn) {
 					continue
 				}
 			}
+			if cmd.HedgeRecvUnixMs <= 0 {
+				cmd.HedgeRecvUnixMs = time.Now().UnixMilli()
+			}
 			h.onHedge(cmd)
 		case "HEDGE_ACK":
 			var ack HedgeAck

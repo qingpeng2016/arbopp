@@ -19,6 +19,7 @@ type ArbBinaryOrder struct {
 	BacktestTaskID          uint            `gorm:"column:backtest_task_id;type:bigint unsigned;not null;default:0"`
 	StrategyType            string          `gorm:"column:strategy_type;type:varchar(32);not null;default:''"`
 	ArbOppNo                string          `gorm:"column:arb_opp_no;type:varchar(64);not null;default:''"`
+	TimeList                string          `gorm:"column:time_list;type:text;not null;default:''"`
 	MapKey                  string          `gorm:"column:map_key;type:varchar(192);not null"`
 	SideNo                  uint8           `gorm:"column:side_no;type:tinyint unsigned;not null"`
 	Platform                string          `gorm:"column:platform;type:varchar(32);not null"`

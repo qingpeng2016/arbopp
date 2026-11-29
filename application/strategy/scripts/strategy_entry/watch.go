@@ -17,6 +17,7 @@ import (
 	obcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ordertimelist"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/onextwo"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
@@ -79,6 +80,8 @@ type watch struct {
 	fireArbID         atomic.Value // string
 	fireStrategyType  atomic.Value // string
 	fireArbOppID      atomic.Uint64
+	fireTimelineMu    sync.Mutex
+	fireTimeline      *ordertimelist.TimeList
 }
 
 // newWatch 为一组 map_key 建内存盘口，并记下 token、ticker 对应哪条结果。
@@ -207,7 +210,8 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		},
 		BookAgeMs:     w.bookAgeMs,
 		AwaitFireArbOppID: w.awaitFireArbOppID,
-		WithFireArbID:     w.withFireArbID,
+		WithFireArbID:        w.withFireArbID,
+		FireTimeListJSON:     w.fireTimeListJSON,
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {
 				return false
@@ -1278,7 +1282,7 @@ func (w *watch) awaitFireArbOppID(maxWait time.Duration) uint {
 	return uint(w.fireArbOppID.Load())
 }
 
-func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
+func (w *watch) withFireArbID(arbID, strategyType string, triggerUnixMs int64, fn func()) {
 	if fn == nil {
 		return
 	}
@@ -1294,12 +1298,78 @@ func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	}
 	w.fireArbOppID.Store(0)
 	defer w.fireArbOppID.Store(0)
+	w.beginFireTimeline(triggerUnixMs)
+	defer w.endFireTimeline()
 	// 仅双节点：异步占位 arb_binary_opportunity（arb_opp_no=arb_id）；--node=ALL 不占位，SaveGrabHit 单次 BatchCreate。
 	if arbID != "" && !conf.IsNodeAllMode() {
 		mapKey := strings.TrimSpace(w.MapKey)
 		go w.reserveFireOppAsync(mapKey, arbID, strategyType)
 	}
 	fn()
+}
+
+func (w *watch) beginFireTimeline(triggerUnixMs int64) {
+	if w == nil {
+		return
+	}
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	w.fireTimeline = ordertimelist.NewWS(triggerUnixMs)
+}
+
+func (w *watch) endFireTimeline() {
+	if w == nil {
+		return
+	}
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	w.fireTimeline = nil
+}
+
+func (w *watch) fireTimeListJSON() string {
+	if w == nil {
+		return ""
+	}
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	if w.fireTimeline == nil {
+		return ""
+	}
+	return w.fireTimeline.JSON()
+}
+
+func (w *watch) recordPreAPI(platform string) {
+	if w == nil {
+		return
+	}
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	if w.fireTimeline == nil {
+		return
+	}
+	w.fireTimeline.SetPreAPI(platform, time.Now().UnixMilli())
+}
+
+func (w *watch) mergeSendTiming(platform string, t watchgroup.LegTiming) {
+	if w == nil {
+		return
+	}
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	if w.fireTimeline == nil {
+		return
+	}
+	w.fireTimeline.MergeSendTiming(platform, t.PreAPIMS, t.ExchangeMS, t.KnownMS)
+}
+
+func (w *watch) recordRelayOutTerminal(platform string) {
+	known := time.Now().UnixMilli()
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	if w.fireTimeline == nil {
+		return
+	}
+	w.fireTimeline.SetTerminal(platform, nil, known)
 }
 
 func (w *watch) bookAgeMs(platform string) int64 {
@@ -1361,7 +1431,9 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 		}
 		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
 		cmd.ArbOppNo = arbID
+		w.recordPreAPI(platform)
 		err := hub.SendHedge(platform, cmd)
+		w.recordRelayOutTerminal(platform)
 		if err != nil {
 			return watchgroup.SendResult{}, err
 		}
@@ -1369,7 +1441,12 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: cmd.ClientOrderID}, nil
 	}
 	if w.entry.Params().SimOrdersEnabled {
-		return broker.SimulateSend(px, qty), nil
+		w.recordPreAPI(platform)
+		res := broker.SimulateSend(px, qty)
+		now := time.Now().UnixMilli()
+		res.Timing = watchgroup.LegTiming{PreAPIMS: now, KnownMS: now, ExchangeMS: now}
+		w.mergeSendTiming(platform, res.Timing)
+		return res, nil
 	}
 	c := w.entry.credsNow()
 	orderQty := qty
@@ -1378,6 +1455,7 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 	if esOK {
 		orderQty = es.OrderShares(buyYes, qty)
 	}
+	w.recordPreAPI(platform)
 	res, err := broker.SendOnOutcome(
 		w.entry.poly, w.entry.kalshi, w.entry.predict, w.entry.sxbet,
 		broker.PolyCreds{Account: c.poly, OK: c.polyOK},
@@ -1391,6 +1469,14 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 	if esOK {
 		res.Fill = es.FillToNet(buyYes, res.Fill)
 	}
+	if res.Timing.KnownMS == 0 && err == nil {
+		now := time.Now().UnixMilli()
+		res.Timing.KnownMS = now
+		if res.Timing.ExchangeMS == 0 {
+			res.Timing.ExchangeMS = now
+		}
+	}
+	w.mergeSendTiming(platform, res.Timing)
 	return res, err
 }
 
