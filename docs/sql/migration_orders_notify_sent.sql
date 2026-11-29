@@ -6,3 +6,4 @@ ALTER TABLE `orders`
 
 ALTER TABLE `orders`
   ADD KEY `idx_orders_notify_pending` (`notify_sent`, `arb_opp_id`);
+-- 实盘 orders 已切 arb_opp_no 关联时，由 migration_arb_opp_no.sql 重建 (notify_sent, arb_opp_no) 索引。

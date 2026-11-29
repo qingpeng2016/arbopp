@@ -57,7 +57,7 @@ def export(config, folder, ceiling):
                            WHERE o.id IN %s""", (tuple(outcome_ids),))
             metadata = {r["id"]:r for r in cur.fetchall()}
         cur.execute("""SELECT o.status,COUNT(*) AS n FROM orders o
-                       JOIN arb_binary_opportunity a ON a.id=o.arb_opp_id
+                       JOIN arb_binary_opportunity a ON a.arb_opp_no=o.arb_opp_no AND o.arb_opp_no<>''
                        WHERE a.id<=%s AND o.backtest_task_id=0 GROUP BY o.status""",(hi,))
         orders = cur.fetchall()
     folder.mkdir(exist_ok=True,parents=True)

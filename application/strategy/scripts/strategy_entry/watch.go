@@ -1294,7 +1294,7 @@ func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	}
 	w.fireArbOppID.Store(0)
 	defer w.fireArbOppID.Store(0)
-	// 仅双节点：先占位 arb_opp_id 供 RELAY 复用；--node=ALL 两腿本机下单，SaveGrabHit 单次 Insert 即可。
+	// 仅双节点：异步占位 arb_binary_opportunity（arb_opp_no=arb_id）；--node=ALL 不占位，SaveGrabHit 单次 BatchCreate。
 	if arbID != "" && !conf.IsNodeAllMode() {
 		mapKey := strings.TrimSpace(w.MapKey)
 		go w.reserveFireOppAsync(mapKey, arbID, strategyType)

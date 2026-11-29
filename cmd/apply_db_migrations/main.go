@@ -32,6 +32,7 @@ func main() {
 		{"orders.order_trigger", ensureOrdersOrderTrigger},
 		{"orders.is_sim", ensureOrdersIsSim},
 		{"orders.node", ensureOrdersNode},
+		{"orders.arb_opp_no", ensureOrdersArbOppNo},
 		{"orders.notify_sent", ensureOrdersNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
@@ -491,6 +492,38 @@ func ensureNodeConfigDropSharedMysql(db *gorm.DB) error {
 	return nil
 }
 
+func ensureOrdersArbOppNo(db *gorm.DB) error {
+	if hasTable(db, "arb_binary_opportunity") && !hasColumn(db, "arb_binary_opportunity", "arb_opp_no") {
+		if err := db.Exec(`ALTER TABLE arb_binary_opportunity
+  ADD COLUMN arb_opp_no varchar(64) NOT NULL DEFAULT '' COMMENT 'Fire 前内存单号' AFTER id,
+  ADD KEY idx_arb_opp_no (arb_opp_no)`).Error; err != nil {
+			return err
+		}
+	}
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	if !hasColumn(db, "orders", "arb_opp_no") {
+		if err := db.Exec(`ALTER TABLE orders
+  ADD COLUMN arb_opp_no varchar(64) NOT NULL DEFAULT '' COMMENT 'arb_binary_opportunity.arb_opp_no' AFTER strategy_type,
+  ADD KEY idx_orders_arb_opp_no (arb_opp_no)`).Error; err != nil {
+			return err
+		}
+	}
+	if hasColumn(db, "orders", "arb_opp_id") {
+		if hasIndex(db, "orders", "idx_orders_notify_pending") {
+			_ = db.Exec(`ALTER TABLE orders DROP INDEX idx_orders_notify_pending`).Error
+		}
+		if hasIndex(db, "orders", "idx_arb_order_opp") {
+			_ = db.Exec(`ALTER TABLE orders DROP INDEX idx_arb_order_opp`).Error
+		}
+		if err := db.Exec(`ALTER TABLE orders DROP COLUMN arb_opp_id`).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensureOrdersNotifySent(db *gorm.DB) error {
 	if !hasTable(db, "orders") {
 		return nil
@@ -509,7 +542,16 @@ func ensureOrdersNotifySent(db *gorm.DB) error {
 		}
 	}
 	if !hasIndex(db, "orders", "idx_orders_notify_pending") {
-		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_notify_pending (notify_sent, arb_opp_id)`).Error; err != nil {
+		var q string
+		switch {
+		case hasColumn(db, "orders", "arb_opp_no"):
+			q = `ALTER TABLE orders ADD KEY idx_orders_notify_pending (notify_sent, arb_opp_no)`
+		case hasColumn(db, "orders", "arb_opp_id"):
+			q = `ALTER TABLE orders ADD KEY idx_orders_notify_pending (notify_sent, arb_opp_id)`
+		default:
+			return nil
+		}
+		if err := db.Exec(q).Error; err != nil {
 			return err
 		}
 	}

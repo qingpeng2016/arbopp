@@ -40,7 +40,7 @@ type Ops struct {
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
 	BookAgeMs func(platform string) int64
-	// AwaitFireArbOppID Fire 窗口内等待异步占位完成的 arb_opp_id（RELAY / 落库用，热路径 beginFire 不阻塞）。
+	// AwaitFireArbOppID Fire 窗口内等待异步占位完成的 opportunity.id（仅 opp 表 Save 用；orders 只写 arb_opp_no）。
 	AwaitFireArbOppID func(maxWait time.Duration) uint
 	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type（跨腿 HEDGE 关联用）。
 	WithFireArbID func(arbID, strategyType string, fn func())

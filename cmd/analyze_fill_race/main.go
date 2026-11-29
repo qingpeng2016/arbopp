@@ -25,7 +25,8 @@ import (
 
 type orderRow struct {
 	ID             uint      `gorm:"column:id"`
-	ArbOppID       uint      `gorm:"column:arb_opp_id"`
+	ArbOppNo       string    `gorm:"column:arb_opp_no"`
+	OppRowID       uint      `gorm:"column:opp_row_id"`
 	MapKey         string    `gorm:"column:map_key"`
 	SideNo         uint8     `gorm:"column:side_no"`
 	Platform       string    `gorm:"column:platform"`
@@ -52,7 +53,8 @@ type orderRow struct {
 }
 
 type oppVerdict struct {
-	OppID     uint
+	ArbOppNo  string
+	OppRowID  uint
 	MapKey    string
 	Kind      string
 	SentAt    time.Time
@@ -116,7 +118,7 @@ func main() {
 		}
 	}
 
-	fmt.Println("=== 有单机会判定（按 arb_opp_id）===")
+	fmt.Println("=== 有单机会判定（按 arb_opp_no）===")
 	fmt.Printf("  groups=%d  BOTH_FILLED=%d  ONE_SIDED=%d  NO_FILL=%d  OTHER=%d\n", len(opps), both, one, none, mixed)
 	fmt.Println("  腿成交平台计数（组内 FILLED/部分成交）:")
 	for _, p := range sortedKeys(platFill) {
@@ -148,8 +150,8 @@ func main() {
 		for _, v := range oneSided {
 			f := strings.Join(v.Filled, ",")
 			e := strings.Join(v.Empty, ",")
-			fmt.Printf("  opp=%d %s filled=[%s] empty=[%s] at=%s\n",
-				v.OppID, v.MapKey, f, e, v.SentAt.UTC().Format("15:04:05"))
+			fmt.Printf("  no=%s opp_id=%d %s filled=[%s] empty=[%s] at=%s\n",
+				v.ArbOppNo, v.OppRowID, v.MapKey, f, e, v.SentAt.UTC().Format("15:04:05"))
 			if strings.Contains(f, "PREDICT") && strings.Contains(e, "POLYMARKET") {
 				predOnly++
 			}
@@ -191,34 +193,39 @@ func printOrderStats(db *gorm.DB, since time.Time, mapKey string) {
 func loadOrderedOpps(db *gorm.DB, since time.Time, mapKey string, limit int) []oppVerdict {
 	var raw []orderRow
 	q := db.Table("orders AS o").
-		Select(`o.id, o.arb_opp_id, o.map_key, o.side_no, o.platform, o.token_id, o.platform_market_outcome_id,
+		Select(`o.id, o.arb_opp_no, a.id AS opp_row_id, o.map_key, o.side_no, o.platform, o.token_id, o.platform_market_outcome_id,
 			o.side, o.price, o.qty, o.trade_price, o.trade_qty, o.trade_amount, o.status, o.err_msg, o.sent_at, o.platform_order_id,
 			a.opp_kind, a.snapshot_at_ms, a.ext_data, a.leg_1_platform, a.leg_2_platform,
 			a.leg_1_best_ask, a.leg_2_best_ask, a.arb_profit_amount`).
-		Joins("JOIN arb_binary_opportunity a ON a.id = o.arb_opp_id").
+		Joins("JOIN arb_binary_opportunity a ON a.arb_opp_no = o.arb_opp_no AND o.arb_opp_no <> ''").
 		Where("o.backtest_task_id = 0 AND o.sent_at >= ?", since)
 	if mapKey != "" {
 		q = q.Where("o.map_key = ?", mapKey)
 	}
 	_ = q.Order("o.sent_at DESC, o.id DESC").Limit(limit * 6).Find(&raw)
 
-	byOpp := map[uint]*oppVerdict{}
-	order := make([]uint, 0)
+	byOpp := map[string]*oppVerdict{}
+	order := make([]string, 0)
 	for _, r := range raw {
-		v, ok := byOpp[r.ArbOppID]
+		key := strings.TrimSpace(r.ArbOppNo)
+		if key == "" {
+			continue
+		}
+		v, ok := byOpp[key]
 		if !ok {
 			v = &oppVerdict{
-				OppID:  r.ArbOppID,
-				MapKey: r.MapKey,
-				Kind:   r.OppKind,
-				SentAt: r.SentAt,
-				SnapMs: r.OppSnapMs,
+				ArbOppNo: key,
+				OppRowID: r.OppRowID,
+				MapKey:   r.MapKey,
+				Kind:     r.OppKind,
+				SentAt:   r.SentAt,
+				SnapMs:   r.OppSnapMs,
 			}
 			if r.OppExt != nil {
 				v.ExtSkip, v.ExtOrdered = parseExt(*r.OppExt)
 			}
-			byOpp[r.ArbOppID] = v
-			order = append(order, r.ArbOppID)
+			byOpp[key] = v
+			order = append(order, key)
 		}
 		v.Legs = append(v.Legs, r)
 		if r.SentAt.Before(v.SentAt) {
@@ -285,8 +292,8 @@ func legFilled(o orderRow) bool {
 }
 
 func printOppDetail(db *gorm.DB, v oppVerdict, winMs int64) {
-	fmt.Printf("\n#opp=%d %s kind=%s label=%s sent=%s snap_ms=%d ordered=%v skip=%q\n",
-		v.OppID, v.MapKey, v.Kind, v.Label, v.SentAt.UTC().Format(time.RFC3339), v.SnapMs, v.ExtOrdered, v.ExtSkip)
+	fmt.Printf("\n#no=%s opp_id=%d %s kind=%s label=%s sent=%s snap_ms=%d ordered=%v skip=%q\n",
+		v.ArbOppNo, v.OppRowID, v.MapKey, v.Kind, v.Label, v.SentAt.UTC().Format(time.RFC3339), v.SnapMs, v.ExtOrdered, v.ExtSkip)
 	for _, leg := range v.Legs {
 		slip := 0.0
 		if leg.TradeQty > 0 && leg.Price > 0 {

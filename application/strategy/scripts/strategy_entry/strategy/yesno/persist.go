@@ -133,7 +133,7 @@ func FillsAligned(fills []float64, mismatchPct float64) (matched float64, ok boo
 	return minF, true
 }
 
-// ReserveFireOpportunity 双节点 Fire 前占位（watch 在 !IsNodeAllMode 时异步调用）；RELAY 与 SaveGrabHit 共用 arb_opp_id。ALL 模式勿调。
+// ReserveFireOpportunity 双节点 Fire 前占位（watch 在 !IsNodeAllMode 时异步调用）；共用 arb_opp_no，SaveGrabHit 更新同行。ALL 模式勿调。
 func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbOppNo, arbID, oppKind string) (uint, error) {
 	if d.OppRepo == nil {
 		return 0, nil
