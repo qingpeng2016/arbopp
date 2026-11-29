@@ -168,6 +168,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	orderCapHit := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
+	var fireTimeListJSON string
 	if tradeOK && !openBlocked {
 		if TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
 			if !TryConsumeOrderSlot(&r.w.Ops) {
@@ -178,6 +179,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			fireStart = time.Now()
 			fireFn := func() {
 				yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+				if r.w.Ops.FireTimeListJSON != nil {
+					fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+				}
 			}
 			triggerMs := start.UnixMilli()
 			if triggerMs <= 0 {
@@ -219,9 +223,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		if isTradeLeg {
 			hit.DryRun = false
 			hit.ArbOppNo = arbID
-			if r.w.Ops.FireTimeListJSON != nil {
-				hit.TimeListJSON = r.w.Ops.FireTimeListJSON()
-			}
+			hit.TimeListJSON = fireTimeListJSON
 			hit.YesFill, hit.NoFill, hit.YesErr, hit.NoErr = yesFill, noFill, yesErr, noErr
 			hit.YesSend, hit.NoSend = yesRes, noRes
 			hit.SkipOrderReason = ""

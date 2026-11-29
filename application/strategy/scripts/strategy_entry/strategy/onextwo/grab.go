@@ -116,6 +116,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	orderCapHit := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
+	var fireTimeListJSON string
 	if tradeOK && !openBlocked {
 		if yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
 			if !yesno.TryConsumeOrderSlot(&r.w.Ops) {
@@ -128,7 +129,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			if !tradePick.BuyYes {
 				strategyType = StrategyTypeNoTriple
 			}
-			fireFn := func() { fills, fillErrs, sends = fireTriple(r, tradePick) }
+			fireFn := func() {
+				fills, fillErrs, sends = fireTriple(r, tradePick)
+				if r.w.Ops.FireTimeListJSON != nil {
+					fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+				}
+			}
 			triggerMs := start.UnixMilli()
 			if triggerMs <= 0 {
 				triggerMs = time.Now().UnixMilli()
@@ -195,9 +201,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		} else if isTrade {
 			hit.DryRun = false
 			hit.ArbOppNo = arbID
-			if r.w.Ops.FireTimeListJSON != nil {
-				hit.TimeListJSON = r.w.Ops.FireTimeListJSON()
-			}
+			hit.TimeListJSON = fireTimeListJSON
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
 			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)
