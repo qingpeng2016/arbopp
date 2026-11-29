@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"strings"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -56,6 +57,27 @@ func (r *ArbBinaryOpportunityImpl) Save(ctx context.Context, tx *gorm.DB, row *e
 		return tx.WithContext(ctx).Create(row).Error
 	}
 	return tx.WithContext(ctx).Save(row).Error
+}
+
+func (r *ArbBinaryOpportunityImpl) FindIDByFireArbID(ctx context.Context, mapKey, arbID string) (uint, error) {
+	mapKey = strings.TrimSpace(mapKey)
+	arbID = strings.TrimSpace(arbID)
+	if mapKey == "" || arbID == "" {
+		return 0, nil
+	}
+	like := `%"arb_id":"` + arbID + `"%`
+	var id uint
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOpportunity{}).
+		Select("id").
+		Where("map_key = ?", mapKey).
+		Where("ext_data LIKE ?", like).
+		Order("id ASC").
+		Limit(1).
+		Pluck("id", &id).Error
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (r *ArbBinaryOpportunityImpl) UpdateArbProfitAmount(ctx context.Context, id uint, amount float64) error {

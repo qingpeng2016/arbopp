@@ -1294,7 +1294,8 @@ func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	}
 	w.fireArbOppID.Store(0)
 	defer w.fireArbOppID.Store(0)
-	if arbID != "" {
+	// 仅双节点：先占位 arb_opp_id 供 RELAY 复用；--node=ALL 两腿本机下单，SaveGrabHit 单次 Insert 即可。
+	if arbID != "" && !conf.IsNodeAllMode() {
 		mapKey := strings.TrimSpace(w.MapKey)
 		go w.reserveFireOppAsync(mapKey, arbID, strategyType)
 	}
@@ -1360,7 +1361,7 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 		}
 		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
 		// 与发起方 legs 并发：仅 RELAY 发送前短等占位 id（本地腿先走，不占试算→发单热路径）。
-		cmd.InitiatorArbOppID = w.awaitFireArbOppID(400 * time.Millisecond)
+		cmd.InitiatorArbOppID = w.awaitFireArbOppID(2 * time.Second)
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err

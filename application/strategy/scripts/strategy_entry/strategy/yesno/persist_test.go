@@ -2,6 +2,7 @@ package yesno
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
@@ -38,6 +39,19 @@ func (r *captureOpportunityRepo) BatchCreate(_ context.Context, _ *gorm.DB, rows
 		r.rows = append(r.rows, row)
 	}
 	return nil
+}
+
+func (r *captureOpportunityRepo) FindIDByFireArbID(_ context.Context, mapKey, arbID string) (uint, error) {
+	needle := `"arb_id":"` + strings.TrimSpace(arbID) + `"`
+	for _, row := range r.rows {
+		if row == nil || row.MapKey == nil || strings.TrimSpace(*row.MapKey) != strings.TrimSpace(mapKey) {
+			continue
+		}
+		if row.ExtData != nil && strings.Contains(*row.ExtData, needle) {
+			return row.ID, nil
+		}
+	}
+	return 0, nil
 }
 
 func (r *captureOpportunityRepo) Save(_ context.Context, _ *gorm.DB, row *entity.ArbBinaryOpportunity) error {

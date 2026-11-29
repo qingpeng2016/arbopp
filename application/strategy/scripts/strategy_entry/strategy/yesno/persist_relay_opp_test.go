@@ -44,3 +44,26 @@ func TestSaveInboundHedgeReusesInitiatorArbOppID(t *testing.T) {
 		t.Fatalf("arb_opp_id=%d want 42", orders.rows[0].ArbOppID)
 	}
 }
+
+func TestSaveInboundHedgeResolvesByArbID(t *testing.T) {
+	orders := &captureRelayOrderRepo{}
+	opp := &captureOpportunityRepo{}
+	mk := "mk"
+	ext := `{"arb_id":"PRED-1","fire_stub":true}`
+	opp.rows = []*entity.ArbBinaryOpportunity{{ID: 9, MapKey: &mk, ExtData: &ext}}
+	d := PersistGrab{OppRepo: opp, OrderRepo: orders, SimOrders: true}
+	cmd := noderelay.HedgeCmd{
+		ArbID: "PRED-1", MapKey: "mk", Platform: "POLYMARKET", BookID: "t1",
+		BuyYes: true, Px: 0.5, Qty: 10, StrategyType: strategyTypeYesNo, SideNo: 1,
+	}
+	send := watchgroup.SendResult{Fill: 10, PlatformOrderID: "sim-x"}
+	if err := saveInboundHedge(t.Context(), d, "mk", cmd, send, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(opp.rows) != 1 {
+		t.Fatalf("expected no new opportunity, got %d rows", len(opp.rows))
+	}
+	if orders.rows[0].ArbOppID != 9 {
+		t.Fatalf("arb_opp_id=%d want 9", orders.rows[0].ArbOppID)
+	}
+}

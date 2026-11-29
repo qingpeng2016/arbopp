@@ -2,6 +2,8 @@ package yesno
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -131,7 +133,7 @@ func FillsAligned(fills []float64, mismatchPct float64) (matched float64, ok boo
 	return minF, true
 }
 
-// ReserveFireOpportunity 异步占位（WithFireArbID 内 goroutine）；保证 HEDGE 与 SaveGrabHit 共用 arb_opp_id。
+// ReserveFireOpportunity 双节点 Fire 前占位（watch 在 !IsNodeAllMode 时异步调用）；RELAY 与 SaveGrabHit 共用 arb_opp_id。ALL 模式勿调。
 func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, oppKind string) (uint, error) {
 	if d.OppRepo == nil {
 		return 0, nil
@@ -168,6 +170,45 @@ func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, o
 		return 0, err
 	}
 	return row.ID, nil
+}
+
+func fireArbIDFromExt(ext string) string {
+	ext = strings.TrimSpace(ext)
+	if ext == "" {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(ext), &m); err != nil {
+		return ""
+	}
+	if s, _ := m["arb_id"].(string); strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func waitArbOppIDByFireArbID(ctx context.Context, d PersistGrab, mapKey, arbID string, maxWait time.Duration) uint {
+	if d.OppRepo == nil || maxWait <= 0 {
+		return 0
+	}
+	arbID = strings.TrimSpace(arbID)
+	mapKey = strings.TrimSpace(mapKey)
+	if arbID == "" || mapKey == "" {
+		return 0
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		id, err := d.OppRepo.FindIDByFireArbID(ctx, mapKey, arbID)
+		if err == nil && id > 0 {
+			return id
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	id, _ := d.OppRepo.FindIDByFireArbID(ctx, mapKey, arbID)
+	return id
 }
 
 // SaveGrabHitAsync Fire 后异步落库，不占用 WS→下单热路径（未发单不写机会表）。
@@ -210,34 +251,10 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	defer cancel()
 	oppID := cmd.InitiatorArbOppID
 	if oppID == 0 {
-		ext := ExtDataJSON(nil, map[string]any{
-			"leg_role":  "hedge_recv",
-			"arb_id":    strings.TrimSpace(cmd.ArbID),
-			"node":      conf.GetRunNode(),
-			"initiator": "peer",
-			"platform":  cmd.Platform,
-			"book_id":   strings.TrimSpace(cmd.BookID),
-		})
-		oppKind := "HEDGE_RECV"
-		if st := strings.TrimSpace(cmd.StrategyType); st != "" {
-			oppKind = st
-		}
-		row := &persistententity.ArbBinaryOpportunity{
-			OppKind: oppKind, MapKey: strPtr(mapKey),
-			Leg1Platform: watchgroup.LegPlatform(cmd.Platform),
-			Leg1Info:     emptyLegJSON, Leg1OrderBooks: emptyLegJSON,
-			Leg2Info: emptyLegJSON, Leg2OrderBooks: emptyLegJSON, Leg3Info: emptyLegJSON, Leg3OrderBooks: emptyLegJSON,
-			TotalCost:     decimal.NewFromFloat(cmd.Px).Round(8),
-			ProfitSpace:   decimal.Zero,
-			ArbQty:        decimal.NewFromFloat(cmd.Qty).Round(8),
-			ThresholdKey:  thresholdKeyMaxCost,
-			BookUpdatedAt: &now, SnapshotAt: now, SnapshotAtMs: now.UnixMilli(),
-			ExtData:       extDataPtr(ext),
-		}
-		if err := d.OppRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOpportunity{row}); err != nil {
-			return err
-		}
-		oppID = row.ID
+		oppID = waitArbOppIDByFireArbID(runCtx, d, mapKey, cmd.ArbID, 3*time.Second)
+	}
+	if oppID == 0 {
+		return fmt.Errorf("relay hedge: no arb_opp_id for arb_id=%s map_key=%s", cmd.ArbID, mapKey)
 	}
 	status, errMsg := orderStatus(send.Fill, cmd.Qty, sendErr, send)
 	side := "NO"
@@ -343,6 +360,11 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	oppID := hit.ReservedOppID
+	if oppID == 0 && !conf.IsNodeAllMode() {
+		if aid := fireArbIDFromExt(hit.ExtData); aid != "" {
+			oppID = waitArbOppIDByFireArbID(runCtx, d, mapKey, aid, 2*time.Second)
+		}
+	}
 	if oppID > 0 {
 		row.ID = oppID
 		if err := d.OppRepo.Save(runCtx, nil, row); err != nil {
