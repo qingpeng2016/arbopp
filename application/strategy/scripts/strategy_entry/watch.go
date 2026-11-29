@@ -168,10 +168,14 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			if w.entry == nil {
 				return false
 			}
+			// 模拟盘：不因 ROUTED_PEER 等未终态阻塞同 map_key 再次 Fire（relay ACK 可能滞后）。
+			if w.entry.Params().SimOrdersEnabled {
+				return false
+			}
 			return w.entry.MapKeyHasOpenOrders(mapKey)
 		},
 		NoteOpenOrdersWritten: func(mapKey string) {
-			if w.entry == nil {
+			if w.entry == nil || w.entry.Params().SimOrdersEnabled {
 				return
 			}
 			w.entry.MarkMapKeyOpenOrders(mapKey)

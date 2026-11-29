@@ -135,9 +135,12 @@ func (r *Runner) blockingOpenOrders(mapKey string) bool {
 	return HasBlockingOpenOrders(&r.w.Ops, mapKey)
 }
 
-// HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存）。
+// HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。
 func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
 	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {
+		return false
+	}
+	if ops.SimOrdersEnabled != nil && ops.SimOrdersEnabled() {
 		return false
 	}
 	return ops.MapKeyHasOpenOrders(mapKey)
