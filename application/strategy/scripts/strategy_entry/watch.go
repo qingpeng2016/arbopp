@@ -669,6 +669,11 @@ func (w *watch) dispatchBookUpdate(outcomeID uint, platform string, start time.T
 	if w.yesno == nil && w.onextwo == nil {
 		return
 	}
+	if !conf.IsNodeAllMode() {
+		if prof := w.entry.NodeProfile(); prof != nil && !prof.MayInitiateArb(platform) {
+			return
+		}
+	}
 	// yesno / onextwo 并行：各自测 WS→试算，互不把对方发单耗时算进去。
 	if w.yesno != nil {
 		go w.yesno.OnBookUpdate(outcomeID, platform, start)

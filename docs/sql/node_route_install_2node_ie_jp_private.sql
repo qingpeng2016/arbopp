@@ -58,11 +58,13 @@ INSERT INTO `node_route` (`src_node`, `dst_node`, `route_json`, `description`) V
     'mirror_platform', 'predict',
     'publish_local_book_to', '10.249.17.50:9000',
     'accept_mirror_cidr', '10.249.17.50/32',
-    'hedge_order_to', '10.249.17.50:9000'
-  ), 'POLY→PRED 跨区私网'),
+    'hedge_order_to', '10.249.17.50:9000',
+    'triggers_arb_on_src_only', false
+  ), 'POLY→PRED 跨区私网；仅推簿/代下，不 Fire'),
   ('PRED', 'POLY', JSON_OBJECT(
     'mirror_platform', 'polymarket',
     'publish_local_book_to', '10.249.16.56:9000',
     'accept_mirror_cidr', '10.249.16.56/32',
-    'hedge_order_to', '10.249.16.56:9000'
-  ), 'PRED→POLY 跨区私网');
+    'hedge_order_to', '10.249.16.56:9000',
+    'triggers_arb_on_src_only', true
+  ), 'PRED→POLY 跨区私网；发起套利');

@@ -11,13 +11,20 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
 
+func (m RouteMeta) triggersArbOnSrcOnlySet() (bool, bool) {
+	if m.TriggersArbOnSrcOnly == nil {
+		return false, false
+	}
+	return *m.TriggersArbOnSrcOnly, true
+}
+
 // RouteMeta parsed from node_route.route_json.
 type RouteMeta struct {
 	MirrorPlatform       string `json:"mirror_platform"`
 	PublishLocalBookTo   string `json:"publish_local_book_to"`
 	AcceptMirrorCIDR     string `json:"accept_mirror_cidr"`
 	HedgeOrderTo         string `json:"hedge_order_to"`
-	TriggersArbOnSrcOnly bool   `json:"triggers_arb_on_src_only"`
+	TriggersArbOnSrcOnly *bool `json:"triggers_arb_on_src_only,omitempty"`
 }
 
 // Edge one src → dst link (1-of-N).
@@ -36,6 +43,9 @@ type Profile struct {
 	RelayListen   string
 	Edges         []Edge
 	byPlatform    map[string]*Edge
+	// arbInitiator：任一出路由 triggers_arb_on_src_only=true；无路由此键则默认 true（兼容旧配置）。
+	arbInitiator     bool
+	arbInitiatorSeen bool
 }
 
 func (p *Profile) IsLocalPlatform(platform string) bool {
@@ -59,6 +69,22 @@ func (p *Profile) EdgeForPlatform(platform string) *Edge {
 	}
 	platform = strings.ToUpper(strings.TrimSpace(platform))
 	return p.byPlatform[platform]
+}
+
+// MayInitiateArb 跨节点时仅 triggers_arb_on_src_only 的 src 可 Fire；镜像簿已在 watch 侧拦截。
+func (p *Profile) MayInitiateArb(wsPlatform string) bool {
+	if p == nil {
+		return false
+	}
+	ws := strings.ToUpper(strings.TrimSpace(wsPlatform))
+	local := strings.ToUpper(strings.TrimSpace(p.LocalPlatform))
+	if ws != "" && local != "" && ws != local {
+		return false
+	}
+	if !p.arbInitiatorSeen {
+		return true
+	}
+	return p.arbInitiator
 }
 
 // PlatformForPeerAddr maps TCP remote addr to mirror platform (PublishTo / HedgeTo).
@@ -165,6 +191,12 @@ func Load(ctx context.Context, cfgRepo repository.NodeConfigRepo, routeRepo repo
 		var meta RouteMeta
 		if len(r.RouteJSON) > 0 {
 			_ = json.Unmarshal(r.RouteJSON, &meta)
+		}
+		if v, ok := meta.triggersArbOnSrcOnlySet(); ok {
+			p.arbInitiatorSeen = true
+			if v {
+				p.arbInitiator = true
+			}
 		}
 		plat := platformFromDB(meta.MirrorPlatform)
 		if plat == "" {
