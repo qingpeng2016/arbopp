@@ -58,6 +58,9 @@ func (e *Entry) initNodeMode(ctx context.Context) error {
 	}
 	e.nodeProf.Store(prof)
 	e.relayRisk = noderisk.NewGuard(ctx, prof, e.thresholdRepo, node)
+	if e.relayRisk != nil {
+		e.relayRisk.SetStatRepo(e.statRepo)
+	}
 	e.startRelayBookPushLoop(ctx)
 	e.relay = noderelay.NewHub(ctx, prof, e.onRelayBook, e.onRelayHedge, e.onRelayHedgeAck, e.relayRisk)
 	if e.relay == nil {

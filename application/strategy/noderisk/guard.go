@@ -21,6 +21,7 @@ type Guard struct {
 	nodeCode   string
 	prof       *noderoute.Profile
 	threshold  persistentrepo.ConfigStrategyThresholdRepo
+	statRepo   persistentrepo.StatKVRepo
 	cfg        atomic.Value // Config
 	platforms  []string
 	startedAt  time.Time
@@ -41,6 +42,11 @@ type platState struct {
 	gotBook       bool
 	lastRTT       time.Duration
 	lastRTTAt     time.Time
+	rttStatsOn    bool
+	rttMinMs      float64
+	rttMaxMs      float64
+	rttSumMs      float64
+	rttCount      int64
 	okStreak      int
 	lastTripAt    time.Time
 	tripExtra     map[string]string // 熔断时详情，重复 Lark 沿用
@@ -193,11 +199,7 @@ func (g *Guard) OnPeerRTT(remoteAddr string, rtt time.Duration) {
 	if plat == "" {
 		return
 	}
-	g.mu.Lock()
-	st := g.platState(plat)
-	st.lastRTT = rtt
-	st.lastRTTAt = time.Now()
-	g.mu.Unlock()
+	g.recordRTTSample(plat, rtt)
 }
 
 // RecordMirrorBook 对端推送的镜像簿到达（任意 TCP 方向）。
@@ -270,6 +272,7 @@ func (g *Guard) riskCycle() {
 	}
 	g.waitRTTAfterPing(pingAt, 3*time.Second)
 	g.evaluate()
+	g.flushRTTStatsAsync()
 }
 
 // waitRTTAfterPing 探活 PING 后等待 PONG，避免用上一轮 inflated RTT 评估。
