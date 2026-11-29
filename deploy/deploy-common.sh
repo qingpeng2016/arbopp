@@ -284,11 +284,20 @@ deploy_sync_run_conf() {
   fi
   [[ "$upload" -eq 1 ]] || return 0
   local src="${LOCAL_REPO_DIR}/conf/${run_conf}.conf.yaml"
+  local node="${DEPLOY_NODE:-}"
+  if [[ -n "$node" && "$node" != "ALL" ]]; then
+    local node_lc
+    node_lc=$(echo "$node" | tr '[:upper:]' '[:lower:]')
+    local node_src="${LOCAL_REPO_DIR}/conf/${run_conf}.${node_lc}.conf.yaml"
+    if [[ -f "$node_src" ]]; then
+      src="$node_src"
+    fi
+  fi
   [[ -f "$src" ]] || {
     echo "ERROR: 缺少 ${src}（run_conf=${run_conf} 需要本机配置文件）" >&2
     exit 1
   }
-  echo ">>> [本机] 上传 ${run_conf}.conf.yaml → ${APP_DIR}/conf/"
+  echo ">>> [本机] 上传 $(basename "$src") → ${APP_DIR}/conf/${run_conf}.conf.yaml"
   run_ssh "mkdir -p '${APP_DIR}/conf'"
   local b64
   b64=$(base64 <"$src" | tr -d '\n')

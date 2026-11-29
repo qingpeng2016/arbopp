@@ -65,6 +65,22 @@ git_sync_branch() {
     exit 1
   fi
   git log -1 --oneline
+  select_node_run_conf
+}
+
+# bot 双机：conf/test.poly.conf.yaml → conf/test.conf.yaml
+select_node_run_conf() {
+  local run_conf="${RUN_CONF:-}"
+  local node="${RUN_NODE:-}"
+  [[ -n "$run_conf" && -n "$node" && "$node" != "ALL" ]] || return 0
+  local node_lc
+  node_lc=$(echo "$node" | tr '[:upper:]' '[:lower:]')
+  local src="${APP_DIR}/conf/${run_conf}.${node_lc}.conf.yaml"
+  local dst="${APP_DIR}/conf/${run_conf}.conf.yaml"
+  if [[ -f "$src" ]]; then
+    cp "$src" "$dst"
+    echo ">>> [服务器] 使用节点配置 ${run_conf}.${node_lc}.conf.yaml"
+  fi
 }
 
 # 非交互 SSH 不会读 .bashrc 里的 PATH，必须用绝对路径或显式 PATH

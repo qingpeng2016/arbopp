@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS `bot_schedule_config` (
   `last_live_time` varchar(255) DEFAULT NULL COMMENT '上次存活时间',
   `last_live_time_by_machine` json DEFAULT NULL COMMENT '各机器上次存活',
   `is_primary_machine_run` int NOT NULL DEFAULT 0 COMMENT '是否主机器执行',
+  `run_platform` json DEFAULT NULL COMMENT '允许运行的节点 JSON 如 ["POLY","PRED"]，空表示全部',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),

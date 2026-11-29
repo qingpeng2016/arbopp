@@ -49,9 +49,7 @@ type Mysql struct {
 	DbName      string `mapstructure:"db_name"`
 	MaxIdleConn int    `mapstructure:"max_idle_conn"`
 	MaxOpenConn int    `mapstructure:"max_open_conn"`
-	LogMode     bool   `mapstructure:"log_mode"`
-	// BootstrapHost host=auto 时先连此地址读 node_config（通常为 is_mysql_primary 节点内网 IP）
-	BootstrapHost string `mapstructure:"bootstrap_host"`
+	LogMode bool `mapstructure:"log_mode"`
 }
 
 // Redis config

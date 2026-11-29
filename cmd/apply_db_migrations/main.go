@@ -34,7 +34,8 @@ func main() {
 		{"orders.notify_sent", ensureOrdersNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
-		{"node_config.shared_mysql", ensureNodeConfigSharedMysql},
+		{"node_config.drop_shared_mysql", ensureNodeConfigDropSharedMysql},
+		{"bot_schedule.run_platform", ensureBotScheduleRunPlatform},
 	}
 
 	for _, s := range steps {
@@ -436,19 +437,28 @@ WHERE is_sim = 0 AND (platform_order_id LIKE 'sim-%' OR client_order_id LIKE 'si
 	return nil
 }
 
-func ensureNodeConfigSharedMysql(db *gorm.DB) error {
+func ensureBotScheduleRunPlatform(db *gorm.DB) error {
+	if !hasTable(db, "bot_schedule_config") {
+		return nil
+	}
+	if hasColumn(db, "bot_schedule_config", "run_platform") {
+		return nil
+	}
+	return db.Exec(`ALTER TABLE bot_schedule_config
+  ADD COLUMN run_platform json DEFAULT NULL COMMENT '允许运行的节点列表 JSON' AFTER is_primary_machine_run`).Error
+}
+
+func ensureNodeConfigDropSharedMysql(db *gorm.DB) error {
 	if !hasTable(db, "node_config") {
 		return nil
 	}
-	if !hasColumn(db, "node_config", "shared_mysql_host") {
-		if err := db.Exec(`ALTER TABLE node_config
-  ADD COLUMN shared_mysql_host varchar(64) NOT NULL DEFAULT '' COMMENT '业务 MySQL 内网 host' AFTER peer_ip`).Error; err != nil {
+	if hasColumn(db, "node_config", "is_mysql_primary") {
+		if err := db.Exec(`ALTER TABLE node_config DROP COLUMN is_mysql_primary`).Error; err != nil {
 			return err
 		}
 	}
-	if !hasColumn(db, "node_config", "is_mysql_primary") {
-		if err := db.Exec(`ALTER TABLE node_config
-  ADD COLUMN is_mysql_primary tinyint(1) NOT NULL DEFAULT 0 COMMENT '1=本机承载主库 MySQL' AFTER shared_mysql_host`).Error; err != nil {
+	if hasColumn(db, "node_config", "shared_mysql_host") {
+		if err := db.Exec(`ALTER TABLE node_config DROP COLUMN shared_mysql_host`).Error; err != nil {
 			return err
 		}
 	}

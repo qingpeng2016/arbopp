@@ -222,8 +222,12 @@ func (s *Scheduler) loadTasksFromDB(ctx context.Context) ([]scheduleTask, error)
 		return nil, err
 	}
 	out := make([]scheduleTask, 0, len(list))
+	runNode := conf.GetRunNode()
 	for _, row := range list {
 		if row.IsStrategyEnabled != nil && *row.IsStrategyEnabled != 1 {
+			continue
+		}
+		if !row.RunsOnNode(runNode) {
 			continue
 		}
 		out = append(out, scheduleTask{

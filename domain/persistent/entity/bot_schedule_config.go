@@ -18,6 +18,7 @@ type BotScheduleConfig struct {
 	LastLiveTime          string    `gorm:"column:last_live_time;type:varchar(255)"`
 	LastLiveTimeByMachine string    `gorm:"column:last_live_time_by_machine;type:json;comment:各机器最后活跃时间 {\"machine_name\":\"datetime\"}"`
 	IsPrimaryMachineRun   int       `gorm:"column:is_primary_machine_run;type:int;not null;default:0;comment:是否主机器运行"`
+	RunPlatform           string    `gorm:"column:run_platform;type:json;comment:允许运行的节点 JSON 如 [\"POLY\",\"PRED\"]"` 
 	CreatedAt             time.Time `gorm:"column:created_at;type:datetime;not null;default:CURRENT_TIMESTAMP;comment:创建时间"`
 	UpdatedAt             time.Time `gorm:"column:updated_at;type:datetime;not null;default:CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;comment:更新时间"`
 }

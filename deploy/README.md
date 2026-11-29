@@ -28,11 +28,9 @@ chmod +x deploy-service.sh deploy-backend.sh
 
 ## 业务主库（共享 MySQL）
 
-- 主库在 **POLY 爱尔兰**（`46.51.144.94` / `10.249.16.56`，`node_config.is_mysql_primary=1`），从节点 `shared_mysql_host=10.249.16.56`。
-- 先跑：`docs/sql/migration_node_config_shared_mysql.sql`（或 `go run cmd/apply_db_migrations`）。
-- **POLY** `conf/test.conf.yaml`：`db.host: auto`，`bootstrap_host: 127.0.0.1`；可选 `db_local` 仅本机 `bot_schedule_config`。
-- **PRED** 同上，`bootstrap_host: 10.249.16.56`（能连主库读 `node_config`）。
-- MySQL 安全组：POLY 3306 仅对 PRED 私网 `10.249.17.50/32`。
+- 主库在 **POLY**（内网 `10.249.16.56`）；**PRED** 在 `conf/test.pred.conf.yaml` 里 `db.host: 10.249.16.56`，**POLY** 用 `test.poly.conf.yaml` 的 `127.0.0.1`。
+- 部署 `DEPLOY_UPLOAD_CONF=1 ./deploy-service.sh v2 deploy PRED|POLY` 会按节点上传对应 conf。
+- MySQL 安全组：POLY 3306 对 PRED 私网 `10.249.17.50/32`。
 
 例：
 

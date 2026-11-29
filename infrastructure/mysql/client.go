@@ -17,7 +17,7 @@ var (
 // GetDBClient 业务主库（market、strategy、orders、node_config 等）。
 func GetDBClient() *gorm.DB {
 	onceM.Do(func() {
-		dbMaster = mysqlclient.NewDB(ResolveMysqlMaster(), conf.GetMysqlReplicaConf())
+		dbMaster = mysqlclient.NewDB(conf.GetMysqlMasterConf(), conf.GetMysqlReplicaConf())
 	})
 	return dbMaster
 }

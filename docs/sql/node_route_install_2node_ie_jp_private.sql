@@ -21,8 +21,6 @@ CREATE TABLE `node_config` (
   `vpc_cidr` varchar(32) NOT NULL DEFAULT '',
   `relay_listen` varchar(64) NOT NULL DEFAULT ':9000',
   `peer_ip` varchar(64) NOT NULL DEFAULT '',
-  `shared_mysql_host` varchar(64) NOT NULL DEFAULT '' COMMENT '业务主库内网 host',
-  `is_mysql_primary` tinyint(1) NOT NULL DEFAULT 0 COMMENT '1=本机承载主库 MySQL',
   `run_conf` varchar(32) NOT NULL DEFAULT 'local',
   `description` varchar(500) NOT NULL DEFAULT '',
   `is_enabled` tinyint(1) NOT NULL DEFAULT 1,
@@ -46,14 +44,14 @@ CREATE TABLE `node_route` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT INTO `node_config`
-  (`node_code`, `local_platform`, `official_ws`, `node_name`, `region`, `vpc_cidr`, `relay_listen`, `peer_ip`, `shared_mysql_host`, `is_mysql_primary`, `run_conf`, `description`)
+  (`node_code`, `local_platform`, `official_ws`, `node_name`, `region`, `vpc_cidr`, `relay_listen`, `peer_ip`, `run_conf`, `description`)
 VALUES
   ('POLY', 'polymarket', 'wss://ws-subscriptions-clob.polymarket.com/ws/market',
-   'arb-poly-ie', 'eu-west-1', '10.249.16.0/24', ':9000', '10.249.17.50:9000', '10.249.16.56', 1, 'test',
-   '爱尔兰 Poly；本机主库 MySQL（10.249.16.56）'),
+   'arb-poly-ie', 'eu-west-1', '10.249.16.0/24', ':9000', '10.249.17.50:9000', 'test',
+   '爱尔兰 Poly'),
   ('PRED', 'predict', 'wss://ws.predict.fun/ws',
-   'arb-pred-jp', 'ap-northeast-1', '10.249.17.0/24', ':9000', '10.249.16.56:9000', '10.249.16.56', 0, 'test',
-   '东京 Predict；业务主库连爱尔兰 10.249.16.56');
+   'arb-pred-jp', 'ap-northeast-1', '10.249.17.0/24', ':9000', '10.249.16.56:9000', 'test',
+   '东京 Predict');
 
 INSERT INTO `node_route` (`src_node`, `dst_node`, `route_json`, `description`) VALUES
   ('POLY', 'PRED', JSON_OBJECT(

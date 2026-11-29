@@ -451,6 +451,7 @@ case "\${ACTION}" in
     fi
     ;;
   restart)
+    cd "\${APP_DIR}" && select_node_run_conf 2>/dev/null || true
     if [[ "\${PAPER_USE_GO_RUN}" != "1" ]]; then
       build_mall_binary
     fi
