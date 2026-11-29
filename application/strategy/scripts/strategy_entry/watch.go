@@ -206,8 +206,8 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			return w.entry.OrderCount(), w.entry.Params().MaxOrderCount
 		},
 		BookAgeMs:     w.bookAgeMs,
-		ReserveFireOpportunity: w.reserveFireOpportunity,
-		WithFireArbID:          w.withFireArbID,
+		AwaitFireArbOppID: w.awaitFireArbOppID,
+		WithFireArbID:     w.withFireArbID,
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {
 				return false
@@ -1251,7 +1251,34 @@ func (w *watch) reserveFireOpportunity(mapKey, arbID, strategyType string) uint 
 	return id
 }
 
-func (w *watch) withFireArbID(arbID, strategyType string, arbOppID uint, fn func()) {
+func (w *watch) reserveFireOppAsync(mapKey, arbID, strategyType string) {
+	if w == nil || w.entry == nil {
+		return
+	}
+	id := w.reserveFireOpportunity(mapKey, arbID, strategyType)
+	if id > 0 {
+		w.fireArbOppID.Store(uint64(id))
+	}
+}
+
+func (w *watch) awaitFireArbOppID(maxWait time.Duration) uint {
+	if w == nil || maxWait <= 0 {
+		if w != nil {
+			return uint(w.fireArbOppID.Load())
+		}
+		return 0
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if id := uint(w.fireArbOppID.Load()); id > 0 {
+			return id
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return uint(w.fireArbOppID.Load())
+}
+
+func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	if fn == nil {
 		return
 	}
@@ -1265,9 +1292,11 @@ func (w *watch) withFireArbID(arbID, strategyType string, arbOppID uint, fn func
 		w.fireStrategyType.Store(strategyType)
 		defer w.fireStrategyType.Store("")
 	}
-	if arbOppID > 0 {
-		w.fireArbOppID.Store(uint64(arbOppID))
-		defer w.fireArbOppID.Store(0)
+	w.fireArbOppID.Store(0)
+	defer w.fireArbOppID.Store(0)
+	if arbID != "" {
+		mapKey := strings.TrimSpace(w.MapKey)
+		go w.reserveFireOppAsync(mapKey, arbID, strategyType)
 	}
 	fn()
 }
@@ -1330,7 +1359,8 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 			cmd.SideNo = relaySideNo
 		}
 		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
-		cmd.InitiatorArbOppID = uint(w.fireArbOppID.Load())
+		// 与发起方 legs 并发：仅 RELAY 发送前短等占位 id（本地腿先走，不占试算→发单热路径）。
+		cmd.InitiatorArbOppID = w.awaitFireArbOppID(400 * time.Millisecond)
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err

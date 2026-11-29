@@ -127,16 +127,16 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			if !tradePick.BuyYes {
 				strategyType = StrategyTypeNoTriple
 			}
-			if r.w.Ops.ReserveFireOpportunity != nil {
-				reservedOppID = r.w.Ops.ReserveFireOpportunity(mapKey, arbID, strategyType)
-			}
 			fireFn := func() { fills, fillErrs, sends = fireTriple(r, tradePick) }
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyType, reservedOppID, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyType, fireFn)
 			} else {
 				fireFn()
 			}
 			fireEnd = time.Now()
+			if r.w.Ops.AwaitFireArbOppID != nil {
+				reservedOppID = r.w.Ops.AwaitFireArbOppID(3 * time.Second)
+			}
 			r.noteFireLatency([]string{
 				tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
 			}, fireStart)

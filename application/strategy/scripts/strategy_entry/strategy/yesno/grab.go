@@ -172,19 +172,19 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				orderCapHit = true
 			} else {
 			arbID = newArbID()
-			if r.w.Ops.ReserveFireOpportunity != nil {
-				reservedOppID = r.w.Ops.ReserveFireOpportunity(mapKey, arbID, strategyTypeYesNo)
-			}
 			fireStart = time.Now()
 			fireFn := func() {
 				yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 			}
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, reservedOppID, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, fireFn)
 			} else {
 				fireFn()
 			}
 			fireEnd = time.Now()
+			if r.w.Ops.AwaitFireArbOppID != nil {
+				reservedOppID = r.w.Ops.AwaitFireArbOppID(3 * time.Second)
+			}
 			r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
 			if r.w.Ops.NoteOpenOrdersWritten != nil {
 				r.w.Ops.NoteOpenOrdersWritten(mapKey)

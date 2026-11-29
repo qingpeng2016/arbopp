@@ -131,7 +131,7 @@ func FillsAligned(fills []float64, mismatchPct float64) (matched float64, ok boo
 	return minF, true
 }
 
-// ReserveFireOpportunity Fire 前同步占位（保证 HEDGE 携带的 arb_opp_id 与发起方一致）。
+// ReserveFireOpportunity 异步占位（WithFireArbID 内 goroutine）；保证 HEDGE 与 SaveGrabHit 共用 arb_opp_id。
 func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, oppKind string) (uint, error) {
 	if d.OppRepo == nil {
 		return 0, nil
