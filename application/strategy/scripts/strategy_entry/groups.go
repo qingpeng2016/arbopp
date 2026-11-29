@@ -43,7 +43,6 @@ const (
 	threshold1X2NoMax            = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
 	thresholdPredictSlippage      = "predict_polymarket_sxbet_slippage_bps"
-	thresholdPredictIsMinOut      = "predict_is_min_amount_out"
 	thresholdFillShareMismatchPct = "fill_share_mismatch_pct"
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
 	thresholdMaxOrderCount      = "max_order_count"
@@ -54,7 +53,6 @@ const (
 	defaultMinAmount       = 5.0
 	defaultMaxAmount       = 5.0
 	defaultPredictSlippage = 0.03 // 绝对价格上浮（0.50→0.53）
-	defaultPredictIsMinAmountOut = true
 	defaultFillShareMismatchPct  = 0.01
 	defaultMaxOrderCount         = 0 // 0=不限制
 	defaultPolySports            = 0.05
@@ -74,9 +72,8 @@ type Params struct {
 	MaxAmount            float64
 	OneX2YesMax          float64
 	OneX2NoMax           float64
-	PredictSlippage       float64 // 绝对价格滑点（config …_slippage_bps）：SX 限价+abs；Predict 反算 API bps；Poly 不写入限价
-	PredictIsMinAmountOut bool    // Predict 买：固定 USDT、少收份额
-	FillShareMismatchPct  float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
+	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
+	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount         int64   // 进程实盘下单次数上限；≤0 不限制
 	SimOrdersEnabled      bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
 	fees                  map[string]float64
@@ -90,9 +87,8 @@ func defaultParams() Params {
 		MaxAmount:             defaultMaxAmount,
 		OneX2YesMax:           default1X2YesMax,
 		OneX2NoMax:            default1X2NoMax,
-		PredictSlippage:       defaultPredictSlippage,
-		PredictIsMinAmountOut: defaultPredictIsMinAmountOut,
-		FillShareMismatchPct:  defaultFillShareMismatchPct,
+		PredictSlippage:      defaultPredictSlippage,
+		FillShareMismatchPct: defaultFillShareMismatchPct,
 		MaxOrderCount:         defaultMaxOrderCount,
 		fees: map[string]float64{
 			feeKey(appcommon.PlatformPolymarket, "Sports", ""): defaultPolySports,
@@ -152,9 +148,6 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 			v = 0.99
 		}
 		p.PredictSlippage = v
-	}
-	if row, ok := e.thresholdRow(ctx, thresholdPredictIsMinOut); ok {
-		p.PredictIsMinAmountOut = row.ConfigValue.InexactFloat64() >= 0.5
 	}
 	if row, ok := e.thresholdRow(ctx, thresholdFillShareMismatchPct); ok {
 		p.FillShareMismatchPct = thresholdNonNegative(row.ConfigValue)

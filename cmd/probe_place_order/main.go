@@ -202,10 +202,7 @@ func main() {
 			px, _, _ := es.TopAskSz(true)
 			orderQty := es.OrderShares(true, chk.Qty)
 			neg := broker.ReadNegRisk(leg.oc.Config)
-			slip := broker.PredictSlippage{
-				Abs:            params.PredictSlippage,
-				IsMinAmountOut: params.PredictIsMinAmountOut,
-			}
+			slip := broker.PredictSlippage{Abs: params.PredictSlippage}
 			if !(slip.Abs > 0) {
 				slip.Abs = 0.05
 			}

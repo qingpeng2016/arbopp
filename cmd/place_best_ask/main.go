@@ -88,16 +88,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	slip := broker.PredictSlippage{
-		Abs:            params.PredictSlippage,
-		IsMinAmountOut: params.PredictIsMinAmountOut,
-	}
+	slip := broker.PredictSlippage{Abs: params.PredictSlippage}
 	negRisk := broker.ReadNegRisk(oc.Config)
 	limitPx := bestAsk + slip.Abs
 	if limitPx >= 1 {
 		limitPx = 0.99
 	}
-	predictBps := broker.AbsoluteSlipToPredictBps(bestAsk, slip.Abs, false, slip.IsMinAmountOut)
+	predictBps := broker.AbsoluteSlipToPredictBps(bestAsk, slip.Abs, false, false)
 	// Poly：签名限价=卖一（份额固定）；Abs 不抬价，否则 USDC 预算变大 → 更好价多拿份。
 	polySignPx := bestAsk
 

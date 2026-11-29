@@ -146,9 +146,9 @@ func SendKalshi(kalshi httprepo.KalshiRepo, cred KalshiCreds, oc *persistententi
 
 // PredictSlippage 共用绝对价格滑点（config_strategy_threshold.predict_polymarket_sxbet_slippage_bps）。
 // Abs=0.03 表示限价可上浮到 price+0.03（例：0.50→0.53）；键名带 _bps，语义是绝对值不是百分比。
+// Predict 发单固定 isMinAmountOut=false（固定份额、滑点体现在多付 USDC）。
 type PredictSlippage struct {
-	Abs            float64 // 绝对价格上浮（非百分比）
-	IsMinAmountOut bool
+	Abs float64 // 绝对价格上浮（非百分比）
 }
 
 // SendPredict Predict.fun MARKET（未成交取消≈FAK）；price=限价，qty=平台份额。
@@ -171,8 +171,8 @@ func SendPredict(predict httprepo.PredictRepo, cred PredictCreds, oc *persistent
 		Sell:           sell,
 		PriceLimit:     price,
 		Quantity:       qty,
-		SlippageBps:    AbsoluteSlipToPredictBps(price, slip.Abs, sell, slip.IsMinAmountOut),
-		IsMinAmountOut: slip.IsMinAmountOut,
+		SlippageBps:    AbsoluteSlipToPredictBps(price, slip.Abs, sell, false),
+		IsMinAmountOut: false,
 		Market:         predictMarketMeta(oc),
 	})
 	if err != nil || resp == nil {
@@ -315,13 +315,11 @@ func SendOnOutcome(
 	if !yes {
 		token = strings.TrimSpace(oc.NoTokenID)
 	}
-	// Poly BUY：makerAmount=price×size USDC，takerAmount=size。CLOB 作 taker 吃更优卖档时
-	// 按 USDC 预算成交 → 限价若被 Abs 抬高，同预算会多拿份额（10@0.25 实际 0.20 → 12.5）。
-	// 策略要「份额固定」：签名限价必须用盘口卖一，Abs 只作策略侧报价门槛，不写进 Poly 单。
-	return SendPoly(poly, polyCred, token, price, qty, true, negRisk)
+	// Poly BUY：限价=卖一+abs（与 Predict/SX 同配置）；makerAmount≈限价×size，吃更优价时预算上浮、份数可能略多。
+	return SendPoly(poly, polyCred, token, limitPriceWithAbsSlip(price, predictSlip.Abs), qty, true, negRisk)
 }
 
-// limitPriceWithAbsSlip 买入限价绝对上浮：price+abs，封顶 0.99（SX；Poly 不用）。
+// limitPriceWithAbsSlip 买入限价绝对上浮：price+abs，封顶 0.99（Poly / SX 等限价吃单）。
 func limitPriceWithAbsSlip(price, abs float64) float64 {
 	if !(price > 0) {
 		return price
@@ -336,9 +334,8 @@ func limitPriceWithAbsSlip(price, abs float64) float64 {
 	return out
 }
 
-// AbsoluteSlipToPredictBps 把绝对价格滑点反算成 Predict API 的 slippageBps。
-// 买+isMinAmountOut：最差均价 = price/(1-s) = price+abs → s = abs/(price+abs)
-// 买+!isMinAmountOut / 卖：最差均价 = price*(1±s) → s = abs/price
+// AbsoluteSlipToPredictBps 把绝对价格滑点反算成 Predict API 的 slippageBps（策略固定份额：isMinAmountOut=false）。
+// 买/卖：最差均价 = price*(1±s) → s = abs/price
 func AbsoluteSlipToPredictBps(price, abs float64, sell, isMinAmountOut bool) int64 {
 	if !(price > 0) || !(abs > 0) {
 		return 0
