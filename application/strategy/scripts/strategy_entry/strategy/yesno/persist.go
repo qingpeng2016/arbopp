@@ -240,6 +240,7 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 		Status:       status,
 		OrderTrigger: persistententity.OrderTriggerRelayIn,
 		IsSim:        boolToSimFlag(orderIsSim(d, send)),
+		Node:         strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
 		ErrMsg:       errMsg,
 		SentAt:       now,
 	}
@@ -307,11 +308,12 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 		return false
 	}
 	if !hit.DryRun && d.OrderRepo != nil && row.ID > 0 {
-		orders := []*persistententity.ArbBinaryOrder{
-			orderForSide(d, strategyTypeYesNo, 0, mapKey, row.ID, now, 1, a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend),
-			orderForSide(d, strategyTypeYesNo, 0, mapKey, row.ID, now, 2, b, bYes, qty, bPx, hit.NoFill, hit.NoErr, hit.NoSend),
-		}
-		if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
+		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, row.ID, now,
+			a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend,
+			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
+		if len(orders) == 0 {
+			// 两腿均 relay：仅对端写 RELAY_IN
+		} else if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
 		} else if d.OnOrdersWritten != nil {
 			d.OnOrdersWritten(mapKey)
@@ -347,16 +349,28 @@ func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	return orderForSide(d, strategyType, backtestTaskID, mapKey, oppID, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
 }
 
+func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey string, oppID uint, sentAt time.Time,
+	a ExecSide, aYes bool, qty, aPx, aFill float64, aErr error, aSend watchgroup.SendResult,
+	b ExecSide, bYes bool, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
+	var out []*persistententity.ArbBinaryOrder
+	if o := orderForSide(d, strategyType, 0, mapKey, oppID, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
+		out = append(out, o)
+	}
+	if o := orderForSide(d, strategyType, 0, mapKey, oppID, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
+		out = append(out, o)
+	}
+	return out
+}
+
 func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+	if send.RoutedPeer {
+		return nil
+	}
 	side := "NO"
 	if buyYes {
 		side = "YES"
 	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
-	trigger := persistententity.OrderTriggerLocal
-	if send.RoutedPeer {
-		trigger = persistententity.OrderTriggerRelayOut
-	}
 	tp, ta, tq := orderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
@@ -369,21 +383,22 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		TradePrice: tp, TradeQty: tq, TradeAmount: ta,
 		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
 		Status:       status,
-		OrderTrigger: trigger,
+		OrderTrigger: persistententity.OrderTriggerLocal,
 		IsSim:        boolToSimFlag(orderIsSim(d, send)),
+		Node:         strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
 		ErrMsg:       errMsg,
 		SentAt:       sentAt,
 	}
 }
 
 func pickInboundClientOrderID(cmd noderelay.HedgeCmd, send watchgroup.SendResult, legCID string) string {
-	if cid := strings.TrimSpace(send.ClientOrderID); cid != "" {
-		return cid
-	}
 	if cid := strings.TrimSpace(cmd.ClientOrderID); cid != "" {
 		return cid
 	}
-	return legCID
+	if cid := strings.TrimSpace(legCID); cid != "" {
+		return cid
+	}
+	return strings.TrimSpace(send.ClientOrderID)
 }
 
 func orderIsSim(d PersistGrab, send watchgroup.SendResult) bool {
@@ -429,6 +444,11 @@ func orderTradeFill(px, fill float64) (tradePrice, tradeAmount, tradeQty decimal
 	tradePrice = decimal.NewFromFloat(px).Round(8)
 	tradeAmount = tradePrice.Mul(tradeQty).Round(8)
 	return tradePrice, tradeAmount, tradeQty
+}
+
+// OrderStatusFromSend 落库与 relay 日志共用口径。
+func OrderStatusFromSend(fill, qty float64, sendErr error, send watchgroup.SendResult) (status, errMsg string) {
+	return orderStatus(fill, qty, sendErr, send)
 }
 
 func orderStatus(fill, qty float64, sendErr error, send watchgroup.SendResult) (status, errMsg string) {

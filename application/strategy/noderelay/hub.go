@@ -16,8 +16,8 @@ import (
 // BookHandler applies mirror book on this node.
 type BookHandler func(BookPayload)
 
-// HedgeHandler executes hedge leg locally (broker) and returns ack payload for the peer.
-type HedgeHandler func(HedgeCmd) HedgeAck
+// HedgeHandler executes hedge leg locally (broker); 成交只写共享库 orders，不回 TCP HEDGE_ACK。
+type HedgeHandler func(HedgeCmd)
 
 // HedgeAckHandler applies peer execution result on the initiating node.
 type HedgeAckHandler func(HedgeAck)
@@ -176,23 +176,13 @@ func (h *Hub) serveConn(c net.Conn) {
 			if err := json.Unmarshal(raw, &cmd); err != nil || h.onHedge == nil {
 				continue
 			}
-			var ack HedgeAck
 			dedupeKey := HedgeLegDedupeKey(cmd)
 			if dedupeKey != "" {
 				if _, dup := h.seenHedge.LoadOrStore(dedupeKey, struct{}{}); dup {
-					ack = DuplicateHedgeAck(cmd)
+					continue
 				}
 			}
-			if ack.Type == "" {
-				ack = h.onHedge(cmd)
-			}
-			if ack.Type == "" {
-				ack.Type = "HEDGE_ACK"
-			}
-			if ack.TSUnixMs == 0 {
-				ack.TSUnixMs = time.Now().UnixMilli()
-			}
-			_ = writeFrame(c, ack)
+			h.onHedge(cmd)
 		case "HEDGE_ACK":
 			var ack HedgeAck
 			if err := json.Unmarshal(raw, &ack); err != nil || h.onHedgeAck == nil {

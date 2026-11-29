@@ -1289,7 +1289,7 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 		if err != nil {
 			return watchgroup.SendResult{}, err
 		}
-		// 对端 sim 执单后 HEDGE_ACK 回填本库；发起侧勿本地预填 fill。
+		// 对端写 RELAY_IN 到共享库；发起侧不落 RELAY_OUT 行。
 		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: cmd.ClientOrderID}, nil
 	}
 	if w.entry.Params().SimOrdersEnabled {

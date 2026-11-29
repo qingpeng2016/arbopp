@@ -25,7 +25,7 @@ func hedgeLegBookKey(cmd HedgeCmd) string {
 	return strings.TrimSpace(cmd.PlatformMarketOutcomeID)
 }
 
-// LegClientOrderID 发起侧 orders.client_order_id；ACK 按此回填 ROUTED_PEER 行。
+// LegClientOrderID HEDGE 腿关联键；对端 RELAY_IN 落库 client_order_id 与之对齐（共享库成对）。
 func LegClientOrderID(arbID string, cmd HedgeCmd) string {
 	if cid := strings.TrimSpace(cmd.ClientOrderID); cid != "" {
 		return cid

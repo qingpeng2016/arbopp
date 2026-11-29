@@ -337,7 +337,9 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey string, oppID ui
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		out = append(out, yesno.OrderForSide(d, strategyType, 0, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send))
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
+			out = append(out, o)
+		}
 	}
 	return out
 }

@@ -53,7 +53,7 @@ type HedgeCmd struct {
 	ClientOrderID           string  `json:"client_order_id,omitempty"`
 }
 
-// HedgeAck 对端执单结果回传发起节点（同一条 TCP 长连接）。
+// HedgeAck 历史帧类型；执单结果只写共享库 orders，不再经 TCP 回传。
 type HedgeAck struct {
 	Type              string  `json:"type"`
 	ArbID             string  `json:"arb_id,omitempty"`

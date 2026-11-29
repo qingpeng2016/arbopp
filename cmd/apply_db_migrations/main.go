@@ -31,6 +31,7 @@ func main() {
 		{"orders.trade_qty_amount", ensureOrdersTradeQtyAmount},
 		{"orders.order_trigger", ensureOrdersOrderTrigger},
 		{"orders.is_sim", ensureOrdersIsSim},
+		{"orders.node", ensureOrdersNode},
 		{"orders.notify_sent", ensureOrdersNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
@@ -431,6 +432,31 @@ func ensureOrdersIsSim(db *gorm.DB) error {
 WHERE is_sim = 0 AND (platform_order_id LIKE 'sim-%' OR client_order_id LIKE 'sim-%')`).Error
 	if !hasIndex(db, "orders", "idx_orders_is_sim") {
 		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_is_sim (is_sim, sent_at)`).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureOrdersNode(db *gorm.DB) error {
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	if !hasColumn(db, "orders", "node") {
+		after := "is_sim"
+		if !hasColumn(db, "orders", "is_sim") {
+			after = "order_trigger"
+		}
+		q := `ALTER TABLE orders
+  ADD COLUMN node varchar(16) NOT NULL DEFAULT ''
+    COMMENT '写单节点，同 conf.GetRunNode()'
+    AFTER ` + after
+		if err := db.Exec(q).Error; err != nil {
+			return err
+		}
+	}
+	if !hasIndex(db, "orders", "idx_orders_node") {
+		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_node (node, sent_at)`).Error; err != nil {
 			return err
 		}
 	}
