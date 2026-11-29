@@ -195,6 +195,23 @@ func (r *ArbBinaryOrderImpl) ListArbOppIDsPendingNotify(ctx context.Context, lim
 	return ids, nil
 }
 
+func (r *ArbBinaryOrderImpl) BackfillTradeAmount(ctx context.Context, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	res := r.db.WithContext(ctx).Exec(`
+UPDATE orders
+SET trade_price = price,
+    trade_amount = ROUND(price * trade_qty, 8)
+WHERE trade_qty > 0
+  AND price > 0
+  AND (trade_amount = 0 OR trade_price = 0)`)
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	return res.RowsAffected, nil
+}
+
 func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppID(ctx context.Context, arbOppID uint) error {
 	if arbOppID == 0 {
 		return nil

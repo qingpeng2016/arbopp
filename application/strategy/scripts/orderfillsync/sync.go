@@ -66,6 +66,11 @@ func (s *Sync) Run(ctx context.Context) {
 		return
 	}
 	start := time.Now()
+	if n, err := s.orderRepo.BackfillTradeAmount(ctx, defaultBatch); err != nil {
+		notification.SendErrorLog(ctx, "order_fill_sync-backfill-trade-amount", zap.Error(err))
+	} else if n > 0 {
+		logger.InfoZ(ctx, "order_fill_sync-backfill-trade-amount", zap.Int64("rows", n))
+	}
 	creds := s.loadCreds(ctx)
 	list, err := s.orderRepo.ListForFillSync(ctx, defaultBatch, true)
 	if err != nil {

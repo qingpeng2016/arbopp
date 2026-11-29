@@ -209,6 +209,7 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	if tokenID == "" {
 		tokenID = strings.TrimSpace(cmd.BookID)
 	}
+	tp, ta, tq := orderTradeFill(cmd.Px, send.Fill)
 	ord := &persistententity.ArbBinaryOrder{
 		StrategyType: strategyTypeYesNo, ArbOppID: row.ID, MapKey: mapKey, SideNo: 1,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
@@ -218,7 +219,8 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 		PlatformOrderID:         strings.TrimSpace(send.PlatformOrderID),
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(cmd.Px).Round(8), Qty: decimal.NewFromFloat(cmd.Qty).Round(8),
-		TradeQty: decimal.NewFromFloat(send.Fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
+		TradePrice: tp, TradeQty: tq, TradeAmount: ta,
+		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
 		Status:       status,
 		OrderTrigger: persistententity.OrderTriggerRelayIn,
 		IsSim:        boolToSimFlag(orderIsSim(d, send)),
@@ -339,6 +341,7 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	if send.RoutedPeer {
 		trigger = persistententity.OrderTriggerRelayOut
 	}
+	tp, ta, tq := orderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
 		ArbOppID: oppID, MapKey: mapKey, SideNo: sideNo,
@@ -347,7 +350,8 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		ClientOrderID: send.ClientOrderID, PlatformOrderID: send.PlatformOrderID,
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(px).Round(8), Qty: decimal.NewFromFloat(qty).Round(8),
-		TradeQty: decimal.NewFromFloat(fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
+		TradePrice: tp, TradeQty: tq, TradeAmount: ta,
+		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
 		Status:       status,
 		OrderTrigger: trigger,
 		IsSim:        boolToSimFlag(orderIsSim(d, send)),
@@ -388,6 +392,17 @@ func sideToken(platform, yesToken, noToken string, buyYes bool) string {
 		return strings.TrimSpace(yesToken)
 	}
 	return strings.TrimSpace(noToken)
+}
+
+// orderTradeFill 落库成交快照：无平台回补时（尤其 is_sim=1）用限价 px 作成交均价。
+func orderTradeFill(px, fill float64) (tradePrice, tradeAmount, tradeQty decimal.Decimal) {
+	tradeQty = decimal.NewFromFloat(fill).Round(8)
+	if fill <= 0 {
+		return decimal.Zero, decimal.Zero, tradeQty
+	}
+	tradePrice = decimal.NewFromFloat(px).Round(8)
+	tradeAmount = tradePrice.Mul(tradeQty).Round(8)
+	return tradePrice, tradeAmount, tradeQty
 }
 
 func orderStatus(fill, qty float64, sendErr error, send watchgroup.SendResult) (status, errMsg string) {
