@@ -40,6 +40,8 @@ type Level struct {
 type HedgeCmd struct {
 	Type                    string  `json:"type"`
 	ArbID                   string  `json:"arb_id,omitempty"`
+	// ArbOppNo Fire 前内存单号（与 arb_id 同值）；对端 RELAY 落库关联，不等 DB 自增 id。
+	ArbOppNo                string  `json:"arb_opp_no,omitempty"`
 	MapKey                  string  `json:"map_key"`
 	Platform                string  `json:"platform"`
 	BookID                  string  `json:"book_id"` // 与 BOOK.ID / 内存簿键一致

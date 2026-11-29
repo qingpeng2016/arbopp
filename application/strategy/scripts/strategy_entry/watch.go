@@ -1242,7 +1242,7 @@ func (w *watch) reserveFireOpportunity(mapKey, arbID, strategyType string) uint 
 		OppRepo:   w.entry.oppRepo,
 		SimOrders: w.entry.Params().SimOrdersEnabled,
 	}
-	id, err := yesno.ReserveFireOpportunity(ctx, pg, mapKey, arbID, strategyType)
+	id, err := yesno.ReserveFireOpportunity(ctx, pg, mapKey, arbID, arbID, strategyType)
 	if err != nil {
 		notification.SendErrorLog(ctx, "strategy_entry-ReserveFireOpportunityFailed",
 			zap.String("map_key", mapKey), zap.String("arb_id", arbID), zap.Error(err))
@@ -1360,8 +1360,7 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 			cmd.SideNo = relaySideNo
 		}
 		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
-		// 与发起方 legs 并发：仅 RELAY 发送前短等占位 id（本地腿先走，不占试算→发单热路径）。
-		cmd.InitiatorArbOppID = w.awaitFireArbOppID(2 * time.Second)
+		cmd.ArbOppNo = arbID
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err

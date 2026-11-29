@@ -41,6 +41,16 @@ func (r *captureOpportunityRepo) BatchCreate(_ context.Context, _ *gorm.DB, rows
 	return nil
 }
 
+func (r *captureOpportunityRepo) FindIDByArbOppNo(_ context.Context, arbOppNo string) (uint, error) {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	for _, row := range r.rows {
+		if row != nil && strings.TrimSpace(row.ArbOppNo) == arbOppNo {
+			return row.ID, nil
+		}
+	}
+	return 0, nil
+}
+
 func (r *captureOpportunityRepo) FindIDByFireArbID(_ context.Context, mapKey, arbID string) (uint, error) {
 	needle := `"arb_id":"` + strings.TrimSpace(arbID) + `"`
 	for _, row := range r.rows {
@@ -107,14 +117,20 @@ func TestSaveGrabHitPersistsBinaryLegPlatforms(t *testing.T) {
 		}
 	}
 	t.Run("live", func(t *testing.T) {
+		t.Setenv("RUN_NODE", "ALL")
 		repo := &captureOpportunityRepo{}
 		liveHit := hit
 		liveHit.DryRun = false
+		liveHit.ArbOppNo = "ALL-1700000000000000000"
+		liveHit.YesFill, liveHit.NoFill = 1, 1
 		SaveGrabHit(t.Context(), PersistGrab{OppRepo: repo}, "test-map", liveHit)
 		if len(repo.rows) != 1 {
 			t.Fatalf("saved %d opportunities, want 1", len(repo.rows))
 		}
 		row := repo.rows[0]
+		if row.ArbOppNo != liveHit.ArbOppNo {
+			t.Fatalf("arb_opp_no=%q want %q", row.ArbOppNo, liveHit.ArbOppNo)
+		}
 		checkLegs(t, row.Leg1Platform, row.Leg2Platform, row.Leg3Platform, row.Leg1OrderBooks, row.Leg2OrderBooks)
 	})
 	t.Run("backtest", func(t *testing.T) {
@@ -126,4 +142,13 @@ func TestSaveGrabHitPersistsBinaryLegPlatforms(t *testing.T) {
 		row := repo.rows[0]
 		checkLegs(t, row.Leg1Platform, row.Leg2Platform, row.Leg3Platform, row.Leg1OrderBooks, row.Leg2OrderBooks)
 	})
+}
+
+func TestArbOppNoFrom(t *testing.T) {
+	if got := ArbOppNoFrom("PRED-1", ""); got != "PRED-1" {
+		t.Fatalf("got %q", got)
+	}
+	if got := ArbOppNoFrom("", `{"arb_id":"ALL-2","ordered":true}`); got != "ALL-2" {
+		t.Fatalf("got %q", got)
+	}
 }

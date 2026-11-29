@@ -27,6 +27,16 @@ func (r *captureOpportunityRepo) BatchCreate(_ context.Context, _ *gorm.DB, rows
 	return nil
 }
 
+func (r *captureOpportunityRepo) FindIDByArbOppNo(_ context.Context, arbOppNo string) (uint, error) {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	for _, row := range r.rows {
+		if row != nil && strings.TrimSpace(row.ArbOppNo) == arbOppNo {
+			return row.ID, nil
+		}
+	}
+	return 0, nil
+}
+
 func (r *captureOpportunityRepo) FindIDByFireArbID(_ context.Context, mapKey, arbID string) (uint, error) {
 	needle := `"arb_id":"` + strings.TrimSpace(arbID) + `"`
 	for _, row := range r.rows {
@@ -126,13 +136,14 @@ func TestSaveGrabHitPersistsTripleLegPlatforms(t *testing.T) {
 }
 
 func TestSaveLiveReusesReservedOppID(t *testing.T) {
+	t.Setenv("RUN_NODE", "PRED")
 	repo := &captureOpportunityRepo{}
 	mk := "mk"
 	oppKind := OppKindNoTriple
-	repo.rows = []*entity.ArbBinaryOpportunity{{ID: 7, MapKey: &mk, OppKind: oppKind}}
+	repo.rows = []*entity.ArbBinaryOpportunity{{ID: 7, ArbOppNo: "PRED-7", MapKey: &mk, OppKind: oppKind}}
 	hit := minimalLiveTripleHit()
 	hit.DryRun = false
-	hit.ReservedOppID = 7
+	hit.ArbOppNo = "PRED-7"
 	if !SaveGrabHit(t.Context(), persistDeps{opp: repo}, mk, hit) {
 		t.Fatal("SaveGrabHit failed")
 	}
@@ -149,9 +160,10 @@ func TestSaveLiveResolveByArbID(t *testing.T) {
 	repo := &captureOpportunityRepo{}
 	mk := "mk"
 	ext := `{"arb_id":"PRED-onextwo-1","fire_stub":true}`
-	repo.rows = []*entity.ArbBinaryOpportunity{{ID: 9, MapKey: &mk, ExtData: &ext}}
+	repo.rows = []*entity.ArbBinaryOpportunity{{ID: 9, ArbOppNo: "PRED-onextwo-1", MapKey: &mk, ExtData: &ext}}
 	hit := minimalLiveTripleHit()
 	hit.DryRun = false
+	hit.ArbOppNo = "PRED-onextwo-1"
 	hit.ExtData = `{"arb_id":"PRED-onextwo-1","ordered":true}`
 	if !SaveGrabHit(t.Context(), persistDeps{opp: repo}, mk, hit) {
 		t.Fatal("SaveGrabHit failed")

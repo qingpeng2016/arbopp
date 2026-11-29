@@ -16,6 +16,7 @@ import (
 //	ONE_X2_NO_TRIPLE      平 NO      主 NO      客 NO
 type ArbBinaryOpportunity struct {
 	ID             uint             `gorm:"primaryKey;column:id;type:bigint unsigned;not null;autoIncrement"`
+	ArbOppNo       string           `gorm:"column:arb_opp_no;type:varchar(64);not null;default:''"`
 	OppKind        string           `gorm:"column:opp_kind;type:varchar(32);not null"`
 	MapKey              *string          `gorm:"column:map_key;type:varchar(192)"`
 	Category            *string          `gorm:"column:category;type:varchar(200)"`

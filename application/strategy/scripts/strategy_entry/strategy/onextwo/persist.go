@@ -216,7 +216,7 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	live := &persistententity.ArbBinaryOpportunity{
-		OppKind: bt.OppKind, MapKey: bt.MapKey,
+		ArbOppNo: yesno.ArbOppNoFrom(hit.ArbOppNo, hit.ExtData), OppKind: bt.OppKind, MapKey: bt.MapKey,
 		Category: bt.Category, SubCategory: bt.SubCategory,
 		Competition: bt.Competition, CompetitionEn: bt.CompetitionEn,
 		Leg1Platform: bt.Leg1Platform,
@@ -232,7 +232,7 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		ExtData: extDataPtr(hit.ExtData),
 	}
 	pg := yesno.PersistGrab{OppRepo: d.opp, SimOrders: d.simOrders}
-	oppID := yesno.ResolveFireOppID(runCtx, pg, mapKey, hit.ReservedOppID, hit.ExtData, 2*time.Second)
+	oppID := yesno.ResolveFireOppID(runCtx, pg, mapKey, hit.ReservedOppID, hit.ArbOppNo, hit.ExtData, 2*time.Second)
 	if oppID > 0 {
 		live.ID = oppID
 		if err := d.opp.Save(runCtx, nil, live); err != nil {
@@ -245,12 +245,13 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 	} else {
 		oppID = live.ID
 	}
-	if !hit.DryRun && d.order != nil && oppID > 0 {
+	arbNo := yesno.ArbOppNoFrom(hit.ArbOppNo, hit.ExtData)
+	if !hit.DryRun && d.order != nil && arbNo != "" {
 		strat := StrategyTypeYesTriple
 		if !hit.Pick.BuyYes {
 			strat = StrategyTypeNoTriple
 		}
-		orders := liveOrdersForHit(pg, strat, mapKey, oppID, hit, live.SnapshotAt)
+		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit, live.SnapshotAt)
 		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
 		} else if d.onOrdersWritten != nil {
@@ -331,7 +332,7 @@ func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPers
 	return
 }
 
-func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey string, oppID uint, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
+func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo string, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
 	pick := hit.Pick
 	out := make([]*persistententity.ArbBinaryOrder, 0, 3)
 	for i, leg := range pick.Legs {
@@ -345,7 +346,7 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey string, oppID ui
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
 			out = append(out, o)
 		}
 	}

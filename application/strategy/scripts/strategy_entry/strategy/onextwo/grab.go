@@ -19,7 +19,8 @@ type GrabHit struct {
 	Fills           [3]float64
 	FillErrs        [3]error
 	Sends           [3]watchgroup.SendResult
-	ReservedOppID   uint
+	ReservedOppID uint
+	ArbOppNo      string
 }
 
 func (r *Runner) grabOne(outcomeID uint, platform string, start time.Time) {
@@ -113,7 +114,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ordered := false
 	orderCapHit := false
 	arbID := ""
-	var reservedOppID uint
 	var fireStart, fireEnd time.Time
 	if tradeOK && !openBlocked {
 		if yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
@@ -134,9 +134,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				fireFn()
 			}
 			fireEnd = time.Now()
-			if r.w.Ops.AwaitFireArbOppID != nil {
-				reservedOppID = r.w.Ops.AwaitFireArbOppID(3 * time.Second)
-			}
 			r.noteFireLatency([]string{
 				tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
 			}, fireStart)
@@ -192,7 +189,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			})
 		} else if isTrade {
 			hit.DryRun = false
-			hit.ReservedOppID = reservedOppID
+			hit.ArbOppNo = arbID
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
 			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)

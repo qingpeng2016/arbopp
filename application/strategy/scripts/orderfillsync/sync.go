@@ -27,7 +27,7 @@ var terminalStatuses = map[string]struct{}{
 }
 
 // Sync 按 orders.platform_order_id 回查各平台成交，补全 trade_qty / trade_price / trade_amount / status / fee；
-// 同一 arb_opp_id 全部终态后回写 arb_binary_opportunity.arb_profit_amount。
+// 同一 arb_opp_no 全部终态后回写 arb_binary_opportunity.arb_profit_amount。
 type Sync struct {
 	orderRepo     persistentrepo.ArbBinaryOrderRepo
 	oppRepo       persistentrepo.ArbBinaryOpportunityRepo
@@ -78,7 +78,7 @@ func (s *Sync) Run(ctx context.Context) {
 		return
 	}
 	var okN, errN, profitN, skipN int
-	touchedOpp := make(map[uint]struct{})
+	touchedOppNo := make(map[string]struct{})
 	for _, row := range list {
 		if row.IsSim != 0 {
 			skipN++
@@ -128,9 +128,7 @@ func (s *Sync) Run(ctx context.Context) {
 						zap.Uint("id", row.ID), zap.Error(err))
 				} else {
 					okN++
-					if row.ArbOppID > 0 {
-						touchedOpp[row.ArbOppID] = struct{}{}
-					}
+					touchOppNoForProfit(row, touchedOppNo)
 				}
 				continue
 			}
@@ -159,12 +157,10 @@ func (s *Sync) Run(ctx context.Context) {
 			zap.Float64("trade_qty", fill), zap.Float64("trade_price", tradePx),
 			zap.Float64("fee", fee), zap.String("status", status))
 		okN++
-		if row.ArbOppID > 0 {
-			touchedOpp[row.ArbOppID] = struct{}{}
-		}
+		touchOppNoForProfit(row, touchedOppNo)
 	}
-	for oppID := range touchedOpp {
-		if s.maybeWriteOppProfit(ctx, oppID) {
+	for no := range touchedOppNo {
+		if s.maybeWriteOppProfitByNo(ctx, no) {
 			profitN++
 		}
 	}
@@ -175,14 +171,24 @@ func (s *Sync) Run(ctx context.Context) {
 		zap.Int("batch", len(list)), zap.Duration("elapsed", time.Since(start)))
 }
 
-func (s *Sync) maybeWriteOppProfit(ctx context.Context, arbOppID uint) bool {
-	if s.oppRepo == nil || arbOppID == 0 {
+func touchOppNoForProfit(row *persistententity.ArbBinaryOrder, touched map[string]struct{}) {
+	if row == nil {
+		return
+	}
+	if no := strings.TrimSpace(row.ArbOppNo); no != "" {
+		touched[no] = struct{}{}
+	}
+}
+
+func (s *Sync) maybeWriteOppProfitByNo(ctx context.Context, arbOppNo string) bool {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if s.oppRepo == nil || s.orderRepo == nil || arbOppNo == "" {
 		return false
 	}
-	orders, err := s.orderRepo.ListByArbOppID(ctx, arbOppID)
+	orders, err := s.orderRepo.ListByArbOppNo(ctx, arbOppNo)
 	if err != nil {
 		notification.SendErrorLog(ctx, "order_fill_sync-list-opp",
-			zap.Uint("arb_opp_id", arbOppID), zap.Error(err))
+			zap.String("arb_opp_no", arbOppNo), zap.Error(err))
 		return false
 	}
 	if len(orders) == 0 || !allOrdersTerminal(orders) {
@@ -192,13 +198,17 @@ func (s *Sync) maybeWriteOppProfit(ctx context.Context, arbOppID uint) bool {
 	if !ok {
 		return false
 	}
-	if err := s.oppRepo.UpdateArbProfitAmount(ctx, arbOppID, profit); err != nil {
+	oppID, _ := s.oppRepo.FindIDByArbOppNo(ctx, arbOppNo)
+	if oppID == 0 {
+		return false
+	}
+	if err := s.oppRepo.UpdateArbProfitAmount(ctx, oppID, profit); err != nil {
 		notification.SendErrorLog(ctx, "order_fill_sync-opp-profit",
-			zap.Uint("arb_opp_id", arbOppID), zap.Error(err))
+			zap.String("arb_opp_no", arbOppNo), zap.Uint("opp_id", oppID), zap.Error(err))
 		return false
 	}
 	logger.InfoZ(ctx, "order_fill_sync-opp-profit",
-		zap.Uint("arb_opp_id", arbOppID), zap.Float64("arb_profit_amount", profit))
+		zap.String("arb_opp_no", arbOppNo), zap.Uint("opp_id", oppID), zap.Float64("arb_profit_amount", profit))
 	return true
 }
 

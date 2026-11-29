@@ -14,6 +14,8 @@ type ArbBinaryOpportunityRepo interface {
 	Save(ctx context.Context, tx *gorm.DB, row *entity.ArbBinaryOpportunity) error
 	// FindIDByFireArbID 按 ext_data.arb_id + map_key 查发起方机会（RELAY 复用，避免对端再插一行）。
 	FindIDByFireArbID(ctx context.Context, mapKey, arbID string) (uint, error)
+	// FindIDByArbOppNo 按 arb_opp_no 查机会行（异步占位回填前 RELAY 落单写 arb_opp_no）。
+	FindIDByArbOppNo(ctx context.Context, arbOppNo string) (uint, error)
 	// UpdateArbProfitAmount 写入实盘成交回补利润。
 	UpdateArbProfitAmount(ctx context.Context, id uint, amount float64) error
 }

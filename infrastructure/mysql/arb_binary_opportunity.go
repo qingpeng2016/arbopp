@@ -80,6 +80,24 @@ func (r *ArbBinaryOpportunityImpl) FindIDByFireArbID(ctx context.Context, mapKey
 	return id, nil
 }
 
+func (r *ArbBinaryOpportunityImpl) FindIDByArbOppNo(ctx context.Context, arbOppNo string) (uint, error) {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
+		return 0, nil
+	}
+	var id uint
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOpportunity{}).
+		Select("id").
+		Where("arb_opp_no = ?", arbOppNo).
+		Order("id ASC").
+		Limit(1).
+		Pluck("id", &id).Error
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 func (r *ArbBinaryOpportunityImpl) UpdateArbProfitAmount(ctx context.Context, id uint, amount float64) error {
 	if id == 0 {
 		return nil

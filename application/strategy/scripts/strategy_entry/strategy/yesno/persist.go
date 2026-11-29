@@ -134,15 +134,22 @@ func FillsAligned(fills []float64, mismatchPct float64) (matched float64, ok boo
 }
 
 // ReserveFireOpportunity 双节点 Fire 前占位（watch 在 !IsNodeAllMode 时异步调用）；RELAY 与 SaveGrabHit 共用 arb_opp_id。ALL 模式勿调。
-func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, oppKind string) (uint, error) {
+func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbOppNo, arbID, oppKind string) (uint, error) {
 	if d.OppRepo == nil {
 		return 0, nil
 	}
 	mapKey = strings.TrimSpace(mapKey)
+	arbOppNo = strings.TrimSpace(arbOppNo)
 	arbID = strings.TrimSpace(arbID)
 	oppKind = strings.TrimSpace(oppKind)
-	if mapKey == "" || arbID == "" {
+	if arbOppNo == "" {
+		arbOppNo = arbID
+	}
+	if mapKey == "" || arbOppNo == "" {
 		return 0, nil
+	}
+	if arbID == "" {
+		arbID = arbOppNo
 	}
 	if oppKind == "" {
 		oppKind = strategyTypeYesNo
@@ -154,7 +161,7 @@ func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, o
 		"node":      strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
 	})
 	row := &persistententity.ArbBinaryOpportunity{
-		OppKind: oppKind, MapKey: strPtr(mapKey),
+		ArbOppNo: arbOppNo, OppKind: oppKind, MapKey: strPtr(mapKey),
 		Leg1Info: emptyLegJSON, Leg1OrderBooks: emptyLegJSON,
 		Leg2Info: emptyLegJSON, Leg2OrderBooks: emptyLegJSON,
 		Leg3Info: emptyLegJSON, Leg3OrderBooks: emptyLegJSON,
@@ -170,6 +177,18 @@ func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbID, o
 		return 0, err
 	}
 	return row.ID, nil
+}
+
+// ArbOppNoFrom 实盘关联键：GrabHit.ArbOppNo 或 ext_data.arb_id（ALL / 双节点通用）。
+func ArbOppNoFrom(arbOppNo, extData string) string {
+	if no := strings.TrimSpace(arbOppNo); no != "" {
+		return no
+	}
+	return fireArbIDFromExt(extData)
+}
+
+func arbOppNoForHit(hit GrabHit) string {
+	return ArbOppNoFrom(hit.ArbOppNo, hit.ExtData)
 }
 
 func fireArbIDFromExt(ext string) string {
@@ -211,12 +230,40 @@ func waitArbOppIDByFireArbID(ctx context.Context, d PersistGrab, mapKey, arbID s
 	return id
 }
 
-// ResolveFireOppID 双节点：ReservedOppID 或按 ext_data.arb_id 查占位行；--node=ALL 仅保留 reserved。
-func ResolveFireOppID(ctx context.Context, d PersistGrab, mapKey string, reservedOppID uint, extData string, maxWait time.Duration) uint {
+func waitArbOppIDByNo(ctx context.Context, d PersistGrab, arbOppNo string, maxWait time.Duration) uint {
+	if d.OppRepo == nil || maxWait <= 0 {
+		return 0
+	}
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
+		return 0
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		id, err := d.OppRepo.FindIDByArbOppNo(ctx, arbOppNo)
+		if err == nil && id > 0 {
+			return id
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	id, _ := d.OppRepo.FindIDByArbOppNo(ctx, arbOppNo)
+	return id
+}
+
+// ResolveFireOppID 双节点异步落库用：按 arb_opp_no / arb_id 等占位行 id；--node=ALL 通常直接 BatchCreate，不等待。
+func ResolveFireOppID(ctx context.Context, d PersistGrab, mapKey string, reservedOppID uint, arbOppNo, extData string, maxWait time.Duration) uint {
 	oppID := reservedOppID
 	if oppID == 0 && !conf.IsNodeAllMode() {
-		if aid := fireArbIDFromExt(extData); aid != "" {
-			oppID = waitArbOppIDByFireArbID(ctx, d, mapKey, aid, maxWait)
+		if no := strings.TrimSpace(arbOppNo); no != "" {
+			oppID = waitArbOppIDByNo(ctx, d, no, maxWait)
+		}
+		if oppID == 0 {
+			if aid := fireArbIDFromExt(extData); aid != "" {
+				oppID = waitArbOppIDByFireArbID(ctx, d, mapKey, aid, maxWait)
+			}
 		}
 	}
 	return oppID
@@ -260,12 +307,12 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	now := time.Now().UTC()
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	oppID := cmd.InitiatorArbOppID
-	if oppID == 0 {
-		oppID = waitArbOppIDByFireArbID(runCtx, d, mapKey, cmd.ArbID, 3*time.Second)
+	arbOppNo := strings.TrimSpace(cmd.ArbOppNo)
+	if arbOppNo == "" {
+		arbOppNo = strings.TrimSpace(cmd.ArbID)
 	}
-	if oppID == 0 {
-		return fmt.Errorf("relay hedge: no arb_opp_id for arb_id=%s map_key=%s", cmd.ArbID, mapKey)
+	if arbOppNo == "" {
+		return fmt.Errorf("relay hedge: missing arb_opp_no map_key=%s", mapKey)
 	}
 	status, errMsg := orderStatus(send.Fill, cmd.Qty, sendErr, send)
 	side := "NO"
@@ -291,7 +338,7 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	}
 	legCID := relayOrderClientOrderID(cmd)
 	ord := &persistententity.ArbBinaryOrder{
-		StrategyType: strategyType, ArbOppID: oppID, MapKey: mapKey, SideNo: sideNo,
+		StrategyType: strategyType, ArbOppNo: arbOppNo, MapKey: mapKey, SideNo: sideNo,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
 		PlatformMarketOutcomeID: pmo,
 		TokenID:                 tokenID,
@@ -354,7 +401,7 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	yes := decimal.NewFromFloat(yesPx).Round(8)
 	no := decimal.NewFromFloat(noPx).Round(8)
 	row := &persistententity.ArbBinaryOpportunity{
-		OppKind: "BINARY_YES_NO", MapKey: strPtr(mapKey),
+		ArbOppNo: arbOppNoForHit(hit), OppKind: "BINARY_YES_NO", MapKey: strPtr(mapKey),
 		Category: scope.Category, SubCategory: scope.SubCategory,
 		Competition: scope.Competition, CompetitionEn: scope.CompetitionEn,
 		Leg1Platform: watchgroup.LegPlatform(yesLeg.Platform),
@@ -370,7 +417,7 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	oppID := ResolveFireOppID(runCtx, d, mapKey, hit.ReservedOppID, hit.ExtData, 2*time.Second)
+	oppID := ResolveFireOppID(runCtx, d, mapKey, hit.ReservedOppID, hit.ArbOppNo, hit.ExtData, 2*time.Second)
 	if oppID > 0 {
 		row.ID = oppID
 		if err := d.OppRepo.Save(runCtx, nil, row); err != nil {
@@ -383,8 +430,9 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	} else {
 		oppID = row.ID
 	}
-	if !hit.DryRun && d.OrderRepo != nil && oppID > 0 {
-		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, oppID, now,
+	arbNo := arbOppNoForHit(hit)
+	if !hit.DryRun && d.OrderRepo != nil && arbNo != "" {
+		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, arbNo, now,
 			a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend,
 			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
 		if len(orders) == 0 {
@@ -421,24 +469,24 @@ func backtestOrderForSide(strategyType string, backtestTaskID uint, mapKey strin
 }
 
 // OrderForSide 实盘组合腿（写 orders）。
-func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
-	return orderForSide(d, strategyType, backtestTaskID, mapKey, oppID, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
+func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+	return orderForSide(d, strategyType, backtestTaskID, mapKey, arbOppNo, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
 }
 
-func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey string, oppID uint, sentAt time.Time,
+func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo string, sentAt time.Time,
 	a ExecSide, aYes bool, qty, aPx, aFill float64, aErr error, aSend watchgroup.SendResult,
 	b ExecSide, bYes bool, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
 	var out []*persistententity.ArbBinaryOrder
-	if o := orderForSide(d, strategyType, 0, mapKey, oppID, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
+	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
 		out = append(out, o)
 	}
-	if o := orderForSide(d, strategyType, 0, mapKey, oppID, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
+	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
 		out = append(out, o)
 	}
 	return out
 }
 
-func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
 	if send.RoutedPeer {
 		return nil
 	}
@@ -450,7 +498,7 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	tp, ta, tq := orderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
-		ArbOppID: oppID, MapKey: mapKey, SideNo: sideNo,
+		ArbOppNo: strings.TrimSpace(arbOppNo), MapKey: mapKey, SideNo: sideNo,
 		Platform: s.Platform, PlatformMarketOutcomeID: s.MarketID,
 		TokenID: sideToken(s.Platform, s.YesToken, s.NoToken, buyYes),
 		ClientOrderID: send.ClientOrderID, PlatformOrderID: send.PlatformOrderID,

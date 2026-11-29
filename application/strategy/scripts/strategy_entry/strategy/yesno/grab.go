@@ -46,6 +46,8 @@ type GrabHit struct {
 	SkipOrderReason      string
 	// ReservedOppID Fire 前同步预留的 arb_binary_opportunity.id（跨节点 RELAY 共用）。
 	ReservedOppID uint
+	// ArbOppNo Fire 前内存单号（与 arb_id 同值）；跨节点 orders 主关联键。
+	ArbOppNo string
 }
 
 // TryPickForOutcome 盘口更新后试算最优组合（回测扫描等只读路径，不落库）。
@@ -163,7 +165,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	ordered := false
 	orderCapHit := false
 	arbID := ""
-	var reservedOppID uint
 	var fireStart, fireEnd time.Time
 	if tradeOK && !openBlocked {
 		if TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
@@ -182,9 +183,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				fireFn()
 			}
 			fireEnd = time.Now()
-			if r.w.Ops.AwaitFireArbOppID != nil {
-				reservedOppID = r.w.Ops.AwaitFireArbOppID(3 * time.Second)
-			}
 			r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
 			if r.w.Ops.NoteOpenOrdersWritten != nil {
 				r.w.Ops.NoteOpenOrdersWritten(mapKey)
@@ -214,7 +212,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		if isTradeLeg {
 			hit.DryRun = false
-			hit.ReservedOppID = reservedOppID
+			hit.ArbOppNo = arbID
 			hit.YesFill, hit.NoFill, hit.YesErr, hit.NoErr = yesFill, noFill, yesErr, noErr
 			hit.YesSend, hit.NoSend = yesRes, noRes
 			hit.SkipOrderReason = ""

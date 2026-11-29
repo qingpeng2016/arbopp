@@ -142,13 +142,14 @@ func (r *ArbBinaryOrderImpl) updateOrderFill(ctx context.Context, id uint, trade
 	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).Where("id = ?", id).Updates(up).Error
 }
 
-func (r *ArbBinaryOrderImpl) ListByArbOppID(ctx context.Context, arbOppID uint) ([]*entity.ArbBinaryOrder, error) {
-	if arbOppID == 0 {
+func (r *ArbBinaryOrderImpl) ListByArbOppNo(ctx context.Context, arbOppNo string) ([]*entity.ArbBinaryOrder, error) {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
 		return nil, nil
 	}
 	var list []*entity.ArbBinaryOrder
 	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("arb_opp_id = ?", arbOppID).
+		Where("arb_opp_no = ?", arbOppNo).
 		Order("side_no asc, id asc").
 		Find(&list).Error
 	return list, err
@@ -174,27 +175,6 @@ func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, mapKey 
 	return n > 0, nil
 }
 
-func (r *ArbBinaryOrderImpl) ListArbOppIDsPendingNotify(ctx context.Context, limit int) ([]uint, error) {
-	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Select("DISTINCT arb_opp_id").
-		Where("notify_sent = 0").
-		Where("arb_opp_id > 0").
-		Where(`NOT EXISTS (
-			SELECT 1 FROM orders o2
-			WHERE o2.arb_opp_id = orders.arb_opp_id
-			  AND UPPER(TRIM(o2.status)) NOT IN ?
-		)`, orderTerminalStatuses).
-		Order("arb_opp_id asc")
-	if limit > 0 {
-		q = q.Limit(limit)
-	}
-	var ids []uint
-	if err := q.Pluck("arb_opp_id", &ids).Error; err != nil {
-		return nil, err
-	}
-	return ids, nil
-}
-
 func (r *ArbBinaryOrderImpl) BackfillTradeAmount(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 200
@@ -212,12 +192,34 @@ WHERE trade_qty > 0
 	return res.RowsAffected, nil
 }
 
-func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppID(ctx context.Context, arbOppID uint) error {
-	if arbOppID == 0 {
+func (r *ArbBinaryOrderImpl) ListArbOppNosPendingNotify(ctx context.Context, limit int) ([]string, error) {
+	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("DISTINCT arb_opp_no").
+		Where("notify_sent = 0").
+		Where("arb_opp_no <> ''").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM orders o2
+			WHERE o2.arb_opp_no = orders.arb_opp_no
+			  AND UPPER(TRIM(o2.status)) NOT IN ?
+		)`, orderTerminalStatuses).
+		Order("arb_opp_no asc")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var nos []string
+	if err := q.Pluck("arb_opp_no", &nos).Error; err != nil {
+		return nil, err
+	}
+	return nos, nil
+}
+
+func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
 		return nil
 	}
 	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("arb_opp_id = ?", arbOppID).
+		Where("arb_opp_no = ?", arbOppNo).
 		Update("notify_sent", 1).Error
 }
 

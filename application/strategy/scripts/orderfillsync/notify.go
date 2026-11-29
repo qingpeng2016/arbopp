@@ -31,9 +31,10 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 	fills := make([]float64, len(orders))
 	limits := make([]float64, len(orders))
 	fees := make([]float64, len(orders))
+	oppKey := strings.TrimSpace(orders[0].ArbOppNo)
 	fields := []notification.FieldPair{
 		{Key: "map_key", Value: mapKey},
-		{Key: "arb_opp_id", Value: strconv.FormatUint(uint64(orders[0].ArbOppID), 10)},
+		{Key: "arb_opp_no", Value: oppKey},
 		{Key: "strategy", Value: strat},
 	}
 	sim := false
@@ -105,7 +106,7 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		return err
 	}
 	logger.GetLogger().Info("order_fill_sync-order-notify",
-		zap.Uint("arb_opp_id", orders[0].ArbOppID),
+		zap.String("arb_opp_no", oppKey),
 		zap.String("map_key", mapKey),
 		zap.Bool("aligned", ok),
 		zap.Bool("sim", sim))
@@ -116,39 +117,38 @@ func (s *Sync) notifyPendingOrderResults(ctx context.Context) int {
 	if s == nil || s.orderRepo == nil {
 		return 0
 	}
-	ids, err := s.orderRepo.ListArbOppIDsPendingNotify(ctx, defaultBatch)
+	return s.notifyPendingByArbOppNo(ctx, fillShareMismatchPct(ctx, s.thresholdRepo))
+}
+
+func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) int {
+	nos, err := s.orderRepo.ListArbOppNosPendingNotify(ctx, defaultBatch)
 	if err != nil {
-		notification.SendErrorLog(ctx, "order_fill_sync-notify-list", zap.Error(err))
+		notification.SendErrorLog(ctx, "order_fill_sync-notify-list-no", zap.Error(err))
 		return 0
 	}
-	mismatch := fillShareMismatchPct(ctx, s.thresholdRepo)
 	var sent int
-	for _, arbOppID := range ids {
-		orders, err := s.orderRepo.ListByArbOppID(ctx, arbOppID)
+	for _, no := range nos {
+		orders, err := s.orderRepo.ListByArbOppNo(ctx, no)
 		if err != nil {
-			notification.SendErrorLog(ctx, "order_fill_sync-notify-opp",
-				zap.Uint("arb_opp_id", arbOppID), zap.Error(err))
+			notification.SendErrorLog(ctx, "order_fill_sync-notify-opp-no", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
 		}
 		if len(orders) == 0 || !allOrdersTerminal(orders) {
 			continue
 		}
-		// 单腿机会（如 HEDGE_RECV）不发组合套利结果，直接标记避免反复扫。
 		if len(orders) < 2 {
-			_ = s.orderRepo.MarkNotifySentByArbOppID(ctx, arbOppID)
+			_ = s.orderRepo.MarkNotifySentByArbOppNo(ctx, no)
 			continue
 		}
 		if ordersAlreadyNotified(orders) {
 			continue
 		}
 		if err := SendArbOppOrderResultAlert(ctx, orders, mismatch); err != nil {
-			notification.SendErrorLog(ctx, "order_fill_sync-notify-send",
-				zap.Uint("arb_opp_id", arbOppID), zap.Error(err))
+			notification.SendErrorLog(ctx, "order_fill_sync-notify-send", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
 		}
-		if err := s.orderRepo.MarkNotifySentByArbOppID(ctx, arbOppID); err != nil {
-			notification.SendErrorLog(ctx, "order_fill_sync-notify-mark",
-				zap.Uint("arb_opp_id", arbOppID), zap.Error(err))
+		if err := s.orderRepo.MarkNotifySentByArbOppNo(ctx, no); err != nil {
+			notification.SendErrorLog(ctx, "order_fill_sync-notify-mark", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
 		}
 		sent++
