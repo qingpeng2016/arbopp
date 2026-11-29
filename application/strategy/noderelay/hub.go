@@ -28,11 +28,12 @@ type Hub struct {
 	onHedge HedgeHandler
 	health PeerHealth
 
-	mu    sync.Mutex
-	conns map[string]*peerConn // publish target addr → conn
+	mu        sync.Mutex
+	conns     map[string]*peerConn // 数据：BOOK / HEDGE
+	ctrlConns map[string]*peerConn // 探活：仅 PING/PONG
 
 	pingSeq     atomic.Int64
-	pingPending sync.Map // addr -> time.Time
+	pingPending sync.Map // pingPendingKey(addr,true) -> time.Time
 
 	seenHedge sync.Map // arb_id → struct{}
 }
@@ -55,7 +56,8 @@ func NewHub(parent context.Context, prof *noderoute.Profile, onBook BookHandler,
 		onBook:  onBook,
 		onHedge: onHedge,
 		health:  health,
-		conns:   map[string]*peerConn{},
+		conns:     map[string]*peerConn{},
+		ctrlConns: map[string]*peerConn{},
 	}
 	for _, e := range prof.Edges {
 		addr := strings.TrimSpace(e.PublishTo)
@@ -63,7 +65,9 @@ func NewHub(parent context.Context, prof *noderoute.Profile, onBook BookHandler,
 			continue
 		}
 		h.conns[addr] = &peerConn{addr: addr}
-		go h.dialLoop(addr)
+		h.ctrlConns[addr] = &peerConn{addr: addr}
+		go h.dialLoop(addr, false)
+		go h.dialLoop(addr, true)
 	}
 	go h.listen()
 	return h
@@ -196,6 +200,11 @@ func (h *Hub) pingPendingLookup(remote string) (sent time.Time, pendingKey strin
 			if !noderoute.PeerAddrMatch(cfg, remote) {
 				continue
 			}
+			if v, hit := h.pingPending.Load(pingPendingKey(cfg, true)); hit {
+				if t, ok2 := v.(time.Time); ok2 {
+					return t, pingPendingKey(cfg, true), true
+				}
+			}
 			if v, hit := h.pingPending.Load(cfg); hit {
 				if t, ok2 := v.(time.Time); ok2 {
 					return t, cfg, true
@@ -206,6 +215,14 @@ func (h *Hub) pingPendingLookup(remote string) (sent time.Time, pendingKey strin
 	return time.Time{}, "", false
 }
 
+func pingPendingKey(addr string, ctrl bool) string {
+	addr = strings.TrimSpace(addr)
+	if ctrl {
+		return addr + "#ctrl"
+	}
+	return addr
+}
+
 func peerRemoteKey(c net.Conn) string {
 	if c == nil || c.RemoteAddr() == nil {
 		return ""
@@ -213,7 +230,7 @@ func peerRemoteKey(c net.Conn) string {
 	return strings.TrimSpace(c.RemoteAddr().String())
 }
 
-func (h *Hub) dialLoop(addr string) {
+func (h *Hub) dialLoop(addr string, ctrl bool) {
 	backoff := time.Second
 	for {
 		select {
@@ -232,19 +249,23 @@ func (h *Hub) dialLoop(addr string) {
 		}
 		backoff = time.Second
 		_ = setTCPNoDelay(c)
-		h.setConn(addr, c)
+		h.setConn(addr, c, ctrl)
 		h.serveConn(c)
-		h.setConn(addr, nil)
+		h.setConn(addr, nil, ctrl)
 	}
 }
 
-func (h *Hub) setConn(addr string, c net.Conn) {
+func (h *Hub) setConn(addr string, c net.Conn, ctrl bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	pc, ok := h.conns[addr]
+	m := h.conns
+	if ctrl {
+		m = h.ctrlConns
+	}
+	pc, ok := m[addr]
 	if !ok {
 		pc = &peerConn{addr: addr}
-		h.conns[addr] = pc
+		m[addr] = pc
 	}
 	pc.mu.Lock()
 	if pc.conn != nil {
@@ -254,7 +275,7 @@ func (h *Hub) setConn(addr string, c net.Conn) {
 	pc.mu.Unlock()
 }
 
-// PingPeers 每轮风控前调用一次（周期由 risk_relay_check_interval_sec 决定，非 5s 推书）。
+// PingPeers 每轮风控前调用一次（走 #ctrl 专用连接，与 BOOK 分流）。
 func (h *Hub) PingPeers() {
 	if h == nil {
 		return
@@ -269,15 +290,16 @@ func (h *Hub) PingPeers() {
 	}
 	h.mu.Unlock()
 	for _, a := range addrs {
-		if v, ok := h.pingPending.Load(a); ok {
+		pkey := pingPendingKey(a, true)
+		if v, ok := h.pingPending.Load(pkey); ok {
 			if sent, ok2 := v.(time.Time); ok2 && time.Since(sent) < 30*time.Second {
 				continue
 			}
-			h.pingPending.Delete(a)
+			h.pingPending.Delete(pkey)
 		}
 		sentAt := time.Now()
-		if err := h.writeAddr(a, msg); err == nil {
-			h.pingPending.Store(a, sentAt)
+		if err := h.writeCtrl(a, msg); err == nil {
+			h.pingPending.Store(pkey, sentAt)
 		}
 	}
 }
@@ -339,8 +361,20 @@ func (h *Hub) broadcast(v any) {
 }
 
 func (h *Hub) writeAddr(addr string, v any) error {
+	return h.writeConn(addr, v, false)
+}
+
+func (h *Hub) writeCtrl(addr string, v any) error {
+	return h.writeConn(addr, v, true)
+}
+
+func (h *Hub) writeConn(addr string, v any, ctrl bool) error {
 	h.mu.Lock()
-	pc, ok := h.conns[addr]
+	m := h.conns
+	if ctrl {
+		m = h.ctrlConns
+	}
+	pc, ok := m[addr]
 	h.mu.Unlock()
 	if !ok || pc == nil {
 		return errors.New("peer not configured")

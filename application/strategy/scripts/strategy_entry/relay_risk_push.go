@@ -14,12 +14,17 @@ func (e *Entry) startRelayBookPushLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			iv := 5 * time.Second
+			iv := time.Duration(0)
 			if e.relayRisk != nil {
 				iv = e.relayRisk.Config().BookPushInterval
 			}
 			if iv <= 0 {
-				iv = 5 * time.Second
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(30 * time.Second):
+					continue
+				}
 			}
 			t := time.NewTimer(iv)
 			select {

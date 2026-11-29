@@ -12,7 +12,7 @@ type Envelope struct {
 	Type string `json:"type"`
 }
 
-// BookPayload mirror book push (official WS → TCP peers).
+// BookPayload mirror quote relay (official WS → TCP peers; typically top-of-book only).
 type BookPayload struct {
 	Type     string  `json:"type"`
 	MapKey   string  `json:"map_key"`

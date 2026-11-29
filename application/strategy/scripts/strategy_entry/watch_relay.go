@@ -35,7 +35,10 @@ func (w *watch) ingestMirrorBook(p noderelay.BookPayload) {
 	w.write(e)
 }
 
-// maybeRelayBook 本机官方 WS 更新内存簿后，按当前 Books 全量扇出（非仅 *_all_book 原始包）。
+// relayBookTopLevels TCP 镜像仅推各边最优价量（套利 yes/no 按卖一发单）。
+const relayBookTopLevels = 1
+
+// maybeRelayBook 本机官方 WS 更新后，向 peer 推送受影响 book 的 BBO（非整本 L2）。
 func (w *watch) maybeRelayBook(e event) {
 	if w == nil || w.entry == nil || e.Mirror {
 		return
@@ -209,8 +212,12 @@ func bookToRelayLevels(in []book.Level) []noderelay.Level {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]noderelay.Level, len(in))
-	for i := range in {
+	n := relayBookTopLevels
+	if n <= 0 || n >= len(in) {
+		n = len(in)
+	}
+	out := make([]noderelay.Level, n)
+	for i := 0; i < n; i++ {
 		out[i] = noderelay.Level{Price: in[i].Price, Size: in[i].Size}
 	}
 	return out

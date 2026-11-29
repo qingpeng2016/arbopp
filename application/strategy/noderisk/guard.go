@@ -40,6 +40,7 @@ type platState struct {
 	lastBookRx    time.Time
 	gotBook       bool
 	lastRTT       time.Duration
+	lastRTTAt     time.Time
 	okStreak      int
 	lastTripAt    time.Time
 	tripExtra     map[string]string // 熔断时详情，重复 Lark 沿用
@@ -192,21 +193,11 @@ func (g *Guard) OnPeerRTT(remoteAddr string, rtt time.Duration) {
 	if plat == "" {
 		return
 	}
-	cfg := g.Config()
 	g.mu.Lock()
 	st := g.platState(plat)
 	st.lastRTT = rtt
-	tripped := st.tripped
-	reason := st.reason
+	st.lastRTTAt = time.Now()
 	g.mu.Unlock()
-
-	if !cfg.Enabled {
-		return
-	}
-	// RTT 是否在阈值内，仅在 evaluate 周期统一判定（对齐 check_interval_sec）。
-	if tripped && strings.Contains(reason, "rtt") {
-		g.bumpOK(plat)
-	}
 }
 
 // RecordMirrorBook 对端推送的镜像簿到达（任意 TCP 方向）。
@@ -273,11 +264,37 @@ func (g *Guard) run() {
 // riskCycle 一轮风控：读 DB 阈值 → PING（测 RTT）→ evaluate（含 RTT/BOOK/连接）。
 func (g *Guard) riskCycle() {
 	g.Reload(g.ctx)
+	pingAt := time.Now()
 	if g.hubPing != nil {
 		g.hubPing()
 	}
-	time.Sleep(50 * time.Millisecond)
+	g.waitRTTAfterPing(pingAt, 3*time.Second)
 	g.evaluate()
+}
+
+// waitRTTAfterPing 探活 PING 后等待 PONG，避免用上一轮 inflated RTT 评估。
+func (g *Guard) waitRTTAfterPing(pingAt time.Time, maxWait time.Duration) {
+	if maxWait <= 0 {
+		return
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		all := true
+		for _, plat := range g.platforms {
+			g.mu.RLock()
+			st, ok := g.plat[plat]
+			fresh := ok && st != nil && !st.lastRTTAt.IsZero() && st.lastRTTAt.After(pingAt)
+			g.mu.RUnlock()
+			if !fresh {
+				all = false
+				break
+			}
+		}
+		if all && len(g.platforms) > 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func (g *Guard) evaluate() {
@@ -288,10 +305,7 @@ func (g *Guard) evaluate() {
 	now := time.Now()
 	grace := cfg.BookStale
 	if grace <= 0 {
-		grace = 15 * time.Second
-	}
-	if push := cfg.BookPushInterval; push > 0 && grace < 2*push {
-		grace = 2 * push
+		grace = 120 * time.Second
 	}
 
 	for _, plat := range g.platforms {

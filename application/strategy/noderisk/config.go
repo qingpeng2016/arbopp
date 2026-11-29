@@ -34,9 +34,9 @@ func defaultConfig() Config {
 	return Config{
 		Enabled:          true,
 		CheckInterval:    60 * time.Second,
-		MaxRTT:           500 * time.Millisecond,
-		BookStale:        12 * time.Second,
-		BookPushInterval: 5 * time.Second,
+		MaxRTT:           600 * time.Millisecond,
+		BookStale:        120 * time.Second,
+		BookPushInterval: 0, // 0=关闭定时全量推书，仅 WS 增量 BBO relay
 		RecoverOKSamples: 3,
 		AlertRepeat:      5 * time.Minute,
 	}
@@ -60,8 +60,12 @@ func LoadConfig(ctx context.Context, repo persistentrepo.ConfigStrategyThreshold
 	if v, ok := thresholdSec(ctx, repo, KeyBookStaleSec); ok && v > 0 {
 		c.BookStale = time.Duration(v) * time.Second
 	}
-	if v, ok := thresholdSec(ctx, repo, KeyBookPushIntervalSec); ok && v > 0 {
-		c.BookPushInterval = time.Duration(v) * time.Second
+	if v, ok := thresholdSec(ctx, repo, KeyBookPushIntervalSec); ok {
+		if v <= 0 {
+			c.BookPushInterval = 0
+		} else {
+			c.BookPushInterval = time.Duration(v) * time.Second
+		}
 	}
 	if v, ok := thresholdInt(ctx, repo, KeyRecoverOKSamples); ok && v > 0 {
 		c.RecoverOKSamples = v
