@@ -62,8 +62,12 @@ type Entry struct {
 	openOrderKeysBox atomic.Value
 	// warnKalshiKey 没有 Kalshi 签名账户时只打一次日志。
 	warnKalshiKey atomic.Bool
-	// orderCount 本进程实盘 Fire 占坑次数（模拟盘不占坑、不计数）。
+	// orderCount 本进程 Fire 占坑次数（与 max_order_count 共用）。
 	orderCount       atomic.Int64
+	fireCooldownMu   sync.Mutex
+	fireCooldown     map[string]time.Time // map_key → 冷却截止
+	mapKeyPinsMu     sync.Mutex
+	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
@@ -210,15 +214,53 @@ func (e *Entry) OrderCount() int64 {
 	return e.orderCount.Load()
 }
 
-// TryConsumeOrderSlot 下单前占一次名额：已达 MaxOrderCount 则 false（只写机会表）。
-// MaxOrderCount≤0 表示不限制，仍递增计数。热路径不读库。
-// 模拟盘不占配额、不因上限挡 Fire（仍走 SimulateSend / HEDGE / 落库 is_sim=1）。
-func (e *Entry) TryConsumeOrderSlot() bool {
+// mapKeyFireCooldown 同一 map_key 成功 Fire 后的短冷却（sim/实盘一致，防 WS 连打）。
+const mapKeyFireCooldown = 3 * time.Second
+
+// openOrderPersistGrace 异步落库 + 对端 RELAY_IN 写入前，内存先挡一段时间。
+const openOrderPersistGrace = 5 * time.Second
+
+// MapKeyInFireCooldown 冷却期内视为「有未完成单」，阻塞新开仓。
+func (e *Entry) MapKeyInFireCooldown(mapKey string) bool {
 	if e == nil {
 		return false
 	}
-	if e.Params().SimOrdersEnabled {
-		return true
+	mapKey = strings.TrimSpace(mapKey)
+	if mapKey == "" {
+		return false
+	}
+	now := time.Now()
+	e.fireCooldownMu.Lock()
+	defer e.fireCooldownMu.Unlock()
+	if e.fireCooldown == nil {
+		return false
+	}
+	until, ok := e.fireCooldown[mapKey]
+	return ok && now.Before(until)
+}
+
+// MarkMapKeyFireCooldown Fire 成功后调用。
+func (e *Entry) MarkMapKeyFireCooldown(mapKey string) {
+	if e == nil {
+		return
+	}
+	mapKey = strings.TrimSpace(mapKey)
+	if mapKey == "" {
+		return
+	}
+	e.fireCooldownMu.Lock()
+	defer e.fireCooldownMu.Unlock()
+	if e.fireCooldown == nil {
+		e.fireCooldown = make(map[string]time.Time)
+	}
+	e.fireCooldown[mapKey] = time.Now().Add(mapKeyFireCooldown)
+}
+
+// TryConsumeOrderSlot 下单前占一次名额：已达 MaxOrderCount 则 false（只写机会表）。
+// MaxOrderCount≤0 表示不限制，仍递增计数。热路径不读库。
+func (e *Entry) TryConsumeOrderSlot() bool {
+	if e == nil {
+		return false
 	}
 	max := e.Params().MaxOrderCount
 	if max <= 0 {
@@ -243,7 +285,6 @@ func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 		keys, err := e.orderRepo.ListNonTerminalMapKeys(ctx)
 		if err != nil {
 			notification.SendErrorLog(ctx, "strategy_entry-ListNonTerminalMapKeysFailed", zap.Error(err))
-			// 失败时保留旧缓存，避免误放开重复下单。
 			if v := e.openOrderKeysBox.Load(); v != nil {
 				return
 			}
@@ -256,6 +297,48 @@ func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 			}
 		}
 	}
+	now := time.Now()
+	var toUnpin []string
+	e.mapKeyPinsMu.Lock()
+	for k, since := range e.mapKeyPins {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			delete(e.mapKeyPins, k)
+			continue
+		}
+		if now.Sub(since) < openOrderPersistGrace {
+			out[trimmed] = struct{}{}
+			continue
+		}
+		if e.orderRepo == nil {
+			out[trimmed] = struct{}{}
+			continue
+		}
+		nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, trimmed)
+		if err != nil {
+			out[trimmed] = struct{}{}
+			continue
+		}
+		if nt {
+			out[trimmed] = struct{}{}
+		} else {
+			toUnpin = append(toUnpin, k)
+		}
+	}
+	for _, k := range toUnpin {
+		if k != "" {
+			delete(e.mapKeyPins, k)
+		}
+	}
+	e.mapKeyPinsMu.Unlock()
+	e.fireCooldownMu.Lock()
+	for k, until := range e.fireCooldown {
+		k = strings.TrimSpace(k)
+		if k != "" && now.Before(until) {
+			out[k] = struct{}{}
+		}
+	}
+	e.fireCooldownMu.Unlock()
 	e.openOrderKeysBox.Store(out)
 }
 
@@ -265,6 +348,12 @@ func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	if e == nil || mapKey == "" {
 		return false
 	}
+	e.mapKeyPinsMu.Lock()
+	_, pinned := e.mapKeyPins[mapKey]
+	e.mapKeyPinsMu.Unlock()
+	if pinned {
+		return true
+	}
 	v := e.openOrderKeysBox.Load()
 	if v == nil {
 		return false
@@ -273,12 +362,42 @@ func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	return ok
 }
 
-// MarkMapKeyOpenOrders 实盘落单后立刻记入内存，等下次 reconcile / fill sync 清掉。
-func (e *Entry) MarkMapKeyOpenOrders(mapKey string) {
+// TryAcquireMapKeyFire Fire 前原子占住 map_key（防并发 WS 在落库前连打）。
+func (e *Entry) TryAcquireMapKeyFire(mapKey string) bool {
+	mapKey = strings.TrimSpace(mapKey)
+	if e == nil || mapKey == "" {
+		return false
+	}
+	if e.MapKeyInFireCooldown(mapKey) || e.MapKeyHasOpenOrders(mapKey) {
+		return false
+	}
+	e.mapKeyPinsMu.Lock()
+	defer e.mapKeyPinsMu.Unlock()
+	if e.mapKeyPins == nil {
+		e.mapKeyPins = make(map[string]time.Time)
+	}
+	if _, ok := e.mapKeyPins[mapKey]; ok {
+		return false
+	}
+	e.mapKeyPins[mapKey] = time.Now()
+	e.mergeOpenOrderKey(mapKey)
+	go e.scheduleMapKeyOpenRefresh(mapKey)
+	return true
+}
+
+// ReleaseMapKeyFire 占坑后未真正发单时释放（如已达 max_order_count）。
+func (e *Entry) ReleaseMapKeyFire(mapKey string) {
 	mapKey = strings.TrimSpace(mapKey)
 	if e == nil || mapKey == "" {
 		return
 	}
+	e.mapKeyPinsMu.Lock()
+	delete(e.mapKeyPins, mapKey)
+	e.mapKeyPinsMu.Unlock()
+	e.removeOpenOrderKey(mapKey)
+}
+
+func (e *Entry) mergeOpenOrderKey(mapKey string) {
 	cur := map[string]struct{}{}
 	if v := e.openOrderKeysBox.Load(); v != nil {
 		for k := range v.(map[string]struct{}) {
@@ -287,6 +406,77 @@ func (e *Entry) MarkMapKeyOpenOrders(mapKey string) {
 	}
 	cur[mapKey] = struct{}{}
 	e.openOrderKeysBox.Store(cur)
+}
+
+func (e *Entry) removeOpenOrderKey(mapKey string) {
+	cur := map[string]struct{}{}
+	if v := e.openOrderKeysBox.Load(); v != nil {
+		for k := range v.(map[string]struct{}) {
+			if k != mapKey {
+				cur[k] = struct{}{}
+			}
+		}
+	}
+	e.openOrderKeysBox.Store(cur)
+}
+
+// MarkMapKeyOpenOrders 落库/异步写单后刷新 pin（Fire 前已 TryAcquire 时主要为延长保护窗）。
+func (e *Entry) MarkMapKeyOpenOrders(mapKey string) {
+	mapKey = strings.TrimSpace(mapKey)
+	if e == nil || mapKey == "" {
+		return
+	}
+	e.mapKeyPinsMu.Lock()
+	if e.mapKeyPins == nil {
+		e.mapKeyPins = make(map[string]time.Time)
+	}
+	e.mapKeyPins[mapKey] = time.Now()
+	e.mapKeyPinsMu.Unlock()
+	e.mergeOpenOrderKey(mapKey)
+}
+
+// scheduleMapKeyOpenRefresh 落库/对端写单后提前刷新内存终态（不等 20s reconcile）。
+func (e *Entry) scheduleMapKeyOpenRefresh(mapKey string) {
+	if e == nil {
+		return
+	}
+	mapKey = strings.TrimSpace(mapKey)
+	if mapKey == "" {
+		return
+	}
+	for _, d := range []time.Duration{400 * time.Millisecond, 2 * time.Second, 6 * time.Second} {
+		time.Sleep(d)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		e.refreshMapKeyOpenState(ctx, mapKey)
+		cancel()
+	}
+}
+
+func (e *Entry) refreshMapKeyOpenState(ctx context.Context, mapKey string) {
+	if e == nil || e.orderRepo == nil {
+		return
+	}
+	mapKey = strings.TrimSpace(mapKey)
+	if mapKey == "" {
+		return
+	}
+	e.mapKeyPinsMu.Lock()
+	since, pinned := e.mapKeyPins[mapKey]
+	e.mapKeyPinsMu.Unlock()
+	if !pinned {
+		return
+	}
+	if time.Since(since) < openOrderPersistGrace {
+		return
+	}
+	nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, mapKey)
+	if err != nil || nt {
+		return
+	}
+	e.mapKeyPinsMu.Lock()
+	delete(e.mapKeyPins, mapKey)
+	e.mapKeyPinsMu.Unlock()
+	e.removeOpenOrderKey(mapKey)
 }
 
 // Run 启动监控循环。已经在跑时直接返回。

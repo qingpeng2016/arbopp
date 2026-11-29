@@ -19,6 +19,7 @@ type GrabHit struct {
 	Fills           [3]float64
 	FillErrs        [3]error
 	Sends           [3]watchgroup.SendResult
+	ReservedOppID   uint
 }
 
 func (r *Runner) grabOne(outcomeID uint, platform string, start time.Time) {
@@ -112,18 +113,26 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ordered := false
 	orderCapHit := false
 	arbID := ""
+	var reservedOppID uint
 	var fireStart, fireEnd time.Time
 	if tradeOK && !openBlocked {
-		if yesno.TryConsumeOrderSlot(&r.w.Ops) {
+		if yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
+			if !yesno.TryConsumeOrderSlot(&r.w.Ops) {
+				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				orderCapHit = true
+			} else {
 			arbID = yesno.NewArbID()
 			fireStart = time.Now()
 			strategyType := StrategyTypeYesTriple
 			if !tradePick.BuyYes {
 				strategyType = StrategyTypeNoTriple
 			}
+			if r.w.Ops.ReserveFireOpportunity != nil {
+				reservedOppID = r.w.Ops.ReserveFireOpportunity(mapKey, arbID, strategyType)
+			}
 			fireFn := func() { fills, fillErrs, sends = fireTriple(r, tradePick) }
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyType, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyType, reservedOppID, fireFn)
 			} else {
 				fireFn()
 			}
@@ -135,8 +144,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				r.w.Ops.NoteOpenOrdersWritten(mapKey)
 			}
 			ordered = true
-		} else {
-			orderCapHit = true
+			}
 		}
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
@@ -188,6 +196,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			})
 		} else if isTrade {
 			hit.DryRun = false
+			hit.ReservedOppID = reservedOppID
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
 			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)

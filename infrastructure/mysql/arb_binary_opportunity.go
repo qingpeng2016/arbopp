@@ -45,6 +45,19 @@ func (r *ArbBinaryOpportunityImpl) BatchCreate(ctx context.Context, tx *gorm.DB,
 	return tx.WithContext(ctx).CreateInBatches(list, 100).Error
 }
 
+func (r *ArbBinaryOpportunityImpl) Save(ctx context.Context, tx *gorm.DB, row *entity.ArbBinaryOpportunity) error {
+	if row == nil {
+		return nil
+	}
+	if tx == nil {
+		tx = r.db
+	}
+	if row.ID == 0 {
+		return tx.WithContext(ctx).Create(row).Error
+	}
+	return tx.WithContext(ctx).Save(row).Error
+}
+
 func (r *ArbBinaryOpportunityImpl) UpdateArbProfitAmount(ctx context.Context, id uint, amount float64) error {
 	if id == 0 {
 		return nil

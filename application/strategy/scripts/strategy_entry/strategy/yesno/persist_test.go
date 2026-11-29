@@ -31,7 +31,29 @@ type captureOpportunityRepo struct {
 }
 
 func (r *captureOpportunityRepo) BatchCreate(_ context.Context, _ *gorm.DB, rows []*entity.ArbBinaryOpportunity) error {
-	r.rows = append(r.rows, rows...)
+	for _, row := range rows {
+		if row != nil && row.ID == 0 {
+			row.ID = uint(len(r.rows) + 1)
+		}
+		r.rows = append(r.rows, row)
+	}
+	return nil
+}
+
+func (r *captureOpportunityRepo) Save(_ context.Context, _ *gorm.DB, row *entity.ArbBinaryOpportunity) error {
+	if row == nil {
+		return nil
+	}
+	for i, existing := range r.rows {
+		if existing != nil && existing.ID == row.ID && row.ID > 0 {
+			r.rows[i] = row
+			return nil
+		}
+	}
+	if row.ID == 0 {
+		row.ID = uint(len(r.rows) + 1)
+	}
+	r.rows = append(r.rows, row)
 	return nil
 }
 

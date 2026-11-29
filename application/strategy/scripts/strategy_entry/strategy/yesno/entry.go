@@ -140,9 +140,6 @@ func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
 	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {
 		return false
 	}
-	if ops.SimOrdersEnabled != nil && ops.SimOrdersEnabled() {
-		return false
-	}
 	return ops.MapKeyHasOpenOrders(mapKey)
 }
 
@@ -152,6 +149,22 @@ func TryConsumeOrderSlot(ops *watchgroup.Ops) bool {
 		return true
 	}
 	return ops.TryConsumeOrderSlot()
+}
+
+// TryAcquireMapKeyFire Fire 前占 map_key，避免并发 WS 重复下单。
+func TryAcquireMapKeyFire(ops *watchgroup.Ops, mapKey string) bool {
+	if ops == nil || ops.TryAcquireMapKeyFire == nil {
+		return true
+	}
+	return ops.TryAcquireMapKeyFire(mapKey)
+}
+
+// ReleaseMapKeyFire 占 map_key 后未发单时释放。
+func ReleaseMapKeyFire(ops *watchgroup.Ops, mapKey string) {
+	if ops == nil || ops.ReleaseMapKeyFire == nil {
+		return
+	}
+	ops.ReleaseMapKeyFire(mapKey)
 }
 
 // OrderCountSnapshot 已下单次数与内存上限。

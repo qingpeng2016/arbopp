@@ -78,6 +78,7 @@ type watch struct {
 	wsPersistLast map[string]time.Time
 	fireArbID         atomic.Value // string
 	fireStrategyType  atomic.Value // string
+	fireArbOppID      atomic.Uint64
 }
 
 // newWatch 为一组 map_key 建内存盘口，并记下 token、ticker 对应哪条结果。
@@ -168,17 +169,29 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			if w.entry == nil {
 				return false
 			}
-			// 模拟盘：不因 ROUTED_PEER 等未终态阻塞同 map_key 再次 Fire（relay ACK 可能滞后）。
-			if w.entry.Params().SimOrdersEnabled {
-				return false
+			if w.entry.MapKeyInFireCooldown(mapKey) {
+				return true
 			}
 			return w.entry.MapKeyHasOpenOrders(mapKey)
 		},
+		TryAcquireMapKeyFire: func(mapKey string) bool {
+			if w.entry == nil {
+				return false
+			}
+			return w.entry.TryAcquireMapKeyFire(mapKey)
+		},
+		ReleaseMapKeyFire: func(mapKey string) {
+			if w.entry == nil {
+				return
+			}
+			w.entry.ReleaseMapKeyFire(mapKey)
+		},
 		NoteOpenOrdersWritten: func(mapKey string) {
-			if w.entry == nil || w.entry.Params().SimOrdersEnabled {
+			if w.entry == nil {
 				return
 			}
 			w.entry.MarkMapKeyOpenOrders(mapKey)
+			w.entry.MarkMapKeyFireCooldown(mapKey)
 		},
 		TryConsumeOrderSlot: func() bool {
 			if w.entry == nil {
@@ -193,7 +206,8 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			return w.entry.OrderCount(), w.entry.Params().MaxOrderCount
 		},
 		BookAgeMs:     w.bookAgeMs,
-		WithFireArbID: w.withFireArbID,
+		ReserveFireOpportunity: w.reserveFireOpportunity,
+		WithFireArbID:          w.withFireArbID,
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {
 				return false
@@ -1218,7 +1232,26 @@ func (w *watch) predictSlippage() broker.PredictSlippage {
 	return broker.PredictSlippage{Abs: abs}
 }
 
-func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
+func (w *watch) reserveFireOpportunity(mapKey, arbID, strategyType string) uint {
+	if w == nil || w.entry == nil || w.entry.oppRepo == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	pg := yesno.PersistGrab{
+		OppRepo:   w.entry.oppRepo,
+		SimOrders: w.entry.Params().SimOrdersEnabled,
+	}
+	id, err := yesno.ReserveFireOpportunity(ctx, pg, mapKey, arbID, strategyType)
+	if err != nil {
+		notification.SendErrorLog(ctx, "strategy_entry-ReserveFireOpportunityFailed",
+			zap.String("map_key", mapKey), zap.String("arb_id", arbID), zap.Error(err))
+		return 0
+	}
+	return id
+}
+
+func (w *watch) withFireArbID(arbID, strategyType string, arbOppID uint, fn func()) {
 	if fn == nil {
 		return
 	}
@@ -1231,6 +1264,10 @@ func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	if strategyType != "" {
 		w.fireStrategyType.Store(strategyType)
 		defer w.fireStrategyType.Store("")
+	}
+	if arbOppID > 0 {
+		w.fireArbOppID.Store(uint64(arbOppID))
+		defer w.fireArbOppID.Store(0)
 	}
 	fn()
 }
@@ -1278,9 +1315,12 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 		if v := w.fireArbID.Load(); v != nil {
 			if id, _ := v.(string); strings.TrimSpace(id) != "" {
 				arbID = strings.TrimSpace(id)
-				cmd.ArbID = arbID
 			}
 		}
+		if arbID == "" {
+			arbID = yesno.NewArbID()
+		}
+		cmd.ArbID = arbID
 		if v := w.fireStrategyType.Load(); v != nil {
 			if st, _ := v.(string); strings.TrimSpace(st) != "" {
 				cmd.StrategyType = strings.TrimSpace(st)
@@ -1290,6 +1330,7 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, re
 			cmd.SideNo = relaySideNo
 		}
 		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
+		cmd.InitiatorArbOppID = uint(w.fireArbOppID.Load())
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err

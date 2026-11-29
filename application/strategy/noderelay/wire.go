@@ -51,6 +51,8 @@ type HedgeCmd struct {
 	StrategyType            string  `json:"strategy_type,omitempty"` // BINARY_YES_NO / ONE_X2_* 
 	SideNo                  uint8   `json:"side_no,omitempty"`       // 组合内腿序号 1–3
 	ClientOrderID           string  `json:"client_order_id,omitempty"`
+	// InitiatorArbOppID 发起方 Fire 前写入共享库的 arb_binary_opportunity.id；对端 RELAY_IN 复用。
+	InitiatorArbOppID uint `json:"initiator_arb_opp_id,omitempty"`
 }
 
 // HedgeAck 历史帧类型；执单结果只写共享库 orders，不再经 TCP 回传。

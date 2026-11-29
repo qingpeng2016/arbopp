@@ -22,6 +22,10 @@ type Ops struct {
 	CanTrade             func(platform string) bool
 	// MapKeyHasOpenOrders 未终态订单阻塞（内存，reconcile 刷库）。
 	MapKeyHasOpenOrders func(mapKey string) bool
+	// TryAcquireMapKeyFire Fire 前占 map_key；false=仍有未终态或已被其它协程占用。
+	TryAcquireMapKeyFire func(mapKey string) bool
+	// ReleaseMapKeyFire 占 map_key 后未发单时释放。
+	ReleaseMapKeyFire func(mapKey string)
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
@@ -36,8 +40,10 @@ type Ops struct {
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
 	BookAgeMs func(platform string) int64
-	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type（跨腿 HEDGE 关联用）。
-	WithFireArbID func(arbID, strategyType string, fn func())
+	// ReserveFireOpportunity Fire 前同步预留 arb_binary_opportunity.id（跨节点共用 arb_opp_id）。
+	ReserveFireOpportunity func(mapKey, arbID, strategyType string) uint
+	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type + arb_opp_id（跨腿 HEDGE 关联用）。
+	WithFireArbID func(arbID, strategyType string, arbOppID uint, fn func())
 	// SimOrdersEnabled 当前是否模拟下单（写 orders.is_sim）。
 	SimOrdersEnabled func() bool
 	OppRepo               func() persistentrepo.ArbBinaryOpportunityRepo
