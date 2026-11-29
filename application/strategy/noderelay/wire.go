@@ -48,6 +48,9 @@ type HedgeCmd struct {
 	BuyYes                  bool    `json:"buy_yes"`
 	Px                      float64 `json:"px"`
 	Qty                     float64 `json:"qty"`
+	StrategyType            string  `json:"strategy_type,omitempty"` // BINARY_YES_NO / ONE_X2_* 
+	SideNo                  uint8   `json:"side_no,omitempty"`       // 组合内腿序号 1–3
+	ClientOrderID           string  `json:"client_order_id,omitempty"`
 }
 
 // HedgeAck 对端执单结果回传发起节点（同一条 TCP 长连接）。
@@ -79,9 +82,10 @@ func DuplicateHedgeAck(cmd HedgeCmd) HedgeAck {
 		BuyYes:   cmd.BuyYes,
 		Px:       cmd.Px,
 		Qty:      cmd.Qty,
-		Status:   "DUPLICATE",
-		ErrMsg:   "duplicate arb_id",
-		TSUnixMs: time.Now().UnixMilli(),
+		Status:          "DUPLICATE",
+		ErrMsg:          "duplicate hedge leg",
+		ClientOrderID:   LegClientOrderID(cmd.ArbID, cmd),
+		TSUnixMs:        time.Now().UnixMilli(),
 	}
 }
 

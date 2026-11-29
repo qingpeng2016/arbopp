@@ -196,7 +196,7 @@ func (s outcomeSender) Send(side Side, buyYes bool, px, qty float64) (watchgroup
 	if s.r.w.Ops.SendOnOutcome == nil {
 		return watchgroup.SendResult{}, nil
 	}
-	return s.r.w.Ops.SendOnOutcome(side.Index, buyYes, px, qty)
+	return s.r.w.Ops.SendOnOutcome(side.Index, buyYes, px, qty, 0)
 }
 
 func (s outcomeSender) Flatten(side Side, boughtYes bool, mine, other float64) {

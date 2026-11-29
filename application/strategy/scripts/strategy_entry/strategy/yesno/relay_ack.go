@@ -13,6 +13,13 @@ import (
 )
 
 // BuildHedgeAck 对端执单回报，走与本地 orderStatus 同一套口径。
+func legAckClientOrderID(cmd noderelay.HedgeCmd, send watchgroup.SendResult) string {
+	if cid := strings.TrimSpace(send.ClientOrderID); cid != "" {
+		return cid
+	}
+	return noderelay.LegClientOrderID(cmd.ArbID, cmd)
+}
+
 func BuildHedgeAck(cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error) noderelay.HedgeAck {
 	status, errMsg := orderStatus(send.Fill, cmd.Qty, sendErr, send)
 	return noderelay.HedgeAck{
@@ -28,7 +35,7 @@ func BuildHedgeAck(cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr e
 		ErrMsg:            errMsg,
 		Fill:              send.Fill,
 		Fee:               send.Fee,
-		ClientOrderID:     strings.TrimSpace(send.ClientOrderID),
+		ClientOrderID:     legAckClientOrderID(cmd, send),
 		PlatformOrderID:   strings.TrimSpace(send.PlatformOrderID),
 		TSUnixMs:          time.Now().UnixMilli(),
 	}
@@ -73,7 +80,10 @@ func applyOutboundHedgeAck(ctx context.Context, d PersistGrab, ack noderelay.Hed
 		return true, nil
 	}
 	var row *persistententity.ArbBinaryOrder
-	if arbID != "" {
+	cid := strings.TrimSpace(ack.ClientOrderID)
+	if cid != "" {
+		row, err = d.OrderRepo.FindByClientOrderID(ctx, cid)
+	} else if arbID != "" {
 		row, err = d.OrderRepo.FindByClientOrderID(ctx, arbID)
 	} else {
 		row, err = d.OrderRepo.FindLatestRoutedPeer(ctx, mapKey, platform)
@@ -95,7 +105,7 @@ func applyOutboundHedgeAck(ctx context.Context, d PersistGrab, ack noderelay.Hed
 	if status == "DUPLICATE" {
 		status = "ERROR"
 		if strings.TrimSpace(ack.ErrMsg) == "" {
-			ack.ErrMsg = "duplicate arb_id on peer"
+			ack.ErrMsg = "duplicate hedge leg on peer"
 		}
 	}
 	// 保留发起侧 client_order_id（= arb_id）；只回填对端平台单号。

@@ -137,7 +137,7 @@ func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) noderelay.HedgeAck {
 		err := fmt.Errorf("hedge platform %s not local on this node", cmd.Platform)
 		return yesno.BuildHedgeAck(cmd, watchgroup.SendResult{}, err)
 	}
-	res, err := r.ws.sendOnOutcome(idx, cmd.BuyYes, cmd.Px, cmd.Qty)
+	res, err := r.ws.sendOnOutcome(idx, cmd.BuyYes, cmd.Px, cmd.Qty, cmd.SideNo)
 	persist := yesno.PersistGrab{
 		OppRepo:            e.oppRepo,
 		OrderRepo:          e.orderRepo,

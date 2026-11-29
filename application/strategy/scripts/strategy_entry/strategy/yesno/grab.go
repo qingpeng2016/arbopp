@@ -170,7 +170,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 			}
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, fireFn)
 			} else {
 				fireFn()
 			}

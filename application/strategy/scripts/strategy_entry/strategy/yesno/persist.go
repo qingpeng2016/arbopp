@@ -179,8 +179,12 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 		"platform":  cmd.Platform,
 		"book_id":   strings.TrimSpace(cmd.BookID),
 	})
+	oppKind := "HEDGE_RECV"
+	if st := strings.TrimSpace(cmd.StrategyType); st != "" {
+		oppKind = st
+	}
 	row := &persistententity.ArbBinaryOpportunity{
-		OppKind: "HEDGE_RECV", MapKey: strPtr(mapKey),
+		OppKind: oppKind, MapKey: strPtr(mapKey),
 		Leg1Platform: watchgroup.LegPlatform(cmd.Platform),
 		Leg1Info:     emptyLegJSON, Leg1OrderBooks: emptyLegJSON,
 		Leg2Info: emptyLegJSON, Leg2OrderBooks: emptyLegJSON, Leg3Info: emptyLegJSON, Leg3OrderBooks: emptyLegJSON,
@@ -210,12 +214,24 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 		tokenID = strings.TrimSpace(cmd.BookID)
 	}
 	tp, ta, tq := orderTradeFill(cmd.Px, send.Fill)
+	strategyType := strings.TrimSpace(cmd.StrategyType)
+	if strategyType == "" {
+		strategyType = strategyTypeYesNo
+	}
+	sideNo := cmd.SideNo
+	if sideNo == 0 {
+		sideNo = 1
+	}
+	legCID := strings.TrimSpace(cmd.ClientOrderID)
+	if legCID == "" {
+		legCID = noderelay.LegClientOrderID(cmd.ArbID, cmd)
+	}
 	ord := &persistententity.ArbBinaryOrder{
-		StrategyType: strategyTypeYesNo, ArbOppID: row.ID, MapKey: mapKey, SideNo: 1,
+		StrategyType: strategyType, ArbOppID: row.ID, MapKey: mapKey, SideNo: sideNo,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
 		PlatformMarketOutcomeID: pmo,
 		TokenID:                 tokenID,
-		ClientOrderID:           strings.TrimSpace(send.ClientOrderID),
+		ClientOrderID:           pickInboundClientOrderID(cmd, send, legCID),
 		PlatformOrderID:         strings.TrimSpace(send.PlatformOrderID),
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(cmd.Px).Round(8), Qty: decimal.NewFromFloat(cmd.Qty).Round(8),
@@ -358,6 +374,16 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		ErrMsg:       errMsg,
 		SentAt:       sentAt,
 	}
+}
+
+func pickInboundClientOrderID(cmd noderelay.HedgeCmd, send watchgroup.SendResult, legCID string) string {
+	if cid := strings.TrimSpace(send.ClientOrderID); cid != "" {
+		return cid
+	}
+	if cid := strings.TrimSpace(cmd.ClientOrderID); cid != "" {
+		return cid
+	}
+	return legCID
 }
 
 func orderIsSim(d PersistGrab, send watchgroup.SendResult) bool {

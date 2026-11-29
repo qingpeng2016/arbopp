@@ -76,7 +76,8 @@ type watch struct {
 	wsHealth      *wsHealth
 	wsPersistMu   sync.Mutex
 	wsPersistLast map[string]time.Time
-	fireArbID     atomic.Value // string
+	fireArbID         atomic.Value // string
+	fireStrategyType  atomic.Value // string
 }
 
 // newWatch 为一组 map_key 建内存盘口，并记下 token、ticker 对应哪条结果。
@@ -1208,14 +1209,19 @@ func (w *watch) predictSlippage() broker.PredictSlippage {
 	return broker.PredictSlippage{Abs: abs}
 }
 
-func (w *watch) withFireArbID(arbID string, fn func()) {
+func (w *watch) withFireArbID(arbID, strategyType string, fn func()) {
 	if fn == nil {
 		return
 	}
 	arbID = strings.TrimSpace(arbID)
+	strategyType = strings.TrimSpace(strategyType)
 	if arbID != "" {
 		w.fireArbID.Store(arbID)
 		defer w.fireArbID.Store("")
+	}
+	if strategyType != "" {
+		w.fireStrategyType.Store(strategyType)
+		defer w.fireStrategyType.Store("")
 	}
 	fn()
 }
@@ -1235,7 +1241,7 @@ func (w *watch) bookAgeMs(platform string) int64 {
 	return time.Since(t).Milliseconds()
 }
 
-func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
+func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, relaySideNo uint8) (watchgroup.SendResult, error) {
 	if outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) || w.entry == nil {
 		return watchgroup.SendResult{}, nil
 	}
@@ -1266,15 +1272,21 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64) (w
 				cmd.ArbID = arbID
 			}
 		}
+		if v := w.fireStrategyType.Load(); v != nil {
+			if st, _ := v.(string); strings.TrimSpace(st) != "" {
+				cmd.StrategyType = strings.TrimSpace(st)
+			}
+		}
+		if relaySideNo > 0 {
+			cmd.SideNo = relaySideNo
+		}
+		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err
 		}
-		if w.entry.Params().SimOrdersEnabled {
-			// 对端 sim 执单后 HEDGE_ACK 回填本库；发起侧勿本地预填 fill。
-			return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: arbID}, nil
-		}
-		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: arbID}, nil
+		// 对端 sim 执单后 HEDGE_ACK 回填本库；发起侧勿本地预填 fill。
+		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: cmd.ClientOrderID}, nil
 	}
 	if w.entry.Params().SimOrdersEnabled {
 		return broker.SimulateSend(px, qty), nil

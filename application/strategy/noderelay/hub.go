@@ -177,8 +177,9 @@ func (h *Hub) serveConn(c net.Conn) {
 				continue
 			}
 			var ack HedgeAck
-			if id := strings.TrimSpace(cmd.ArbID); id != "" {
-				if _, dup := h.seenHedge.LoadOrStore(id, struct{}{}); dup {
+			dedupeKey := HedgeLegDedupeKey(cmd)
+			if dedupeKey != "" {
+				if _, dup := h.seenHedge.LoadOrStore(dedupeKey, struct{}{}); dup {
 					ack = DuplicateHedgeAck(cmd)
 				}
 			}

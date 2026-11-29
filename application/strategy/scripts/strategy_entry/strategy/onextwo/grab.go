@@ -117,9 +117,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		if yesno.TryConsumeOrderSlot(&r.w.Ops) {
 			arbID = yesno.NewArbID()
 			fireStart = time.Now()
+			strategyType := StrategyTypeYesTriple
+			if !tradePick.BuyYes {
+				strategyType = StrategyTypeNoTriple
+			}
 			fireFn := func() { fills, fillErrs, sends = fireTriple(r, tradePick) }
 			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, fireFn)
+				r.w.Ops.WithFireArbID(arbID, strategyType, fireFn)
 			} else {
 				fireFn()
 			}
@@ -255,7 +259,7 @@ func fireTriple(r *Runner, pick TriplePick) (fills [3]float64, errs [3]error, se
 			if r.w.Ops.SendOnOutcome == nil {
 				return
 			}
-			res, err := r.w.Ops.SendOnOutcome(pick.Legs[i].Index, pick.BuyYes, pick.Prices[i], pick.Qty)
+			res, err := r.w.Ops.SendOnOutcome(pick.Legs[i].Index, pick.BuyYes, pick.Prices[i], pick.Qty, uint8(i+1))
 			sends[i], fills[i], errs[i] = res, res.Fill, err
 		}()
 	}

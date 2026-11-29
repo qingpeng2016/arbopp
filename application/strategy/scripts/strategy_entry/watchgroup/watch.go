@@ -28,7 +28,7 @@ type Ops struct {
 	TryConsumeOrderSlot func() bool
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。
 	OrderCountSnapshot func() (placed, max int64)
-	SendOnOutcome      func(outcomeIndex int, buyYes bool, px, qty float64) (SendResult, error)
+	SendOnOutcome      func(outcomeIndex int, buyYes bool, px, qty float64, relaySideNo uint8) (SendResult, error)
 	FlattenOnOutcome   func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
@@ -36,8 +36,8 @@ type Ops struct {
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
 	BookAgeMs func(platform string) int64
-	// WithFireArbID 实盘 Fire 窗口内注入 arb_id（跨腿 HEDGE 关联用）。
-	WithFireArbID func(arbID string, fn func())
+	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type（跨腿 HEDGE 关联用）。
+	WithFireArbID func(arbID, strategyType string, fn func())
 	// SimOrdersEnabled 当前是否模拟下单（写 orders.is_sim）。
 	SimOrdersEnabled func() bool
 	OppRepo               func() persistentrepo.ArbBinaryOpportunityRepo
