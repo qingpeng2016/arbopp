@@ -211,6 +211,17 @@ func waitArbOppIDByFireArbID(ctx context.Context, d PersistGrab, mapKey, arbID s
 	return id
 }
 
+// ResolveFireOppID 双节点：ReservedOppID 或按 ext_data.arb_id 查占位行；--node=ALL 仅保留 reserved。
+func ResolveFireOppID(ctx context.Context, d PersistGrab, mapKey string, reservedOppID uint, extData string, maxWait time.Duration) uint {
+	oppID := reservedOppID
+	if oppID == 0 && !conf.IsNodeAllMode() {
+		if aid := fireArbIDFromExt(extData); aid != "" {
+			oppID = waitArbOppIDByFireArbID(ctx, d, mapKey, aid, maxWait)
+		}
+	}
+	return oppID
+}
+
 // SaveGrabHitAsync Fire 后异步落库，不占用 WS→下单热路径（未发单不写机会表）。
 func SaveGrabHitAsync(d PersistGrab, mapKey string, hit GrabHit) {
 	if hit.DryRun {
@@ -359,12 +370,7 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	oppID := hit.ReservedOppID
-	if oppID == 0 && !conf.IsNodeAllMode() {
-		if aid := fireArbIDFromExt(hit.ExtData); aid != "" {
-			oppID = waitArbOppIDByFireArbID(runCtx, d, mapKey, aid, 2*time.Second)
-		}
-	}
+	oppID := ResolveFireOppID(runCtx, d, mapKey, hit.ReservedOppID, hit.ExtData, 2*time.Second)
 	if oppID > 0 {
 		row.ID = oppID
 		if err := d.OppRepo.Save(runCtx, nil, row); err != nil {

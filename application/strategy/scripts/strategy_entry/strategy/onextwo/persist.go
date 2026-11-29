@@ -231,7 +231,8 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		BookUpdatedAt: bt.BookUpdatedAt, SnapshotAt: bt.SnapshotAt, SnapshotAtMs: bt.SnapshotAtMs,
 		ExtData: extDataPtr(hit.ExtData),
 	}
-	oppID := hit.ReservedOppID
+	pg := yesno.PersistGrab{OppRepo: d.opp, SimOrders: d.simOrders}
+	oppID := yesno.ResolveFireOppID(runCtx, pg, mapKey, hit.ReservedOppID, hit.ExtData, 2*time.Second)
 	if oppID > 0 {
 		live.ID = oppID
 		if err := d.opp.Save(runCtx, nil, live); err != nil {
@@ -249,7 +250,6 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		if !hit.Pick.BuyYes {
 			strat = StrategyTypeNoTriple
 		}
-		pg := yesno.PersistGrab{SimOrders: d.simOrders}
 		orders := liveOrdersForHit(pg, strat, mapKey, oppID, hit, live.SnapshotAt)
 		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
