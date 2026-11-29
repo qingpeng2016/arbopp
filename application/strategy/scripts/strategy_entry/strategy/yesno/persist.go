@@ -34,6 +34,8 @@ type PersistGrab struct {
 	LegOrderBooks      func(outcomeIndex int, buyYes bool) string
 	// OnOrdersWritten 实盘写 orders 成功后回调（刷新内存未终态集合）。
 	OnOrdersWritten func(mapKey string)
+	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
+	SimOrders bool
 
 	BacktestTaskID    uint
 	BacktestOppRepo   persistentrepo.BacktestArbBinaryOpportunityRepo
@@ -266,7 +268,11 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(cmd.Px).Round(8), Qty: decimal.NewFromFloat(cmd.Qty).Round(8),
 		TradeQty: decimal.NewFromFloat(send.Fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
-		Status: status, OrderTrigger: persistententity.OrderTriggerRelayIn, ErrMsg: errMsg, SentAt: now,
+		Status:       status,
+		OrderTrigger: persistententity.OrderTriggerRelayIn,
+		IsSim:        boolToSimFlag(orderIsSim(d, send)),
+		ErrMsg:       errMsg,
+		SentAt:       now,
 	}
 	if err := d.OrderRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOrder{ord}); err != nil {
 		return err
@@ -333,8 +339,8 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	if !hit.DryRun && d.OrderRepo != nil && row.ID > 0 {
 		orders := []*persistententity.ArbBinaryOrder{
-			orderForSide(strategyTypeYesNo, 0, mapKey, row.ID, now, 1, a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend),
-			orderForSide(strategyTypeYesNo, 0, mapKey, row.ID, now, 2, b, bYes, qty, bPx, hit.NoFill, hit.NoErr, hit.NoSend),
+			orderForSide(d, strategyTypeYesNo, 0, mapKey, row.ID, now, 1, a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend),
+			orderForSide(d, strategyTypeYesNo, 0, mapKey, row.ID, now, 2, b, bYes, qty, bPx, hit.NoFill, hit.NoErr, hit.NoSend),
 		}
 		if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
@@ -368,11 +374,11 @@ func backtestOrderForSide(strategyType string, backtestTaskID uint, mapKey strin
 }
 
 // OrderForSide 实盘组合腿（写 orders）。
-func OrderForSide(strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
-	return orderForSide(strategyType, backtestTaskID, mapKey, oppID, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
+func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+	return orderForSide(d, strategyType, backtestTaskID, mapKey, oppID, sentAt, sideNo, s, buyYes, qty, px, fill, sendErr, send)
 }
 
-func orderForSide(strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
+func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey string, oppID uint, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {
 	side := "NO"
 	if buyYes {
 		side = "YES"
@@ -391,8 +397,28 @@ func orderForSide(strategyType string, backtestTaskID uint, mapKey string, oppID
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(px).Round(8), Qty: decimal.NewFromFloat(qty).Round(8),
 		TradeQty: decimal.NewFromFloat(fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
-		Status: status, OrderTrigger: trigger, ErrMsg: errMsg, SentAt: sentAt,
+		Status:       status,
+		OrderTrigger: trigger,
+		IsSim:        boolToSimFlag(orderIsSim(d, send)),
+		ErrMsg:       errMsg,
+		SentAt:       sentAt,
 	}
+}
+
+func orderIsSim(d PersistGrab, send watchgroup.SendResult) bool {
+	if d.SimOrders {
+		return true
+	}
+	oid := strings.TrimSpace(send.PlatformOrderID)
+	cid := strings.TrimSpace(send.ClientOrderID)
+	return strings.HasPrefix(oid, "sim-") || strings.HasPrefix(cid, "sim-")
+}
+
+func boolToSimFlag(sim bool) int {
+	if sim {
+		return 1
+	}
+	return 0
 }
 
 func sideLabel(platform string, buyYes bool) string {

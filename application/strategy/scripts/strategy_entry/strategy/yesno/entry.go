@@ -236,6 +236,9 @@ func (r *Runner) grabPersist() PersistGrab {
 	if ops.SnapshotAtMs != nil {
 		pg.SnapshotAtMs = ops.SnapshotAtMs
 	}
+	if ops.SimOrdersEnabled != nil {
+		pg.SimOrders = ops.SimOrdersEnabled()
+	}
 	return pg
 }
 

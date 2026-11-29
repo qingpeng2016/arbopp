@@ -30,6 +30,7 @@ func main() {
 		{"orders.fill_meta", ensureOrdersFillMeta},
 		{"orders.trade_qty_amount", ensureOrdersTradeQtyAmount},
 		{"orders.order_trigger", ensureOrdersOrderTrigger},
+		{"orders.is_sim", ensureOrdersIsSim},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
 	}
@@ -404,6 +405,29 @@ func ensureOrdersOrderTrigger(db *gorm.DB) error {
 WHERE UPPER(TRIM(status)) = 'ROUTED_PEER' AND UPPER(TRIM(order_trigger)) = 'LOCAL'`).Error
 	if !hasIndex(db, "orders", "idx_orders_trigger") {
 		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_trigger (order_trigger, sent_at)`).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureOrdersIsSim(db *gorm.DB) error {
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	if !hasColumn(db, "orders", "is_sim") {
+		q := `ALTER TABLE orders
+  ADD COLUMN is_sim tinyint(1) NOT NULL DEFAULT 0
+    COMMENT '1=模拟盘订单，不回查交易所成交'
+    AFTER order_trigger`
+		if err := db.Exec(q).Error; err != nil {
+			return err
+		}
+	}
+	_ = db.Exec(`UPDATE orders SET is_sim = 1
+WHERE is_sim = 0 AND (platform_order_id LIKE 'sim-%' OR client_order_id LIKE 'sim-%')`).Error
+	if !hasIndex(db, "orders", "idx_orders_is_sim") {
+		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_is_sim (is_sim, sent_at)`).Error; err != nil {
 			return err
 		}
 	}

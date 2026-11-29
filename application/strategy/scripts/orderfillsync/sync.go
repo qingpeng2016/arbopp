@@ -72,6 +72,10 @@ func (s *Sync) Run(ctx context.Context) {
 	var okN, errN, profitN, skipN int
 	touchedOpp := make(map[uint]struct{})
 	for _, row := range list {
+		if row.IsSim != 0 {
+			skipN++
+			continue
+		}
 		if strings.TrimSpace(row.PlatformOrderID) == "" {
 			if oid := extractOrderIDFromText(row.ErrMsg); oid != "" {
 				row.PlatformOrderID = oid

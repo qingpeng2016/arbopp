@@ -29,6 +29,7 @@ type persistDeps struct {
 	snap            func() time.Time
 	snapMs          func() int64
 	onOrdersWritten func(mapKey string)
+	simOrders       bool
 }
 
 func (r *Runner) persistDeps() persistDeps {
@@ -51,6 +52,9 @@ func (r *Runner) persistDeps() persistDeps {
 	}
 	if ops.OrderRepo != nil {
 		d.order = ops.OrderRepo()
+	}
+	if ops.SimOrdersEnabled != nil {
+		d.simOrders = ops.SimOrdersEnabled()
 	}
 	return d
 }
@@ -286,7 +290,8 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		if !hit.Pick.BuyYes {
 			strat = StrategyTypeNoTriple
 		}
-		orders := liveOrdersForHit(strat, mapKey, live.ID, hit, live.SnapshotAt)
+		pg := yesno.PersistGrab{SimOrders: d.simOrders}
+		orders := liveOrdersForHit(pg, strat, mapKey, live.ID, hit, live.SnapshotAt)
 		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
 		} else if d.onOrdersWritten != nil {
@@ -367,7 +372,7 @@ func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPers
 	return
 }
 
-func liveOrdersForHit(strategyType, mapKey string, oppID uint, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
+func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey string, oppID uint, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
 	pick := hit.Pick
 	out := make([]*persistententity.ArbBinaryOrder, 0, 3)
 	for i, leg := range pick.Legs {
@@ -381,7 +386,7 @@ func liveOrdersForHit(strategyType, mapKey string, oppID uint, hit GrabHit, sent
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		out = append(out, yesno.OrderForSide(strategyType, 0, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send))
+		out = append(out, yesno.OrderForSide(d, strategyType, 0, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send))
 	}
 	return out
 }

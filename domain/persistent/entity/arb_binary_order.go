@@ -36,6 +36,7 @@ type ArbBinaryOrder struct {
 	Fee                     decimal.Decimal `gorm:"column:fee;type:decimal(20,8);not null;default:0"`
 	Status                  string          `gorm:"column:status;type:varchar(32);not null"`
 	OrderTrigger            string          `gorm:"column:order_trigger;type:varchar(16);not null;default:LOCAL"`
+	IsSim                   int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"` // 1=模拟盘，order_fill_sync 不扫
 	ErrMsg                  string          `gorm:"column:err_msg;type:varchar(1024);not null;default:''"`
 	SentAt                  time.Time       `gorm:"column:sent_at;type:datetime;not null"`
 	CreatedAt               time.Time       `gorm:"column:created_at;type:datetime;not null;default:CURRENT_TIMESTAMP"`

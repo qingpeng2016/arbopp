@@ -44,6 +44,7 @@ func (r *ArbBinaryOrderImpl) DeleteWhere(ctx context.Context, tx *gorm.DB, where
 
 func (r *ArbBinaryOrderImpl) ListForFillSync(ctx context.Context, limit int, onlyMissing bool) ([]*entity.ArbBinaryOrder, error) {
 	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("is_sim = 0").
 		// 有平台单号，或 ERROR 的 err_msg 里藏了 orderID（Poly FAK 400）
 		Where("(platform_order_id <> '' OR (platform_order_id = '' AND err_msg LIKE ?))", "%orderID%").
 		Order("id asc")

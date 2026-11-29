@@ -143,6 +143,7 @@ func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) noderelay.HedgeAck {
 		OrderRepo:          e.orderRepo,
 		OnOrdersWritten:    e.MarkMapKeyOpenOrders,
 		ScopeForOutcomeIDs: r.ws.ScopeForOutcomeIDs,
+		SimOrders:          e.Params().SimOrdersEnabled,
 	}
 	yesno.SaveInboundHedgeAsync(persist, mapKey, cmd, res, err)
 	ack := yesno.BuildHedgeAck(cmd, res, err)

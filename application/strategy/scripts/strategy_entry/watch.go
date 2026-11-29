@@ -189,6 +189,12 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		},
 		BookAgeMs:     w.bookAgeMs,
 		WithFireArbID: w.withFireArbID,
+		SimOrdersEnabled: func() bool {
+			if w.entry == nil {
+				return false
+			}
+			return w.entry.Params().SimOrdersEnabled
+		},
 		SendOnOutcome: w.sendOnOutcome,
 		// FlattenOnOutcome: w.flattenOnOutcome, // 暂时关闭：单边成交后不再自动反向平仓
 		// RecordDetectLatency：WS收包→下单前 + 纯试算（Fire 之前）。

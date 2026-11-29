@@ -38,6 +38,8 @@ type Ops struct {
 	BookAgeMs func(platform string) int64
 	// WithFireArbID 实盘 Fire 窗口内注入 arb_id（跨腿 HEDGE 关联用）。
 	WithFireArbID func(arbID string, fn func())
+	// SimOrdersEnabled 当前是否模拟下单（写 orders.is_sim）。
+	SimOrdersEnabled func() bool
 	OppRepo               func() persistentrepo.ArbBinaryOpportunityRepo
 	OrderRepo             func() persistentrepo.ArbBinaryOrderRepo
 	BookRepo              func() persistentrepo.OrderBookRepo

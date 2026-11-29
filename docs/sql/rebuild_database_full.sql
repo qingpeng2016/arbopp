@@ -340,6 +340,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `fee` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '手续费（结算币）',
   `status` varchar(32) NOT NULL,
   `order_trigger` varchar(16) NOT NULL DEFAULT 'LOCAL' COMMENT 'LOCAL|RELAY_IN|RELAY_OUT',
+  `is_sim` tinyint(1) NOT NULL DEFAULT 0 COMMENT '1=模拟盘',
   `err_msg` varchar(1024) NOT NULL DEFAULT '',
   `sent_at` datetime NOT NULL,
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -351,7 +352,8 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_orders_strategy` (`strategy_type`,`sent_at`),
   KEY `idx_orders_client_oid` (`client_order_id`),
   KEY `idx_orders_platform_oid` (`platform`,`platform_order_id`),
-  KEY `idx_orders_trigger` (`order_trigger`,`sent_at`)
+  KEY `idx_orders_trigger` (`order_trigger`,`sent_at`),
+  KEY `idx_orders_is_sim` (`is_sim`,`sent_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='strategy_entry 下单（实盘）';
 
 CREATE TABLE IF NOT EXISTS `stat_kv` (
