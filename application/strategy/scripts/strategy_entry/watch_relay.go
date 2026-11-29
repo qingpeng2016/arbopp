@@ -143,11 +143,12 @@ func (w *watch) buildRelayPayloadsAllMemory(platform string) []noderelay.BookPay
 			tsMs = b.ExchangeTS.UnixMilli()
 		}
 		p := noderelay.BookPayload{
-			MapKey:   w.MapKey,
-			Platform: platform,
-			Kind:     kind,
-			ID:       id,
-			Bids:     bookToRelayLevels(b.Bids),
+			MapKey:                  w.MapKey,
+			Platform:                platform,
+			Kind:                    kind,
+			ID:                      id,
+			PlatformMarketOutcomeID: w.platformMarketOutcomeIDForBook(platform, id),
+			Bids:                    bookToRelayLevels(b.Bids),
 			Asks:     bookToRelayLevels(b.Asks),
 			NoBids:   bookToRelayLevels(b.NoBids),
 			Tick:     b.Tick,
@@ -185,11 +186,12 @@ func (w *watch) buildRelayPayloadsFromMemory(e event) []noderelay.BookPayload {
 			tsMs = b.ExchangeTS.UnixMilli()
 		}
 		p := noderelay.BookPayload{
-			MapKey:   w.MapKey,
-			Platform: platform,
-			Kind:     kind,
-			ID:       id,
-			Bids:     bookToRelayLevels(b.Bids),
+			MapKey:                  w.MapKey,
+			Platform:                platform,
+			Kind:                    kind,
+			ID:                      id,
+			PlatformMarketOutcomeID: w.platformMarketOutcomeIDForBook(platform, id),
+			Bids:                    bookToRelayLevels(b.Bids),
 			Asks:     bookToRelayLevels(b.Asks),
 			NoBids:   bookToRelayLevels(b.NoBids),
 			Tick:     b.Tick,

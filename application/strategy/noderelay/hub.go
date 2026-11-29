@@ -16,17 +16,21 @@ import (
 // BookHandler applies mirror book on this node.
 type BookHandler func(BookPayload)
 
-// HedgeHandler executes hedge leg locally (broker).
-type HedgeHandler func(HedgeCmd) error
+// HedgeHandler executes hedge leg locally (broker) and returns ack payload for the peer.
+type HedgeHandler func(HedgeCmd) HedgeAck
+
+// HedgeAckHandler applies peer execution result on the initiating node.
+type HedgeAckHandler func(HedgeAck)
 
 // Hub TCP relay: listen + dial peers (1→N), dial retry if peer starts late.
 type Hub struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	prof   *noderoute.Profile
-	onBook BookHandler
-	onHedge HedgeHandler
-	health PeerHealth
+	onBook     BookHandler
+	onHedge    HedgeHandler
+	onHedgeAck HedgeAckHandler
+	health     PeerHealth
 
 	mu        sync.Mutex
 	conns     map[string]*peerConn // 数据：BOOK / HEDGE
@@ -44,7 +48,7 @@ type peerConn struct {
 	conn net.Conn
 }
 
-func NewHub(parent context.Context, prof *noderoute.Profile, onBook BookHandler, onHedge HedgeHandler, health PeerHealth) *Hub {
+func NewHub(parent context.Context, prof *noderoute.Profile, onBook BookHandler, onHedge HedgeHandler, onHedgeAck HedgeAckHandler, health PeerHealth) *Hub {
 	if prof == nil {
 		return nil
 	}
@@ -53,9 +57,10 @@ func NewHub(parent context.Context, prof *noderoute.Profile, onBook BookHandler,
 		ctx:     ctx,
 		cancel:  cancel,
 		prof:    prof,
-		onBook:  onBook,
-		onHedge: onHedge,
-		health:  health,
+		onBook:     onBook,
+		onHedge:    onHedge,
+		onHedgeAck: onHedgeAck,
+		health:     health,
 		conns:     map[string]*peerConn{},
 		ctrlConns: map[string]*peerConn{},
 	}
@@ -171,12 +176,28 @@ func (h *Hub) serveConn(c net.Conn) {
 			if err := json.Unmarshal(raw, &cmd); err != nil || h.onHedge == nil {
 				continue
 			}
+			var ack HedgeAck
 			if id := strings.TrimSpace(cmd.ArbID); id != "" {
 				if _, dup := h.seenHedge.LoadOrStore(id, struct{}{}); dup {
-					continue
+					ack = DuplicateHedgeAck(cmd)
 				}
 			}
-			_ = h.onHedge(cmd)
+			if ack.Type == "" {
+				ack = h.onHedge(cmd)
+			}
+			if ack.Type == "" {
+				ack.Type = "HEDGE_ACK"
+			}
+			if ack.TSUnixMs == 0 {
+				ack.TSUnixMs = time.Now().UnixMilli()
+			}
+			_ = writeFrame(c, ack)
+		case "HEDGE_ACK":
+			var ack HedgeAck
+			if err := json.Unmarshal(raw, &ack); err != nil || h.onHedgeAck == nil {
+				continue
+			}
+			h.onHedgeAck(ack)
 		}
 	}
 }

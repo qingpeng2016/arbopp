@@ -65,7 +65,54 @@ func (r *ArbBinaryOrderImpl) ListForFillSync(ctx context.Context, limit int, onl
 	return list, nil
 }
 
+func (r *ArbBinaryOrderImpl) FindByClientOrderID(ctx context.Context, clientOrderID string) (*entity.ArbBinaryOrder, error) {
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	if clientOrderID == "" {
+		return nil, nil
+	}
+	var row entity.ArbBinaryOrder
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("client_order_id = ?", clientOrderID).
+		Order("id desc").
+		First(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (r *ArbBinaryOrderImpl) FindLatestRoutedPeer(ctx context.Context, mapKey, platform string) (*entity.ArbBinaryOrder, error) {
+	mapKey = strings.TrimSpace(mapKey)
+	platform = strings.ToUpper(strings.TrimSpace(platform))
+	if mapKey == "" || platform == "" {
+		return nil, nil
+	}
+	var row entity.ArbBinaryOrder
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("map_key = ? AND UPPER(TRIM(platform)) = ? AND UPPER(TRIM(status)) = ?", mapKey, platform, "ROUTED_PEER").
+		Order("id desc").
+		First(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (r *ArbBinaryOrderImpl) UpdateFromHedgeAck(ctx context.Context, id uint, tradeQty, fee, tradePrice float64, status, errMsg, platformOrderID, clientOrderID string) error {
+	return r.updateOrderFill(ctx, id, tradeQty, fee, tradePrice, status, errMsg, platformOrderID, clientOrderID)
+}
+
 func (r *ArbBinaryOrderImpl) UpdateFill(ctx context.Context, id uint, tradeQty, fee, tradePrice float64, status, errMsg string) error {
+	return r.updateOrderFill(ctx, id, tradeQty, fee, tradePrice, status, errMsg, "", "")
+}
+
+func (r *ArbBinaryOrderImpl) updateOrderFill(ctx context.Context, id uint, tradeQty, fee, tradePrice float64, status, errMsg, platformOrderID, clientOrderID string) error {
 	tq := decimal.NewFromFloat(tradeQty).Round(8)
 	tp := decimal.NewFromFloat(tradePrice).Round(8)
 	var ta decimal.Decimal
@@ -84,6 +131,12 @@ func (r *ArbBinaryOrderImpl) UpdateFill(ctx context.Context, id uint, tradeQty, 
 			msg = msg[:1000]
 		}
 		up["err_msg"] = msg
+	}
+	if po := strings.TrimSpace(platformOrderID); po != "" {
+		up["platform_order_id"] = po
+	}
+	if co := strings.TrimSpace(clientOrderID); co != "" {
+		up["client_order_id"] = co
 	}
 	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).Where("id = ?", id).Updates(up).Error
 }

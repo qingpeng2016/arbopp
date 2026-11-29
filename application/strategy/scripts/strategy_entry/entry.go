@@ -177,6 +177,9 @@ func (e *Entry) canTrade(platform string) bool {
 }
 
 func (e *Entry) canTradeLocalCreds(platform string) bool {
+	if e.Params().SimOrdersEnabled {
+		return true
+	}
 	c := e.credsNow()
 	if strings.EqualFold(platform, appcommon.PlatformKalshi) {
 		return c.kalshiOK && e.kalshi != nil

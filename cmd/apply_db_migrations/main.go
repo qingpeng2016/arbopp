@@ -29,6 +29,7 @@ func main() {
 		{"data_task.ingest_source", ensureDataTaskIngestSource},
 		{"orders.fill_meta", ensureOrdersFillMeta},
 		{"orders.trade_qty_amount", ensureOrdersTradeQtyAmount},
+		{"orders.order_trigger", ensureOrdersOrderTrigger},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
 	}
@@ -383,5 +384,28 @@ func ensureOrdersTradeQtyAmount(db *gorm.DB) error {
 	}
 	_ = db.Exec(`UPDATE orders SET trade_amount = ROUND(trade_price * trade_qty, 8)
 WHERE trade_qty > 0 AND trade_price > 0 AND trade_amount = 0`).Error
+	return nil
+}
+
+func ensureOrdersOrderTrigger(db *gorm.DB) error {
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	if !hasColumn(db, "orders", "order_trigger") {
+		q := `ALTER TABLE orders
+  ADD COLUMN order_trigger varchar(16) NOT NULL DEFAULT 'LOCAL'
+    COMMENT 'LOCAL=本机Fire本机下单; RELAY_IN=内网HEDGE触发本机下单; RELAY_OUT=本机Fire对端代下'
+    AFTER status`
+		if err := db.Exec(q).Error; err != nil {
+			return err
+		}
+	}
+	_ = db.Exec(`UPDATE orders SET order_trigger = 'RELAY_OUT'
+WHERE UPPER(TRIM(status)) = 'ROUTED_PEER' AND UPPER(TRIM(order_trigger)) = 'LOCAL'`).Error
+	if !hasIndex(db, "orders", "idx_orders_trigger") {
+		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_trigger (order_trigger, sent_at)`).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }

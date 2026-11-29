@@ -219,12 +219,12 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	}
 	now := time.Now().UTC()
 	ext := ExtDataJSON(nil, map[string]any{
-		"leg_role":   "hedge_recv",
-		"arb_id":     strings.TrimSpace(cmd.ArbID),
-		"node":       conf.GetRunNode(),
-		"initiator":  "peer",
-		"platform":   cmd.Platform,
-		"outcome_id": cmd.OutcomeID,
+		"leg_role":  "hedge_recv",
+		"arb_id":    strings.TrimSpace(cmd.ArbID),
+		"node":      conf.GetRunNode(),
+		"initiator": "peer",
+		"platform":  cmd.Platform,
+		"book_id":   strings.TrimSpace(cmd.BookID),
 	})
 	row := &persistententity.ArbBinaryOpportunity{
 		OppKind: "HEDGE_RECV", MapKey: strPtr(mapKey),
@@ -248,16 +248,25 @@ func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd nod
 	if cmd.BuyYes {
 		side = "YES"
 	}
+	pmo := strings.TrimSpace(cmd.PlatformMarketOutcomeID)
+	if pmo == "" {
+		pmo = strings.TrimSpace(cmd.BookID)
+	}
+	tokenID := strings.TrimSpace(cmd.LegTokenID)
+	if tokenID == "" {
+		tokenID = strings.TrimSpace(cmd.BookID)
+	}
 	ord := &persistententity.ArbBinaryOrder{
 		StrategyType: strategyTypeYesNo, ArbOppID: row.ID, MapKey: mapKey, SideNo: 1,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
-		PlatformMarketOutcomeID: strconv.FormatUint(uint64(cmd.OutcomeID), 10),
-		ClientOrderID:             strings.TrimSpace(send.ClientOrderID),
-		PlatformOrderID:           strings.TrimSpace(send.PlatformOrderID),
+		PlatformMarketOutcomeID: pmo,
+		TokenID:                 tokenID,
+		ClientOrderID:           strings.TrimSpace(send.ClientOrderID),
+		PlatformOrderID:         strings.TrimSpace(send.PlatformOrderID),
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(cmd.Px).Round(8), Qty: decimal.NewFromFloat(cmd.Qty).Round(8),
 		TradeQty: decimal.NewFromFloat(send.Fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
-		Status: status, ErrMsg: errMsg, SentAt: now,
+		Status: status, OrderTrigger: persistententity.OrderTriggerRelayIn, ErrMsg: errMsg, SentAt: now,
 	}
 	if err := d.OrderRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOrder{ord}); err != nil {
 		return err
@@ -369,6 +378,10 @@ func orderForSide(strategyType string, backtestTaskID uint, mapKey string, oppID
 		side = "YES"
 	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
+	trigger := persistententity.OrderTriggerLocal
+	if send.RoutedPeer {
+		trigger = persistententity.OrderTriggerRelayOut
+	}
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
 		ArbOppID: oppID, MapKey: mapKey, SideNo: sideNo,
@@ -378,7 +391,7 @@ func orderForSide(strategyType string, backtestTaskID uint, mapKey string, oppID
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(px).Round(8), Qty: decimal.NewFromFloat(qty).Round(8),
 		TradeQty: decimal.NewFromFloat(fill).Round(8), Fee: decimal.NewFromFloat(send.Fee).Round(8),
-		Status: status, ErrMsg: errMsg, SentAt: sentAt,
+		Status: status, OrderTrigger: trigger, ErrMsg: errMsg, SentAt: sentAt,
 	}
 }
 
@@ -409,6 +422,9 @@ func orderStatus(fill, qty float64, sendErr error, send watchgroup.SendResult) (
 		return "ERROR", msg
 	}
 	if send.RoutedPeer {
+		if send.Fill > 0 {
+			return "FILLED", ""
+		}
 		return "ROUTED_PEER", ""
 	}
 	if fill <= 0 {

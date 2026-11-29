@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"time"
 )
 
 const maxFrame = 4 << 20
@@ -13,19 +14,21 @@ type Envelope struct {
 }
 
 // BookPayload mirror quote relay (official WS → TCP peers; typically top-of-book only).
+// ID = 平台盘口键（Poly token / Kalshi ticker / Predict hash 等），非 DB 自增 id。
 type BookPayload struct {
-	Type     string  `json:"type"`
-	MapKey   string  `json:"map_key"`
-	Platform string  `json:"platform"`
-	Kind     string  `json:"kind"`
-	ID       string  `json:"id"`
-	Bids     []Level `json:"bids,omitempty"`
-	Asks     []Level `json:"asks,omitempty"`
-	NotAsks  []Level `json:"not_asks,omitempty"`
-	NoBids   []Level `json:"no_bids,omitempty"`
-	Tick     float64 `json:"tick,omitempty"`
-	MinSize  float64 `json:"min_size,omitempty"`
-	TSUnixMs int64   `json:"ts_unix_ms,omitempty"`
+	Type                    string  `json:"type"`
+	MapKey                  string  `json:"map_key"`
+	Platform                string  `json:"platform"`
+	Kind                    string  `json:"kind"`
+	ID                      string  `json:"id"` // 与对端内存簿 bookStore 键一致
+	PlatformMarketOutcomeID string  `json:"platform_market_outcome_id,omitempty"`
+	Bids                    []Level `json:"bids,omitempty"`
+	Asks                    []Level `json:"asks,omitempty"`
+	NotAsks                 []Level `json:"not_asks,omitempty"`
+	NoBids                  []Level `json:"no_bids,omitempty"`
+	Tick                    float64 `json:"tick,omitempty"`
+	MinSize                 float64 `json:"min_size,omitempty"`
+	TSUnixMs                int64   `json:"ts_unix_ms,omitempty"`
 }
 
 type Level struct {
@@ -33,16 +36,53 @@ type Level struct {
 	Size  float64 `json:"s"`
 }
 
-// HedgeCmd cross-node leg (peer executes local broker).
+// HedgeCmd cross-node leg (peer executes local broker)。仅用交易平台 ID，不用 DB market_outcome.id。
 type HedgeCmd struct {
-	Type      string  `json:"type"`
-	ArbID     string  `json:"arb_id,omitempty"`
-	MapKey    string  `json:"map_key"`
-	Platform  string  `json:"platform"`
-	OutcomeID uint    `json:"outcome_id"`
-	BuyYes    bool    `json:"buy_yes"`
-	Px        float64 `json:"px"`
-	Qty       float64 `json:"qty"`
+	Type                    string  `json:"type"`
+	ArbID                   string  `json:"arb_id,omitempty"`
+	MapKey                  string  `json:"map_key"`
+	Platform                string  `json:"platform"`
+	BookID                  string  `json:"book_id"` // 与 BOOK.ID / 内存簿键一致
+	LegTokenID              string  `json:"leg_token_id,omitempty"` // Poly 吃单侧 token
+	PlatformMarketOutcomeID string  `json:"platform_market_outcome_id,omitempty"`
+	BuyYes                  bool    `json:"buy_yes"`
+	Px                      float64 `json:"px"`
+	Qty                     float64 `json:"qty"`
+}
+
+// HedgeAck 对端执单结果回传发起节点（同一条 TCP 长连接）。
+type HedgeAck struct {
+	Type              string  `json:"type"`
+	ArbID             string  `json:"arb_id,omitempty"`
+	MapKey            string  `json:"map_key"`
+	Platform          string  `json:"platform"`
+	BookID            string  `json:"book_id,omitempty"`
+	BuyYes            bool    `json:"buy_yes,omitempty"`
+	Px                float64 `json:"px,omitempty"`
+	Qty               float64 `json:"qty,omitempty"`
+	Status            string  `json:"status"` // FILLED / NO_FILL / PARTIAL / ERROR / DUPLICATE
+	ErrMsg            string  `json:"err_msg,omitempty"`
+	Fill              float64 `json:"fill"`
+	Fee               float64 `json:"fee,omitempty"`
+	ClientOrderID     string  `json:"client_order_id,omitempty"`
+	PlatformOrderID   string  `json:"platform_order_id,omitempty"`
+	TSUnixMs          int64   `json:"ts_unix_ms,omitempty"`
+}
+
+func DuplicateHedgeAck(cmd HedgeCmd) HedgeAck {
+	return HedgeAck{
+		Type:     "HEDGE_ACK",
+		ArbID:    cmd.ArbID,
+		MapKey:   cmd.MapKey,
+		Platform: cmd.Platform,
+		BookID:   cmd.BookID,
+		BuyYes:   cmd.BuyYes,
+		Px:       cmd.Px,
+		Qty:      cmd.Qty,
+		Status:   "DUPLICATE",
+		ErrMsg:   "duplicate arb_id",
+		TSUnixMs: time.Now().UnixMilli(),
+	}
 }
 
 func writeFrame(w io.Writer, v any) error {

@@ -6,6 +6,13 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// 下单触发来源（orders.order_trigger）。
+const (
+	OrderTriggerLocal    = "LOCAL"     // 本机策略 Fire，本机直连交易所
+	OrderTriggerRelayIn  = "RELAY_IN"  // 内网 TCP HEDGE，对端 Fire、本机执单
+	OrderTriggerRelayOut = "RELAY_OUT" // 本机 Fire，单腿经内网发往对端代下
+)
+
 // ArbBinaryOrder 实盘 strategy_entry 组合腿下单（表 orders；回测见 BacktestOrder）。
 type ArbBinaryOrder struct {
 	ID                      uint            `gorm:"primaryKey;column:id;type:bigint unsigned;not null;autoIncrement"`
@@ -28,6 +35,7 @@ type ArbBinaryOrder struct {
 	TradeAmount             decimal.Decimal `gorm:"column:trade_amount;type:decimal(20,8);not null;default:0"` // trade_price*trade_qty
 	Fee                     decimal.Decimal `gorm:"column:fee;type:decimal(20,8);not null;default:0"`
 	Status                  string          `gorm:"column:status;type:varchar(32);not null"`
+	OrderTrigger            string          `gorm:"column:order_trigger;type:varchar(16);not null;default:LOCAL"`
 	ErrMsg                  string          `gorm:"column:err_msg;type:varchar(1024);not null;default:''"`
 	SentAt                  time.Time       `gorm:"column:sent_at;type:datetime;not null"`
 	CreatedAt               time.Time       `gorm:"column:created_at;type:datetime;not null;default:CURRENT_TIMESTAMP"`

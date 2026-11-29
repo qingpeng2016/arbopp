@@ -1244,23 +1244,34 @@ func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64) (w
 			return watchgroup.SendResult{}, errors.New("relay hub unavailable for platform " + platform)
 		}
 		cmd := noderelay.HedgeCmd{
-			MapKey:    w.MapKey,
-			Platform:  platform,
-			OutcomeID: oc.ID,
-			BuyYes:    buyYes,
-			Px:        px,
-			Qty:       qty,
+			MapKey:                  w.MapKey,
+			Platform:                platform,
+			BookID:                  PlatformBookWireID(platform, oc, buyYes),
+			LegTokenID:              relayLegTokenForWire(platform, oc, buyYes),
+			PlatformMarketOutcomeID: strings.TrimSpace(oc.PlatformMarketOutcomeID),
+			BuyYes:                  buyYes,
+			Px:                      px,
+			Qty:                     qty,
 		}
+		arbID := ""
 		if v := w.fireArbID.Load(); v != nil {
 			if id, _ := v.(string); strings.TrimSpace(id) != "" {
-				cmd.ArbID = id
+				arbID = strings.TrimSpace(id)
+				cmd.ArbID = arbID
 			}
 		}
 		err := hub.SendHedge(platform, cmd)
 		if err != nil {
 			return watchgroup.SendResult{}, err
 		}
-		return watchgroup.SendResult{RoutedPeer: true}, nil
+		if w.entry.Params().SimOrdersEnabled {
+			// 对端 sim 执单后 HEDGE_ACK 回填本库；发起侧勿本地预填 fill。
+			return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: arbID}, nil
+		}
+		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: arbID}, nil
+	}
+	if w.entry.Params().SimOrdersEnabled {
+		return broker.SimulateSend(px, qty), nil
 	}
 	c := w.entry.credsNow()
 	orderQty := qty

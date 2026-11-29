@@ -13,6 +13,9 @@ type ArbBinaryOrderRepo interface {
 	// ListForFillSync 待回补成交的实盘单（有 platform_order_id）。
 	ListForFillSync(ctx context.Context, limit int, onlyMissing bool) ([]*entity.ArbBinaryOrder, error)
 	UpdateFill(ctx context.Context, id uint, tradeQty, fee, tradePrice float64, status, errMsg string) error
+	UpdateFromHedgeAck(ctx context.Context, id uint, tradeQty, fee, tradePrice float64, status, errMsg, platformOrderID, clientOrderID string) error
+	FindByClientOrderID(ctx context.Context, clientOrderID string) (*entity.ArbBinaryOrder, error)
+	FindLatestRoutedPeer(ctx context.Context, mapKey, platform string) (*entity.ArbBinaryOrder, error)
 	// ListByArbOppID 某机会下全部实盘单。
 	ListByArbOppID(ctx context.Context, arbOppID uint) ([]*entity.ArbBinaryOrder, error)
 	// HasNonTerminalByMapKey 该 map_key 是否仍有未终态订单（阻塞新开仓）。

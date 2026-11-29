@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `trade_amount` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '实际成交金额=trade_price*trade_qty',
   `fee` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '手续费（结算币）',
   `status` varchar(32) NOT NULL,
+  `order_trigger` varchar(16) NOT NULL DEFAULT 'LOCAL' COMMENT 'LOCAL|RELAY_IN|RELAY_OUT',
   `err_msg` varchar(1024) NOT NULL DEFAULT '',
   `sent_at` datetime NOT NULL,
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -357,7 +358,8 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_orders_bt_task` (`backtest_task_id`,`sent_at`),
   KEY `idx_orders_strategy` (`strategy_type`,`sent_at`),
   KEY `idx_orders_client_oid` (`client_order_id`),
-  KEY `idx_orders_platform_oid` (`platform`,`platform_order_id`)
+  KEY `idx_orders_platform_oid` (`platform`,`platform_order_id`),
+  KEY `idx_orders_trigger` (`order_trigger`,`sent_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='strategy_entry 下单（实盘）';
 
 CREATE TABLE IF NOT EXISTS `stat_kv` (
