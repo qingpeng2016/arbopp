@@ -111,15 +111,12 @@ func (r *MarketImpl) BatchCreate(ctx context.Context, tx *gorm.DB, list []*entit
 
 // BatchUpsert 按 uk_platform_market_sub；同步任务不覆盖 map_key、map_verified
 func (r *MarketImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list []*entity.Market) error {
-	if tx == nil {
-		tx = r.db
-	}
 	if len(list) == 0 {
 		return nil
 	}
 	sortMarketsForUpsert(list)
-	return withDeadlockRetry(func() error {
-		return tx.WithContext(ctx).Model(entity.Market{}).Clauses(clause.OnConflict{
+	upsert := func(db *gorm.DB) error {
+		return db.WithContext(ctx).Model(entity.Market{}).Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "platform"},
 				{Name: "platform_market_id"},
@@ -132,7 +129,12 @@ func (r *MarketImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list []*entit
 				"status", "volume_total", "volume24hr", "slug", "league", "competition", "competition_en", "sport_cn", "config",
 			}),
 		}).CreateInBatches(list, 100).Error
-	})
+	}
+	if tx != nil {
+		// Retry the enclosing transaction if MySQL rolls it back on a deadlock.
+		return upsert(tx)
+	}
+	return withDeadlockRetry(func() error { return upsert(r.db) })
 }
 
 func sortMarketsForUpsert(list []*entity.Market) {

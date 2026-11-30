@@ -27,26 +27,31 @@ type memoryWriter struct {
 	closed  bool
 }
 
-func (w *memoryWriter) PersistFixtureOutcomes(_ context.Context, b *batch.FixtureOutcome) error {
-	w.batches = append(w.batches, *b)
+func (w *memoryWriter) SaveFixture(_ context.Context, fixture *persistententity.Market, options []*persistententity.MarketOutcome, observedAtMS int64) error {
+	if observedAtMS <= 0 {
+		return errors.New("FB fixture snapshot has no time")
+	}
+	w.batches = append(w.batches, batch.FixtureOutcome{Fixtures: []*persistententity.Market{fixture}, Outcomes: options})
 	return nil
 }
 
-func (w *memoryWriter) CloseStaleAfterSync(_ context.Context, platform, category, sub string, fixtures, outcomes map[string]struct{}) (int, int, error) {
-	if platform != "FB" || category != "Sports" || sub != "Football" || len(fixtures) != 1 || len(outcomes) != 2 {
-		return 0, 0, errors.New("unexpected FB stale reconciliation scope")
+func (w *memoryWriter) CloseMissingFixtures(_ context.Context, category, sub string, fixtures map[string]struct{}, startedAtMS int64) error {
+	if category != "Sports" || sub != "Football" || len(fixtures) != 1 || startedAtMS <= 0 {
+		return errors.New("unexpected FB stale reconciliation scope")
 	}
 	w.closed = true
-	return 0, 0, nil
+	return nil
 }
 
 func TestMarketSyncWithFBResponses(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		failDetail bool
+		name            string
+		detailError     bool
+		missingSnapshot bool
 	}{
 		{name: "records fixtures and decimal odds"},
-		{name: "detail failure skips stale reconciliation", failDetail: true},
+		{name: "detail failure skips stale reconciliation", detailError: true},
+		{name: "omitted markets do not invalidate existing options", missingSnapshot: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const tokenURL = "https://token.example/splive/app/getProdFbToken"
@@ -83,10 +88,13 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 					if args.MatchID != 42 {
 						t.Error("invalid detail matchId")
 					}
-					if tc.failDetail {
+					if tc.detailError {
 						return jsonResponse(`{"code":99,"success":false}`), nil
 					}
-					return jsonResponse(`{"code":0,"data":{"id":42,"mg":[{"mty":1005,"pe":1001,"nm":"Full Time Result","mks":[{"id":123,"ss":1,"op":[{"ty":1,"na":"Home","od":2.25},{"ty":2,"na":"Away","od":-999}]}]}]}}`), nil
+					if tc.missingSnapshot {
+						return jsonResponse(`{"code":0,"data":{"id":42}}`), nil
+					}
+					return jsonResponse(`{"code":0,"data":{"id":42,"mg":[{"mty":1005,"pe":1001,"nm":"Full Time Result","mks":[{"id":123,"ss":1,"op":[{"ty":1,"na":"Home","od":2.25},{"ty":2,"na":"Away","od":-999},{"ty":3,"na":"Draw"}]}]}]}}`), nil
 				default:
 					return nil, errors.New("unexpected request")
 				}
@@ -99,34 +107,35 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 				t.Fatal(err)
 			}
 			writer := &memoryWriter{}
-			stats, err := (Syncer{API: client, Writer: writer}).SyncCategory(t.Context(), session, persistententity.ConfigMarketCategory{
+			stats, err := (Syncer{API: client, Snapshots: writer}).SyncCategory(t.Context(), session, persistententity.ConfigMarketCategory{
 				SubCategory: "Football", SportCN: "足球",
 				ConfigJSON: `{"sport_id":1,"match_types":[3]}`,
 			}, 1)
 			if len(requests) != 4 {
 				t.Fatalf("requests = %v, want one token, two list pages, one detail", requests)
 			}
-			if tc.failDetail {
+			if tc.detailError || tc.missingSnapshot {
 				if err == nil || writer.closed || len(writer.batches) != 0 {
 					t.Fatalf("failure must leave markets untouched, err=%v, closed=%t", err, writer.closed)
 				}
 				return
 			}
-			if err != nil || !writer.closed || stats.Fixtures != 1 || stats.Outcomes != 2 || len(writer.batches) != 1 {
+			if err != nil || !writer.closed || stats.Fixtures != 1 || stats.Outcomes != 3 || len(writer.batches) != 1 {
 				t.Fatalf("stats=%+v err=%v closed=%t", stats, err, writer.closed)
 			}
 			b := writer.batches[0]
 			if got := b.Fixtures[0]; got.Platform != "FB" || got.PlatformMarketID != "42" || *got.Name != "Home vs Away" {
 				t.Fatalf("unexpected fixture: %+v", got)
 			}
-			for i, want := range []string{"2.25", "-999"} {
+			for i, want := range []string{"2.25", "-999", ""} {
 				got := b.Outcomes[i]
 				var cfg snapshot
 				if err := json.Unmarshal([]byte(*got.Config), &cfg); err != nil {
 					t.Fatal(err)
 				}
 				if cfg.DecimalOdds.String() != want || cfg.MarketType != 1005 || cfg.Period != 1001 || cfg.ObservedMS == 0 ||
-					got.PlatformMarketOutcomeID != []string{"123:1", "123:2"}[i] || got.OutcomeType != "fb_odds" {
+					cfg.QuoteAvailable != (i == 0) || cfg.SaleStatus != []int{1, 0, 0}[i] || cfg.SourceSaleStatus == nil || *cfg.SourceSaleStatus != 1 ||
+					got.PlatformMarketOutcomeID != []string{"123:1", "123:2", "123:3"}[i] || got.OutcomeType != "fb_odds" {
 					t.Fatalf("unexpected option: id=%s snapshot=%+v", got.PlatformMarketOutcomeID, cfg)
 				}
 			}

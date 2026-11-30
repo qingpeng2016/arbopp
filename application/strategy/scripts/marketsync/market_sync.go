@@ -30,6 +30,7 @@ type MarketSync struct {
 	predict            httprepo.PredictRepo
 	sxbet              httprepo.SxbetRepo
 	fb                 httprepo.FBRepo
+	fbSnapshots        persistentrepo.FBMarketSnapshotRepo
 	platformRepo       persistentrepo.PlatformRepo
 	marketRepo         persistentrepo.MarketRepo
 	outcomeRepo        persistentrepo.MarketOutcomeRepo
@@ -47,6 +48,7 @@ func NewMarketSync(
 	predictRepo httprepo.PredictRepo,
 	sxbetRepo httprepo.SxbetRepo,
 	fbRepo httprepo.FBRepo,
+	fbSnapshots persistentrepo.FBMarketSnapshotRepo,
 	platformRepo persistentrepo.PlatformRepo,
 	marketRepo persistentrepo.MarketRepo,
 	outcomeRepo persistentrepo.MarketOutcomeRepo,
@@ -59,6 +61,7 @@ func NewMarketSync(
 		predict:            predictRepo,
 		sxbet:              sxbetRepo,
 		fb:                 fbRepo,
+		fbSnapshots:        fbSnapshots,
 		platformRepo:       platformRepo,
 		marketRepo:         marketRepo,
 		outcomeRepo:        outcomeRepo,

@@ -110,15 +110,12 @@ func (r *MarketOutcomeImpl) BatchCreate(ctx context.Context, tx *gorm.DB, list [
 }
 
 func (r *MarketOutcomeImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list []*entity.MarketOutcome) error {
-	if tx == nil {
-		tx = r.db
-	}
 	if len(list) == 0 {
 		return nil
 	}
 	sortMarketOutcomesForUpsert(list)
-	return withDeadlockRetry(func() error {
-		return tx.WithContext(ctx).Model(entity.MarketOutcome{}).Clauses(clause.OnConflict{
+	upsert := func(db *gorm.DB) error {
+		return db.WithContext(ctx).Model(entity.MarketOutcome{}).Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "platform"},
 				{Name: "platform_market_outcome_id"},
@@ -132,7 +129,12 @@ func (r *MarketOutcomeImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list [
 				"volume_total", "volume24hr", "slug", "competition", "competition_en", "config",
 			}),
 		}).CreateInBatches(list, 100).Error
-	})
+	}
+	if tx != nil {
+		// Retry the enclosing transaction if MySQL rolls it back on a deadlock.
+		return upsert(tx)
+	}
+	return withDeadlockRetry(func() error { return upsert(r.db) })
 }
 
 func sortMarketOutcomesForUpsert(list []*entity.MarketOutcome) {

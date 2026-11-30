@@ -76,6 +76,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(mysql.NewConfigMarketCategoryImpl)
 	_ = c.Provide(mysql.NewMarketImpl)
 	_ = c.Provide(mysql.NewMarketOutcomeImpl)
+	_ = c.Provide(mysql.NewFBMarketSnapshotRepo)
 	_ = c.Provide(mysql.NewOrderBookImpl)
 	_ = c.Provide(mysql.NewOrderBookWSImpl)
 	_ = c.Provide(mysql.NewDataPlatformImpl)

@@ -18,6 +18,7 @@ import (
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
 
 const (
@@ -41,8 +42,8 @@ type categoryConfig struct {
 }
 
 type Syncer struct {
-	API    httprepo.FBRepo
-	Writer batch.Writer
+	API       httprepo.FBRepo
+	Snapshots persistentrepo.FBMarketSnapshotRepo
 }
 
 func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, row persistententity.ConfigMarketCategory, concurrency int) (leagueopt.SaveStats, error) {
@@ -50,6 +51,7 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 	if err != nil {
 		return leagueopt.SaveStats{}, err
 	}
+	startedAtMS := time.Now().UnixMilli()
 	fixtures, err := s.listFixtures(ctx, session, cfg)
 	if err != nil {
 		return leagueopt.SaveStats{}, err
@@ -67,13 +69,17 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 			seen.Fail(fmt.Errorf("FB match detail returned ID %d, expected %d", detail.ID, fixture.ID))
 			return
 		}
+		if detail.Groups == nil {
+			seen.Fail(fmt.Errorf("FB match %d: detail has no market snapshot", fixture.ID))
+			return
+		}
 		observedAt := time.Now().UTC()
 		b, err := fixtureBatch(row, fixture, detail, cfg, observedAt)
 		if err != nil {
 			seen.Fail(err)
 			return
 		}
-		if err := s.Writer.PersistFixtureOutcomes(ctx, &b); err != nil {
+		if err := s.Snapshots.SaveFixture(ctx, b.Fixtures[0], b.Outcomes, observedAt.UnixMilli()); err != nil {
 			seen.Fail(fmt.Errorf("FB match %d: write market data: %w", fixture.ID, err))
 			return
 		}
@@ -90,7 +96,7 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 	if err := seen.Err(); err != nil {
 		return stats, err
 	}
-	_, _, err = s.Writer.CloseStaleAfterSync(ctx, appcommon.PlatformFB, category, sub, seen.Fixtures(), seen.Outcomes())
+	err = s.Snapshots.CloseMissingFixtures(ctx, category, sub, seen.Fixtures(), startedAtMS)
 	return stats, err
 }
 
@@ -214,16 +220,18 @@ func isLastPage(page httpentity.FBMatchPage, params httpentity.FBListMatchesPara
 }
 
 type snapshot struct {
-	MatchID     int64       `json:"match_id"`
-	LeagueID    int64       `json:"league_id"`
-	MarketID    int64       `json:"market_id"`
-	MarketType  int         `json:"market_type"`
-	Period      int         `json:"period"`
-	Selection   int         `json:"selection_type"`
-	SaleStatus  *int        `json:"sale_status"`
-	Line        string      `json:"line,omitempty"`
-	DecimalOdds json.Number `json:"decimal_odds,omitempty"`
-	ObservedMS  int64       `json:"observed_at_ms"`
+	MatchID          int64       `json:"match_id"`
+	LeagueID         int64       `json:"league_id"`
+	MarketID         int64       `json:"market_id"`
+	MarketType       int         `json:"market_type"`
+	Period           int         `json:"period"`
+	Selection        int         `json:"selection_type"`
+	SaleStatus       int         `json:"sale_status"`
+	SourceSaleStatus *int        `json:"source_sale_status"`
+	QuoteAvailable   bool        `json:"quote_available"`
+	Line             string      `json:"line,omitempty"`
+	DecimalOdds      json.Number `json:"decimal_odds,omitempty"`
+	ObservedMS       int64       `json:"observed_at_ms"`
 }
 
 func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail httpentity.FBMatch, cfg categoryConfig, observed time.Time) (batch.FixtureOutcome, error) {
@@ -281,8 +289,17 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 				}
 				ids[id] = struct{}{}
 				odds := option.Odds
-				if v, err := odds.Float64(); err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				price, err := odds.Float64()
+				if err != nil || math.IsNaN(price) || math.IsInf(price, 0) {
 					odds = ""
+					price = 0
+				}
+				saleStatus := 0
+				if m.SaleStatus != nil {
+					saleStatus = *m.SaleStatus
+				}
+				if saleStatus == 1 && price <= 1 {
+					saleStatus = 0
 				}
 				line := option.Line
 				if line == "" {
@@ -291,7 +308,8 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 				raw, err := json.Marshal(snapshot{
 					MatchID: detail.ID, LeagueID: detail.League.ID, MarketID: m.ID,
 					MarketType: group.MarketType, Period: group.Period,
-					Selection: option.Type, SaleStatus: m.SaleStatus, Line: line,
+					Selection: option.Type, SaleStatus: saleStatus, SourceSaleStatus: m.SaleStatus,
+					QuoteAvailable: saleStatus == 1, Line: line,
 					DecimalOdds: odds, ObservedMS: observed.UnixMilli(),
 				})
 				if err != nil {
