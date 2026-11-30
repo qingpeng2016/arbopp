@@ -64,6 +64,7 @@ const (
 	PlatformKalshi     Platform = "KALSHI"
 	PlatformPredict    Platform = "PREDICT"
 	PlatformSxbet      Platform = "SXBET"
+	PlatformFB         Platform = "FB"
 	PlatformForegate   Platform = "FOREGATE"
 	PlatformPinnacle   Platform = "PINNACLE"
 	PlatformBet365     Platform = "BET365"
@@ -74,7 +75,7 @@ func (p Platform) Type() PlatformType {
 	switch p {
 	case PlatformPolymarket, PlatformKalshi, PlatformPredict, PlatformSxbet, PlatformForegate:
 		return PlatformTypePrediction
-	case PlatformPinnacle, PlatformBet365:
+	case PlatformPinnacle, PlatformBet365, PlatformFB:
 		return PlatformTypeOdds
 	default:
 		return ""

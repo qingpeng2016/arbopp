@@ -1,0 +1,320 @@
+package fb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leagueopt"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+)
+
+const (
+	pageSize    = 50
+	maxPages    = 1000
+	regular     = 2
+	category    = string(prediction.MarketCategorySports)
+	outcomeType = "fb_odds"
+)
+
+type league struct {
+	ID     int64  `json:"league_id"`
+	Name   string `json:"name"`
+	NameEn string `json:"name_en"`
+}
+
+type categoryConfig struct {
+	SportID    int      `json:"sport_id"`
+	MatchTypes []int    `json:"match_types"`
+	Items      []league `json:"items"`
+}
+
+type Syncer struct {
+	API    httprepo.FBRepo
+	Writer batch.Writer
+}
+
+func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, row persistententity.ConfigMarketCategory, concurrency int) (leagueopt.SaveStats, error) {
+	cfg, err := parseCategory(row.ConfigJSON)
+	if err != nil {
+		return leagueopt.SaveStats{}, err
+	}
+	fixtures, err := s.listFixtures(ctx, session, cfg)
+	if err != nil {
+		return leagueopt.SaveStats{}, err
+	}
+	sub := strings.TrimSpace(row.SubCategory)
+	seen := leagueopt.NewSeen()
+	leagueopt.Each(ctx, concurrency, len(fixtures), func(i int) {
+		fixture := fixtures[i]
+		detail, err := s.API.GetMatchDetail(ctx, session, fixture.ID)
+		if err != nil {
+			seen.Fail(fmt.Errorf("FB match %d: %w", fixture.ID, err))
+			return
+		}
+		if detail.ID != fixture.ID {
+			seen.Fail(fmt.Errorf("FB match detail returned ID %d, expected %d", detail.ID, fixture.ID))
+			return
+		}
+		observedAt := time.Now().UTC()
+		b, err := fixtureBatch(row, fixture, detail, cfg, observedAt)
+		if err != nil {
+			seen.Fail(err)
+			return
+		}
+		if err := s.Writer.PersistFixtureOutcomes(ctx, &b); err != nil {
+			seen.Fail(fmt.Errorf("FB match %d: write market data: %w", fixture.ID, err))
+			return
+		}
+		id := b.Fixtures[0].PlatformMarketID
+		seen.Keep(id, "")
+		for _, outcome := range b.Outcomes {
+			seen.Keep(id, outcome.PlatformMarketOutcomeID)
+		}
+	})
+	stats := seen.SaveStats()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	if err := seen.Err(); err != nil {
+		return stats, err
+	}
+	_, _, err = s.Writer.CloseStaleAfterSync(ctx, appcommon.PlatformFB, category, sub, seen.Fixtures(), seen.Outcomes())
+	return stats, err
+}
+
+func parseCategory(raw string) (categoryConfig, error) {
+	var cfg categoryConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil || cfg.SportID <= 0 {
+		return cfg, errors.New("FB market_category.config_json requires a positive sport_id")
+	}
+	if len(cfg.MatchTypes) == 0 {
+		cfg.MatchTypes = []int{1, 3, 4} // live, today, early
+	}
+	for _, t := range cfg.MatchTypes {
+		switch t {
+		case 1, 3, 4:
+		default:
+			return cfg, fmt.Errorf("FB unsupported match_types value %d (use 1, 3 or 4)", t)
+		}
+	}
+	ids := make(map[int64]struct{}, len(cfg.Items))
+	for _, league := range cfg.Items {
+		if league.ID <= 0 {
+			return cfg, errors.New("FB market_category league_id must be positive")
+		}
+		if _, exists := ids[league.ID]; exists {
+			return cfg, fmt.Errorf("FB duplicate league_id %d", league.ID)
+		}
+		ids[league.ID] = struct{}{}
+	}
+	return cfg, nil
+}
+
+func (s Syncer) listFixtures(ctx context.Context, session httpentity.FBSession, cfg categoryConfig) ([]httpentity.FBMatch, error) {
+	leagues := cfg.Items
+	if len(leagues) == 0 {
+		leagues = []league{{}} // omit leagueId and request all leagues for this configured sport
+	}
+	var result []httpentity.FBMatch
+	seen := make(map[int64]struct{})
+	for _, league := range leagues {
+		for _, group := range cfg.MatchTypes {
+			params := httpentity.FBListMatchesParams{
+				SportID: cfg.SportID, LeagueID: league.ID, Type: group,
+				Size: pageSize, LanguageType: "ENG", OddsType: 1,
+			}
+			bucket, err := s.listBucket(ctx, session, params, seen)
+			if err != nil {
+				return nil, fmt.Errorf("FB list sport=%d league=%d type=%d: %w", cfg.SportID, league.ID, group, err)
+			}
+			result = append(result, bucket...)
+		}
+	}
+	return result, nil
+}
+
+func (s Syncer) listBucket(ctx context.Context, session httpentity.FBSession, params httpentity.FBListMatchesParams, seen map[int64]struct{}) ([]httpentity.FBMatch, error) {
+	var matches []httpentity.FBMatch
+	for params.Current = 1; params.Current <= maxPages; params.Current++ {
+		page, err := s.API.ListMatches(ctx, session, params)
+		if err != nil {
+			return nil, fmt.Errorf("page %d: %w", params.Current, err)
+		}
+		if page.Current != 0 && page.Current != params.Current {
+			return nil, fmt.Errorf("page %d: response page is %d", params.Current, page.Current)
+		}
+		lastPage, err := isLastPage(page, params)
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range page.Records {
+			if match.Type != 0 && match.Type != regular {
+				continue
+			}
+			if match.ID <= 0 || (match.SportID > 0 && match.SportID != params.SportID) {
+				return nil, fmt.Errorf("page %d: invalid match ID or sport", params.Current)
+			}
+			if params.LeagueID > 0 && match.League.ID != params.LeagueID {
+				continue
+			}
+			if _, exists := seen[match.ID]; exists {
+				continue
+			}
+			seen[match.ID] = struct{}{}
+			matches = append(matches, match)
+		}
+		if lastPage {
+			return matches, nil
+		}
+	}
+	return nil, fmt.Errorf("FB pagination exceeded %d pages", maxPages)
+}
+
+func isLastPage(page httpentity.FBMatchPage, params httpentity.FBListMatchesParams) (bool, error) {
+	if page.Total == nil && page.PageTotal == nil {
+		return false, fmt.Errorf("page %d: missing total/pageTotal", params.Current)
+	}
+	totalPages := 0
+	if page.PageTotal != nil {
+		if *page.PageTotal < 0 {
+			return false, fmt.Errorf("page %d: negative pageTotal", params.Current)
+		}
+		totalPages = *page.PageTotal
+	}
+	if page.Total != nil {
+		if *page.Total < 0 {
+			return false, fmt.Errorf("page %d: negative total", params.Current)
+		}
+		size := page.Size
+		if size <= 0 {
+			size = params.Size
+		}
+		if *page.Total > 0 {
+			if pages := (*page.Total-1)/size + 1; pages > totalPages {
+				totalPages = pages
+			}
+		}
+	}
+	if len(page.Records) == 0 && params.Current <= totalPages {
+		return false, fmt.Errorf("page %d: empty records before pagination finished", params.Current)
+	}
+	return params.Current >= totalPages, nil
+}
+
+type snapshot struct {
+	MatchID     int64       `json:"match_id"`
+	LeagueID    int64       `json:"league_id"`
+	MarketID    int64       `json:"market_id"`
+	MarketType  int         `json:"market_type"`
+	Period      int         `json:"period"`
+	Selection   int         `json:"selection_type"`
+	SaleStatus  *int        `json:"sale_status"`
+	Line        string      `json:"line,omitempty"`
+	DecimalOdds json.Number `json:"decimal_odds,omitempty"`
+	ObservedMS  int64       `json:"observed_at_ms"`
+}
+
+func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail httpentity.FBMatch, cfg categoryConfig, observed time.Time) (batch.FixtureOutcome, error) {
+	var b batch.FixtureOutcome
+	if len(detail.Teams) < 2 {
+		detail.Teams = listed.Teams
+	}
+	if detail.StartsAtMS <= 0 {
+		detail.StartsAtMS = listed.StartsAtMS
+	}
+	if detail.League.ID <= 0 {
+		detail.League = listed.League
+	}
+	if len(detail.Teams) != 2 || detail.StartsAtMS <= 0 || detail.League.ID <= 0 {
+		return b, fmt.Errorf("FB match %d: missing teams, start time or league", listed.ID)
+	}
+	home := strings.TrimSpace(detail.Teams[0].Name)
+	away := strings.TrimSpace(detail.Teams[1].Name)
+	if home == "" || away == "" {
+		return b, fmt.Errorf("FB match %d: missing team name", listed.ID)
+	}
+	competition, english := detail.League.Name, detail.League.Name
+	for _, league := range cfg.Items {
+		if league.ID == detail.League.ID {
+			if strings.TrimSpace(league.Name) != "" {
+				competition = league.Name
+			}
+			if strings.TrimSpace(league.NameEn) != "" {
+				english = league.NameEn
+			}
+			break
+		}
+	}
+	fixtureID := strconv.FormatInt(detail.ID, 10)
+	start := time.UnixMilli(detail.StartsAtMS).UTC().Format(time.DateTime)
+	fx := &persistententity.Market{
+		Platform: appcommon.PlatformFB, PlatformMarketID: fixtureID, Slug: common.StrPtr255(fixtureID),
+		Name: common.StrPtr(home + " vs " + away), EventStartTime: &start,
+		Status: string(prediction.MarketStatusActive), Category: common.StrPtr200(category),
+		SubCategory: common.StrPtr200(strings.TrimSpace(row.SubCategory)), SportCN: common.StrPtrOptional(row.SportCN),
+		League: common.StrPtr128(detail.League.Name), Competition: common.StrPtr128(competition),
+		CompetitionEn: common.StrPtr128(english),
+	}
+	ids := map[string]struct{}{}
+	for _, group := range detail.Groups {
+		for _, m := range group.Markets {
+			for _, option := range m.Options {
+				if m.ID <= 0 || option.Type <= 0 {
+					continue
+				}
+				selection := strconv.Itoa(option.Type)
+				id := strconv.FormatInt(m.ID, 10) + ":" + selection
+				if _, exists := ids[id]; exists {
+					continue
+				}
+				ids[id] = struct{}{}
+				odds := option.Odds
+				if v, err := odds.Float64(); err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					odds = ""
+				}
+				line := option.Line
+				if line == "" {
+					line = m.Line
+				}
+				raw, err := json.Marshal(snapshot{
+					MatchID: detail.ID, LeagueID: detail.League.ID, MarketID: m.ID,
+					MarketType: group.MarketType, Period: group.Period,
+					Selection: option.Type, SaleStatus: m.SaleStatus, Line: line,
+					DecimalOdds: odds, ObservedMS: observed.UnixMilli(),
+				})
+				if err != nil {
+					return b, fmt.Errorf("FB match %d: encode option %s: %w", detail.ID, id, err)
+				}
+				label := strings.TrimSpace(option.Name)
+				if label == "" {
+					label = strings.TrimSpace(option.Label)
+				}
+				if label == "" {
+					label = selection
+				}
+				config := string(raw)
+				b.AddOutcome(&persistententity.MarketOutcome{
+					Platform: fx.Platform, PlatformMarketID: fixtureID, PlatformMarketOutcomeID: id,
+					SelectionID: &selection, OutcomeType: outcomeType, OutcomeName: common.StrPtr(label),
+					Desc: common.StrPtrOptional(group.Name), MarketName: fx.Name, Slug: fx.Slug,
+					Category: fx.Category, SubCategory: fx.SubCategory, MarketStartTime: fx.EventStartTime,
+					Competition: fx.Competition, CompetitionEn: fx.CompetitionEn, Config: &config,
+				})
+			}
+		}
+	}
+	b.AddFixture(fx)
+	return b, nil
+}

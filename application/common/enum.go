@@ -6,4 +6,5 @@ const (
 	PlatformKalshi     = "KALSHI"
 	PlatformPredict    = "PREDICT"
 	PlatformSxbet      = "SXBET"
+	PlatformFB         = "FB"
 )

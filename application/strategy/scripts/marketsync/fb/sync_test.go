@@ -1,0 +1,151 @@
+package fb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	fbhttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http/crypto/prediction/fb"
+)
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (rt roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
+
+func jsonResponse(body string) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+type memoryWriter struct {
+	batches []batch.FixtureOutcome
+	closed  bool
+}
+
+func (w *memoryWriter) PersistFixtureOutcomes(_ context.Context, b *batch.FixtureOutcome) error {
+	w.batches = append(w.batches, *b)
+	return nil
+}
+
+func (w *memoryWriter) CloseStaleAfterSync(_ context.Context, platform, category, sub string, fixtures, outcomes map[string]struct{}) (int, int, error) {
+	if platform != "FB" || category != "Sports" || sub != "Football" || len(fixtures) != 1 || len(outcomes) != 2 {
+		return 0, 0, errors.New("unexpected FB stale reconciliation scope")
+	}
+	w.closed = true
+	return 0, 0, nil
+}
+
+func TestMarketSyncWithFBResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failDetail bool
+	}{
+		{name: "records fixtures and decimal odds"},
+		{name: "detail failure skips stale reconciliation", failDetail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const tokenURL = "https://token.example/splive/app/getProdFbToken"
+			const appBase = "https://app.example"
+			var requests []string
+			client, err := fbhttp.New(tokenURL, appBase, &http.Client{Transport: roundTripper(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req.URL.Path)
+				if req.URL.String() == tokenURL {
+					if req.Method != http.MethodGet || req.Header.Get("Authorization") != "" {
+						t.Error("invalid token request")
+					}
+					return jsonResponse(`{"code":0,"data":{"token":"test-token","serverInfo":{"apiServerAddress":"https://app.example/"}}}`), nil
+				}
+				if req.URL.Host != "app.example" || req.Method != http.MethodPost || req.Header.Get("Authorization") != "test-token" {
+					t.Error("invalid app request")
+				}
+				var args struct {
+					MatchID int64 `json:"matchId"`
+					Current int   `json:"current"`
+					SportID int   `json:"sportId"`
+					Type    int   `json:"type"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&args); err != nil {
+					return nil, err
+				}
+				switch req.URL.Path {
+				case "/v1/match/getList":
+					if args.SportID != 1 || args.Type != 3 || args.Current < 1 || args.Current > 2 {
+						t.Error("invalid list parameters")
+					}
+					// One fixture may appear twice if a live list shifts across pages.
+					return jsonResponse(`{"code":0,"success":true,"data":{"size":1,"total":2,"pageTotal":2,"records":[{"id":42,"sid":1,"ty":2,"bt":1796054400000,"lg":{"id":11,"na":"League"},"ts":[{"na":"Home"},{"na":"Away"}]}]}}`), nil
+				case "/v1/match/getMatchDetail":
+					if args.MatchID != 42 {
+						t.Error("invalid detail matchId")
+					}
+					if tc.failDetail {
+						return jsonResponse(`{"code":99,"success":false}`), nil
+					}
+					return jsonResponse(`{"code":0,"data":{"id":42,"mg":[{"mty":1005,"pe":1001,"nm":"Full Time Result","mks":[{"id":123,"ss":1,"op":[{"ty":1,"na":"Home","od":2.25},{"ty":2,"na":"Away","od":-999}]}]}]}}`), nil
+				default:
+					return nil, errors.New("unexpected request")
+				}
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := client.GetSession(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := &memoryWriter{}
+			stats, err := (Syncer{API: client, Writer: writer}).SyncCategory(t.Context(), session, persistententity.ConfigMarketCategory{
+				SubCategory: "Football", SportCN: "足球",
+				ConfigJSON: `{"sport_id":1,"match_types":[3]}`,
+			}, 1)
+			if len(requests) != 4 {
+				t.Fatalf("requests = %v, want one token, two list pages, one detail", requests)
+			}
+			if tc.failDetail {
+				if err == nil || writer.closed || len(writer.batches) != 0 {
+					t.Fatalf("failure must leave markets untouched, err=%v, closed=%t", err, writer.closed)
+				}
+				return
+			}
+			if err != nil || !writer.closed || stats.Fixtures != 1 || stats.Outcomes != 2 || len(writer.batches) != 1 {
+				t.Fatalf("stats=%+v err=%v closed=%t", stats, err, writer.closed)
+			}
+			b := writer.batches[0]
+			if got := b.Fixtures[0]; got.Platform != "FB" || got.PlatformMarketID != "42" || *got.Name != "Home vs Away" {
+				t.Fatalf("unexpected fixture: %+v", got)
+			}
+			for i, want := range []string{"2.25", "-999"} {
+				got := b.Outcomes[i]
+				var cfg snapshot
+				if err := json.Unmarshal([]byte(*got.Config), &cfg); err != nil {
+					t.Fatal(err)
+				}
+				if cfg.DecimalOdds.String() != want || cfg.MarketType != 1005 || cfg.Period != 1001 || cfg.ObservedMS == 0 ||
+					got.PlatformMarketOutcomeID != []string{"123:1", "123:2"}[i] || got.OutcomeType != "fb_odds" {
+					t.Fatalf("unexpected option: id=%s snapshot=%+v", got.PlatformMarketOutcomeID, cfg)
+				}
+			}
+		})
+	}
+}
+
+func TestGetSessionRejectsDifferentAppHost(t *testing.T) {
+	client, err := fbhttp.New("https://token.example/token", "https://app.example", &http.Client{Transport: roundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "token.example" {
+			t.Errorf("unexpected request to %s", req.URL.Host)
+		}
+		return jsonResponse(`{"code":0,"data":{"token":"test-token","serverInfo":{"apiServerAddress":"https://other.example"}}}`), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.GetSession(t.Context())
+	if err == nil || session.Token != "" {
+		t.Fatal("unexpected APP API address must reject the session")
+	}
+}

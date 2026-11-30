@@ -251,5 +251,6 @@ func marketSyncSupportedPlatforms() map[string]struct{} {
 		string(cryptoPredictionEnum.PlatformKalshi):     {},
 		string(cryptoPredictionEnum.PlatformPredict):    {},
 		string(cryptoPredictionEnum.PlatformSxbet):      {},
+		string(cryptoPredictionEnum.PlatformFB):         {},
 	}
 }

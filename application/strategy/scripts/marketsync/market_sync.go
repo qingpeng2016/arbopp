@@ -11,8 +11,8 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/kalshi"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leaguecfg"
 	leagueopt "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leagueopt"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/predict"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/polymarket"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/predict"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/sxbet"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	cryptoPredictionEnum "github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
@@ -29,6 +29,7 @@ type MarketSync struct {
 	kalshi             httprepo.KalshiRepo
 	predict            httprepo.PredictRepo
 	sxbet              httprepo.SxbetRepo
+	fb                 httprepo.FBRepo
 	platformRepo       persistentrepo.PlatformRepo
 	marketRepo         persistentrepo.MarketRepo
 	outcomeRepo        persistentrepo.MarketOutcomeRepo
@@ -45,6 +46,7 @@ func NewMarketSync(
 	kalRepo httprepo.KalshiRepo,
 	predictRepo httprepo.PredictRepo,
 	sxbetRepo httprepo.SxbetRepo,
+	fbRepo httprepo.FBRepo,
 	platformRepo persistentrepo.PlatformRepo,
 	marketRepo persistentrepo.MarketRepo,
 	outcomeRepo persistentrepo.MarketOutcomeRepo,
@@ -56,6 +58,7 @@ func NewMarketSync(
 		kalshi:             kalRepo,
 		predict:            predictRepo,
 		sxbet:              sxbetRepo,
+		fb:                 fbRepo,
 		platformRepo:       platformRepo,
 		marketRepo:         marketRepo,
 		outcomeRepo:        outcomeRepo,
@@ -111,9 +114,10 @@ func (j *MarketSync) Run(ctx context.Context) {
 	_, syncKal := platforms[kalKey]
 	_, syncPredict := platforms[predictKey]
 	_, syncSxbet := platforms[sxbetKey]
+	_, syncFB := platforms[string(cryptoPredictionEnum.PlatformFB)]
 
 	var wg sync.WaitGroup
-	var polySaved, kalshiSaved, predictSaved, sxbetSaved leagueopt.SaveStats
+	var polySaved, kalshiSaved, predictSaved, sxbetSaved, fbSaved leagueopt.SaveStats
 	if syncPoly {
 		wg.Add(1)
 		go func() {
@@ -194,9 +198,17 @@ func (j *MarketSync) Run(ctx context.Context) {
 			}()
 		}
 	}
+	if syncFB {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer recoverSyncPlatform(ctx, "FB", "")
+			fbSaved = j.syncFB(ctx, catalogRows)
+		}()
+	}
 	wg.Wait()
 
-	totalSaved := polySaved.Add(kalshiSaved).Add(predictSaved).Add(sxbetSaved)
+	totalSaved := polySaved.Add(kalshiSaved).Add(predictSaved).Add(sxbetSaved).Add(fbSaved)
 	elapsed := time.Since(runStart)
 	logger.InfoZ(ctx, "market_sync-Completed",
 		zap.Int("fixtures", totalSaved.Fixtures),
@@ -209,8 +221,10 @@ func (j *MarketSync) Run(ctx context.Context) {
 		zap.Int("predict_outcomes", predictSaved.Outcomes),
 		zap.Int("sxbet_fixtures", sxbetSaved.Fixtures),
 		zap.Int("sxbet_outcomes", sxbetSaved.Outcomes),
+		zap.Int("fb_fixtures", fbSaved.Fixtures),
+		zap.Int("fb_outcomes", fbSaved.Outcomes),
 		zap.String("elapsed", elapsed.Round(time.Second).String()))
-	notifyRunDone(ctx, syncPoly, syncKal, syncPredict, syncSxbet, polySaved, kalshiSaved, predictSaved, sxbetSaved, elapsed)
+	notifyRunDone(ctx, syncPoly, syncKal, syncPredict, syncSxbet, syncFB, polySaved, kalshiSaved, predictSaved, sxbetSaved, fbSaved, elapsed)
 }
 
 func subCategoryStrings(cats []cryptoPredictionEnum.SubMarketCategory) []string {
@@ -388,11 +402,11 @@ func notifyCategoryDone(
 // notifyRunDone 全平台 market_sync 一轮结束后发一条整体摘要。
 func notifyRunDone(
 	ctx context.Context,
-	syncPoly, syncKal, syncPredict, syncSxbet bool,
-	polySaved, kalSaved, predSaved, sxSaved leagueopt.SaveStats,
+	syncPoly, syncKal, syncPredict, syncSxbet, syncFB bool,
+	polySaved, kalSaved, predSaved, sxSaved, fbSaved leagueopt.SaveStats,
 	elapsed time.Duration,
 ) {
-	total := polySaved.Add(kalSaved).Add(predSaved).Add(sxSaved)
+	total := polySaved.Add(kalSaved).Add(predSaved).Add(sxSaved).Add(fbSaved)
 	title := "market_sync 完成"
 	fields := []notification.FieldPair{
 		{Key: "场次数", Value: strconv.Itoa(total.Fixtures)},
@@ -421,6 +435,12 @@ func notifyRunDone(
 		fields = append(fields,
 			notification.FieldPair{Key: "SXBET 场次数", Value: strconv.Itoa(sxSaved.Fixtures)},
 			notification.FieldPair{Key: "SXBET 盘口数", Value: strconv.Itoa(sxSaved.Outcomes)},
+		)
+	}
+	if syncFB {
+		fields = append(fields,
+			notification.FieldPair{Key: "FB 场次数", Value: strconv.Itoa(fbSaved.Fixtures)},
+			notification.FieldPair{Key: "FB 选项数", Value: strconv.Itoa(fbSaved.Outcomes)},
 		)
 	}
 	if total.Empty() {
