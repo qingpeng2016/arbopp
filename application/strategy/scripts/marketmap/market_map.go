@@ -86,14 +86,15 @@ func (s crossPlatformGroupStats) notificationFields() []notification.FieldPair {
 	return out
 }
 
-// MarketMap 按 category+sub_category+competition_en 归桶，在同桶内跨 Poly / Kalshi / Predict / SXBET 对齐场次，写 map_key 并置 map_verified=1。
+// MarketMap 按 category+sub_category+competition_en 归桶，在同桶内跨 Poly / Kalshi / Predict / SXBET 对齐场次并接入已配置联赛的 FB，写 map_key 并置 map_verified=1。
 type MarketMap struct {
 	marketRepo  persistentrepo.MarketRepo
 	outcomeRepo persistentrepo.MarketOutcomeRepo
+	fbRepo      persistentrepo.FBMarketSnapshotRepo
 }
 
-func NewMarketMap(marketRepo persistentrepo.MarketRepo, outcomeRepo persistentrepo.MarketOutcomeRepo) *MarketMap {
-	return &MarketMap{marketRepo: marketRepo, outcomeRepo: outcomeRepo}
+func NewMarketMap(marketRepo persistentrepo.MarketRepo, outcomeRepo persistentrepo.MarketOutcomeRepo, fbRepo persistentrepo.FBMarketSnapshotRepo) *MarketMap {
+	return &MarketMap{marketRepo: marketRepo, outcomeRepo: outcomeRepo, fbRepo: fbRepo}
 }
 
 // Run 发现仍有 map_verified=0 的联赛后，拉取该联赛下全部 ACTIVE 场次做跨平台对齐（含已核对 Poly/Kalshi），
@@ -177,6 +178,7 @@ type leagueMarkets struct {
 	poly          int
 	kalshi        int
 	predict       int
+	fbIdxs        []int
 }
 
 func groupMarketsByLeague(rows []persistententity.Market) []leagueMarkets {
@@ -204,9 +206,13 @@ func groupMarketsByLeague(rows []persistententity.Market) []leagueMarkets {
 			byKey[bucket] = lg
 			order = append(order, bucket)
 		}
+		plat := strings.ToUpper(strings.TrimSpace(rows[i].Platform))
+		if plat == appcommon.PlatformFB {
+			lg.fbIdxs = append(lg.fbIdxs, i)
+			continue
+		}
 		lg.idxs = append(lg.idxs, i)
 		lg.keys[key] = struct{}{}
-		plat := strings.ToUpper(strings.TrimSpace(rows[i].Platform))
 		switch plat {
 		case appcommon.PlatformPolymarket:
 			lg.poly++
@@ -277,6 +283,10 @@ func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Marke
 			platform: strings.ToUpper(strings.TrimSpace(m.Platform)),
 		})
 	}
+	var fbMatches map[fixtureGroupKey]mapMember
+	if j.fbRepo != nil {
+		fbMatches = matchFBFixtures(rows, lg.fbIdxs, grouped)
+	}
 	for gk, members := range grouped {
 		members, dropped := pickOneMarketPerPlatform(rows, members, gk.fixtureID)
 		for _, d := range dropped {
@@ -285,11 +295,20 @@ func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Marke
 					zap.Uint("id", d.id), zap.String("platform", d.platform), zap.Error(err))
 			}
 		}
+		mapKey := buildFixtureMapKey(gk.competition, gk.fixtureID)
+		if fb, ok := fbMatches[gk]; ok {
+			if len(members) == 1 {
+				legacy := findMarket(rows, members[0].id)
+				if legacy.MapVerified != 0 && legacy.MapKey != nil && strings.TrimSpace(*legacy.MapKey) != "" {
+					mapKey = *legacy.MapKey
+				}
+			}
+			members = append(members, fb)
+		}
 		plats := distinctPlatforms(members)
 		if len(plats) < 2 {
 			continue
 		}
-		mapKey := buildFixtureMapKey(gk.competition, gk.fixtureID)
 		if mapKey == "" {
 			continue
 		}
@@ -306,13 +325,35 @@ func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Marke
 				}
 				continue
 			}
-			if err := j.applyMapKeyVerified(ctx, mem.id, row, mapKey); err != nil {
+			applied := true
+			var err error
+			if mem.platform == appcommon.PlatformFB {
+				applied, err = j.fbRepo.AssignFixtureMap(ctx, row, &mapKey)
+			} else {
+				err = j.applyMapKeyVerified(ctx, mem.id, row, mapKey)
+			}
+			if err != nil {
 				notification.SendErrorLog(ctx, "market_map-UpdateFailed",
 					zap.Uint("id", mem.id), zap.String("map_key", mapKey), zap.Error(err))
 				continue
 			}
-			if needsKey || needsVerify {
+			if applied {
 				updated++
+			}
+		}
+	}
+	if j.fbRepo != nil {
+		matched := make(map[uint]bool, len(fbMatches))
+		for _, m := range fbMatches {
+			matched[m.id] = true
+		}
+		for _, idx := range lg.fbIdxs {
+			m := &rows[idx]
+			if m.MapKey == nil || matched[m.ID] {
+				continue
+			}
+			if _, err := j.fbRepo.AssignFixtureMap(ctx, m, nil); err != nil {
+				notification.SendErrorLog(ctx, "market_map-ClearFBAssignmentFailed", zap.Uint("id", m.ID), zap.Error(err))
 			}
 		}
 	}
@@ -392,7 +433,8 @@ func distinctMapMatchScopes(rows []persistententity.Market) []mapMatchScope {
 	var out []mapMatchScope
 	for i := range rows {
 		cat, sub := marketCategorySub(&rows[i])
-		if rows[i].CompetitionEn == nil {
+		if rows[i].CompetitionEn == nil ||
+			(rows[i].Platform == appcommon.PlatformFB && !rows[i].HasAlignedFBLeague()) {
 			continue
 		}
 		en := strings.TrimSpace(*rows[i].CompetitionEn)

@@ -29,8 +29,9 @@ func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, c
 	out := make(map[uint]persistententity.Market)
 	for _, mapKey := range keys {
 		where := map[string]interface{}{
-			"map_key = ?": mapKey,
-			"status = ?":  marketActive,
+			"map_key = ?":   mapKey,
+			"status = ?":    marketActive,
+			"platform <> ?": string(cryptoPredictionEnum.PlatformFB),
 		}
 		if len(platIN) > 0 {
 			where["platform IN ?"] = platIN
@@ -49,7 +50,7 @@ func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, c
 	return out, nil
 }
 
-// LoadVerifiedFixturesNew 不读 watch_map_keys：取 ACTIVE 平台下 status=ACTIVE、map_verified=1 且 map_key 非空的场次。
+// LoadVerifiedFixturesNew 供策略和统计使用，取 ACTIVE 平台下已核对的场次。FB 当前只同步欧赔。
 func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo, _ persistentrepo.ConfigStrategyRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
 	if repo == nil {
 		return map[uint]persistententity.Market{}, nil
@@ -66,6 +67,7 @@ func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo
 		"status = ?":       marketActive,
 		"map_verified = ?": 1,
 		"map_key <> ?":     "",
+		"platform <> ?":    string(cryptoPredictionEnum.PlatformFB),
 	}
 	if len(platIN) > 0 {
 		where["platform IN ?"] = platIN

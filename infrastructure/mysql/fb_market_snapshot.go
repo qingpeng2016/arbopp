@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
@@ -50,13 +51,13 @@ func (r *fbMarketSnapshotRepo) SaveFixture(ctx context.Context, fixture *entity.
 				return err
 			}
 			var current entity.Market
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "config").
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "name", "event_start_time", "competition", "competition_en", "map_key", "status", "config").
 				Where("platform = ? AND platform_market_id = ? AND category = ? AND sub_category = ?",
 					fixture.Platform, fixture.PlatformMarketID, *fixture.Category, *fixture.SubCategory).
 				Take(&current).Error; err != nil {
 				return err
 			}
-			config, applied, err := fbFixtureSnapshotConfig(current.Config, observedAtMS)
+			config, applied, err := fbFixtureSnapshotConfig(current.Config, candidate.Config, observedAtMS)
 			if err != nil || !applied {
 				return err
 			}
@@ -65,8 +66,28 @@ func (r *fbMarketSnapshotRepo) SaveFixture(ctx context.Context, fixture *entity.
 			if err := r.market.BatchUpsert(ctx, tx, []*entity.Market{&candidate}); err != nil {
 				return err
 			}
+			key := current.MapKey
+			if !sameFBFixtureIdentity(&current, &candidate) {
+				// Keep absent historical options on the same fixture metadata as new options.
+				if err := r.outcome.Update(ctx, tx, map[string]interface{}{"market_row_id = ?": current.ID}, map[string]interface{}{
+					"market_name": candidate.Name, "market_start_time": candidate.EventStartTime,
+					"competition": candidate.Competition, "competition_en": candidate.CompetitionEn,
+					"map_key": nil,
+				}); err != nil {
+					return err
+				}
+				if key != nil {
+					if err := r.market.Update(ctx, tx, map[string]interface{}{"id = ?": current.ID}, map[string]interface{}{
+						"map_key": nil, "map_verified": 0,
+					}); err != nil {
+						return err
+					}
+				}
+				key = nil
+			}
 			for _, option := range options {
 				option.MarketRowID = current.ID
+				option.MapKey = key
 			}
 			if err := r.outcome.BatchUpsert(ctx, tx, options); err != nil {
 				return err
@@ -85,7 +106,7 @@ func (r *fbMarketSnapshotRepo) SaveFixture(ctx context.Context, fixture *entity.
 }
 
 // Keep any existing metadata while providing a monotonic marker for concurrent refreshes.
-func fbFixtureSnapshotConfig(raw *string, observedAtMS int64) (string, bool, error) {
+func fbFixtureSnapshotConfig(raw, incoming *string, observedAtMS int64) (string, bool, error) {
 	var config map[string]json.RawMessage
 	if raw != nil && *raw != "" {
 		if err := json.Unmarshal([]byte(*raw), &config); err != nil {
@@ -104,9 +125,69 @@ func fbFixtureSnapshotConfig(raw *string, observedAtMS int64) (string, bool, err
 			return "", false, nil
 		}
 	}
+	var fresh map[string]json.RawMessage
+	if incoming != nil {
+		if err := json.Unmarshal([]byte(*incoming), &fresh); err != nil {
+			return "", false, fmt.Errorf("decode incoming FB fixture config: %w", err)
+		}
+	}
+	for _, key := range []string{"fb_league_id", "fb_league_aligned"} {
+		if value, ok := fresh[key]; ok {
+			config[key] = value
+		}
+	}
 	config["fb_observed_at_ms"] = json.RawMessage(strconv.AppendInt(nil, observedAtMS, 10))
 	encoded, err := json.Marshal(config)
 	return string(encoded), err == nil, err
+}
+
+func sameFBFixtureIdentity(a, b *entity.Market) bool {
+	return fbString(a.Name) == fbString(b.Name) && fbString(a.EventStartTime) == fbString(b.EventStartTime) &&
+		fbString(a.Competition) == fbString(b.Competition) && fbString(a.CompetitionEn) == fbString(b.CompetitionEn) &&
+		a.Status == b.Status && a.HasAlignedFBLeague() == b.HasAlignedFBLeague()
+}
+
+func fbString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+// Use the same parent lock as SaveFixture so a new outcome cannot miss the map assignment.
+func (r *fbMarketSnapshotRepo) AssignFixtureMap(ctx context.Context, fixture *entity.Market, mapKey *string) (bool, error) {
+	if fixture == nil || fixture.Platform != appcommon.PlatformFB || fixture.ID == 0 {
+		return false, errors.New("invalid FB fixture for map assignment")
+	}
+	applied := false
+	err := withDeadlockRetry(func() error {
+		applied = false
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var current entity.Market
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("id = ? AND platform = ?", fixture.ID, appcommon.PlatformFB).Take(&current).Error; err != nil {
+				return err
+			}
+			if !sameFBFixtureIdentity(&current, fixture) {
+				return nil
+			}
+			verified := 0
+			if mapKey != nil {
+				verified = 1
+			}
+			if err := r.market.Update(ctx, tx, map[string]interface{}{"id = ?": current.ID},
+				map[string]interface{}{"map_key": mapKey, "map_verified": verified}); err != nil {
+				return err
+			}
+			if err := r.outcome.Update(ctx, tx, map[string]interface{}{"market_row_id = ?": current.ID},
+				map[string]interface{}{"map_key": mapKey}); err != nil {
+				return err
+			}
+			applied = true
+			return nil
+		})
+	})
+	return applied && err == nil, err
 }
 
 func (r *fbMarketSnapshotRepo) CloseMissingFixtures(ctx context.Context, category, subCategory string, seenFixtures map[string]struct{}, startedAtMS int64) error {

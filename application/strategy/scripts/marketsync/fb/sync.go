@@ -36,9 +36,11 @@ type league struct {
 }
 
 type categoryConfig struct {
-	SportID    int      `json:"sport_id"`
-	MatchTypes []int    `json:"match_types"`
-	Items      []league `json:"items"`
+	SportID       int      `json:"sport_id"`
+	MatchTypes    []int    `json:"match_types"`
+	Items         []league `json:"items"`
+	LeagueAliases []league `json:"league_aliases"`
+	leagueNames   map[int64]league
 }
 
 type Syncer struct {
@@ -115,15 +117,29 @@ func parseCategory(raw string) (categoryConfig, error) {
 			return cfg, fmt.Errorf("FB unsupported match_types value %d (use 1, 3 or 4)", t)
 		}
 	}
-	ids := make(map[int64]struct{}, len(cfg.Items))
-	for _, league := range cfg.Items {
-		if league.ID <= 0 {
-			return cfg, errors.New("FB market_category league_id must be positive")
+	cfg.leagueNames = make(map[int64]league, len(cfg.Items)+len(cfg.LeagueAliases))
+	for source, items := range [][]league{cfg.Items, cfg.LeagueAliases} {
+		ids := make(map[int64]struct{}, len(items))
+		for _, item := range items {
+			if item.ID <= 0 {
+				return cfg, errors.New("FB market_category league_id must be positive")
+			}
+			if _, exists := ids[item.ID]; exists {
+				return cfg, fmt.Errorf("FB duplicate league_id %d", item.ID)
+			}
+			ids[item.ID] = struct{}{}
+			item.Name = strings.TrimSpace(item.Name)
+			item.NameEn = strings.TrimSpace(item.NameEn)
+			if (item.Name == "") != (item.NameEn == "") || (source == 1 && item.Name == "") {
+				return cfg, fmt.Errorf("FB league_id %d needs both name and name_en for mapping", item.ID)
+			}
+			if item.Name != "" {
+				if len([]rune(item.Name)) > 64 || len([]rune(item.NameEn)) > 128 {
+					return cfg, fmt.Errorf("FB league_id %d has a name exceeding the market column length", item.ID)
+				}
+				cfg.leagueNames[item.ID] = item
+			}
 		}
-		if _, exists := ids[league.ID]; exists {
-			return cfg, fmt.Errorf("FB duplicate league_id %d", league.ID)
-		}
-		ids[league.ID] = struct{}{}
 	}
 	return cfg, nil
 }
@@ -244,6 +260,8 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 	}
 	if detail.League.ID <= 0 {
 		detail.League = listed.League
+	} else if detail.League.ID == listed.League.ID && strings.TrimSpace(detail.League.Name) == "" {
+		detail.League.Name = listed.League.Name
 	}
 	if len(detail.Teams) != 2 || detail.StartsAtMS <= 0 || detail.League.ID <= 0 {
 		return b, fmt.Errorf("FB match %d: missing teams, start time or league", listed.ID)
@@ -253,18 +271,20 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 	if home == "" || away == "" {
 		return b, fmt.Errorf("FB match %d: missing team name", listed.ID)
 	}
-	competition, english := detail.League.Name, detail.League.Name
-	for _, league := range cfg.Items {
-		if league.ID == detail.League.ID {
-			if strings.TrimSpace(league.Name) != "" {
-				competition = league.Name
-			}
-			if strings.TrimSpace(league.NameEn) != "" {
-				english = league.NameEn
-			}
-			break
-		}
+	sourceLeague := strings.TrimSpace(detail.League.Name)
+	if sourceLeague == "" {
+		return b, fmt.Errorf("FB match %d: missing league name", listed.ID)
 	}
+	competition, english := sourceLeague, sourceLeague
+	league, aligned := cfg.leagueNames[detail.League.ID]
+	if aligned {
+		competition, english = league.Name, league.NameEn
+	}
+	fixtureConfig, err := json.Marshal(persistententity.FBMarketConfig{LeagueID: detail.League.ID, LeagueAligned: aligned})
+	if err != nil {
+		return b, err
+	}
+	config := string(fixtureConfig)
 	fixtureID := strconv.FormatInt(detail.ID, 10)
 	start := time.UnixMilli(detail.StartsAtMS).UTC().Format(time.DateTime)
 	fx := &persistententity.Market{
@@ -272,8 +292,8 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 		Name: common.StrPtr(home + " vs " + away), EventStartTime: &start,
 		Status: string(prediction.MarketStatusActive), Category: common.StrPtr200(category),
 		SubCategory: common.StrPtr200(strings.TrimSpace(row.SubCategory)), SportCN: common.StrPtrOptional(row.SportCN),
-		League: common.StrPtr128(detail.League.Name), Competition: common.StrPtr128(competition),
-		CompetitionEn: common.StrPtr128(english),
+		League: fbNamePtr(sourceLeague, 128), Competition: fbNamePtr(competition, 64),
+		CompetitionEn: fbNamePtr(english, 128), Config: &config,
 	}
 	ids := map[string]struct{}{}
 	for _, group := range detail.Groups {
@@ -335,4 +355,13 @@ func fixtureBatch(row persistententity.ConfigMarketCategory, listed, detail http
 	}
 	b.AddFixture(fx)
 	return b, nil
+}
+
+// MySQL VARCHAR lengths are in characters. Trim on rune boundaries for localized league names.
+func fbNamePtr(s string, limit int) *string {
+	runes := []rune(s)
+	if len(runes) > limit {
+		s = string(runes[:limit])
+	}
+	return &s
 }

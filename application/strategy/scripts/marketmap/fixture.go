@@ -53,6 +53,11 @@ func platformFixtureKeyFromMarket(m *persistententity.Market) (competition, comp
 		return competition, competitionEn, scope + "|f:" + base, true
 	case appcommon.PlatformSxbet:
 		return competition, competitionEn, scope + "|x:" + slug, true
+	case appcommon.PlatformFB:
+		if m.HasAlignedFBLeague() {
+			return competition, competitionEn, scope + "|fb:" + slug, true
+		}
+		return "", "", "", false
 	default:
 		return "", "", "", false
 	}
@@ -818,4 +823,3 @@ var polyKalshiBlobAliases = map[string][]string{
 	"get": {"get", "getatm"}, "mad": {"mad", "atm", "getatm"}, "osa": {"osa", "osamcf"}, "mala": {"mala", "mcf", "osamcf"},
 	"rrc": {"rrc", "san", "sanrso", "levsan"}, "rso": {"rso", "sanrso"},
 }
-

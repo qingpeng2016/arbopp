@@ -38,6 +38,18 @@ func (Market) TableName() string {
 	return "market"
 }
 
+// FBMarketConfig contains the source league and snapshot metadata for an FB fixture.
+type FBMarketConfig struct {
+	LeagueID      int64 `json:"fb_league_id"`
+	LeagueAligned bool  `json:"fb_league_aligned"`
+}
+
+func (m *Market) HasAlignedFBLeague() bool {
+	var c FBMarketConfig
+	return m != nil && m.Config != nil && json.Unmarshal([]byte(*m.Config), &c) == nil &&
+		c.LeagueID > 0 && c.LeagueAligned
+}
+
 type PolymarketMarketConfig struct {
 	NegRisk bool `json:"negRisk"`
 }

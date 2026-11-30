@@ -11,6 +11,7 @@ import (
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	fbhttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http/crypto/prediction/fb"
 )
 
@@ -23,6 +24,7 @@ func jsonResponse(body string) *http.Response {
 }
 
 type memoryWriter struct {
+	persistentrepo.FBMarketSnapshotRepo
 	batches []batch.FixtureOutcome
 	closed  bool
 }
@@ -69,17 +71,18 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 					t.Error("invalid app request")
 				}
 				var args struct {
-					MatchID int64 `json:"matchId"`
-					Current int   `json:"current"`
-					SportID int   `json:"sportId"`
-					Type    int   `json:"type"`
+					MatchID  int64 `json:"matchId"`
+					Current  int   `json:"current"`
+					SportID  int   `json:"sportId"`
+					Type     int   `json:"type"`
+					LeagueID int64 `json:"leagueId"`
 				}
 				if err := json.NewDecoder(req.Body).Decode(&args); err != nil {
 					return nil, err
 				}
 				switch req.URL.Path {
 				case "/v1/match/getList":
-					if args.SportID != 1 || args.Type != 3 || args.Current < 1 || args.Current > 2 {
+					if args.SportID != 1 || args.LeagueID != 0 || args.Type != 3 || args.Current < 1 || args.Current > 2 {
 						t.Error("invalid list parameters")
 					}
 					// One fixture may appear twice if a live list shifts across pages.
@@ -109,7 +112,7 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 			writer := &memoryWriter{}
 			stats, err := (Syncer{API: client, Snapshots: writer}).SyncCategory(t.Context(), session, persistententity.ConfigMarketCategory{
 				SubCategory: "Football", SportCN: "足球",
-				ConfigJSON: `{"sport_id":1,"match_types":[3]}`,
+				ConfigJSON: `{"sport_id":1,"match_types":[3],"league_aliases":[{"league_id":11,"name":"英超","name_en":"Premier League"}]}`,
 			}, 1)
 			if len(requests) != 4 {
 				t.Fatalf("requests = %v, want one token, two list pages, one detail", requests)
@@ -124,7 +127,8 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 				t.Fatalf("stats=%+v err=%v closed=%t", stats, err, writer.closed)
 			}
 			b := writer.batches[0]
-			if got := b.Fixtures[0]; got.Platform != "FB" || got.PlatformMarketID != "42" || *got.Name != "Home vs Away" {
+			if got := b.Fixtures[0]; got.Platform != "FB" || got.PlatformMarketID != "42" || *got.Name != "Home vs Away" ||
+				*got.League != "League" || *got.Competition != "英超" || *got.CompetitionEn != "Premier League" || !got.HasAlignedFBLeague() {
 				t.Fatalf("unexpected fixture: %+v", got)
 			}
 			for i, want := range []string{"2.25", "-999", ""} {
@@ -135,7 +139,8 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 				}
 				if cfg.DecimalOdds.String() != want || cfg.MarketType != 1005 || cfg.Period != 1001 || cfg.ObservedMS == 0 ||
 					cfg.QuoteAvailable != (i == 0) || cfg.SaleStatus != []int{1, 0, 0}[i] || cfg.SourceSaleStatus == nil || *cfg.SourceSaleStatus != 1 ||
-					got.PlatformMarketOutcomeID != []string{"123:1", "123:2", "123:3"}[i] || got.OutcomeType != "fb_odds" {
+					got.PlatformMarketOutcomeID != []string{"123:1", "123:2", "123:3"}[i] || got.OutcomeType != "fb_odds" ||
+					*got.Competition != "英超" || *got.CompetitionEn != "Premier League" {
 					t.Fatalf("unexpected option: id=%s snapshot=%+v", got.PlatformMarketOutcomeID, cfg)
 				}
 			}
