@@ -7,7 +7,33 @@ import (
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
 )
+
+func (w *watch) bindDistributedExecution() {
+	runtime := w.entry.distributed
+	execution := &distributed.WatchExecution{
+		Runtime: runtime, MapKey: w.MapKey, Outcomes: w.Outcomes,
+		Opportunities: distributed.OpportunityStore{Repo: w.entry.oppRepo},
+		CanTradeLocal: w.entry.canTradeLocalCreds,
+		SendLocal:     w.sendLocalLeg,
+		BeginTimeline: w.beginFireTimeline, EndTimeline: w.endFireTimeline,
+		RecordPreAPI: w.recordPreAPI, RecordRelayTerminal: w.recordRelayOutTerminal,
+	}
+	execution.Bind(&w.Ops)
+	w.mayInitiate = runtime.MayInitiate
+	w.publishBook = w.maybeRelayBook
+}
+
+func (w *watch) recordRelayOutTerminal(platform string) {
+	known := time.Now().UnixMilli()
+	w.fireTimelineMu.Lock()
+	defer w.fireTimelineMu.Unlock()
+	if w.fireTimeline == nil {
+		return
+	}
+	w.fireTimeline.SetTerminal(platform, nil, known)
+}
 
 func (w *watch) ingestMirrorBook(p noderelay.BookPayload) {
 	if w == nil {
@@ -149,11 +175,11 @@ func (w *watch) buildRelayPayloadsAllMemory(platform string) []noderelay.BookPay
 			ID:                      id,
 			PlatformMarketOutcomeID: w.platformMarketOutcomeIDForBook(platform, id),
 			Bids:                    bookToRelayLevels(b.Bids),
-			Asks:     bookToRelayLevels(b.Asks),
-			NoBids:   bookToRelayLevels(b.NoBids),
-			Tick:     b.Tick,
-			MinSize:  b.MinSize,
-			TSUnixMs: tsMs,
+			Asks:                    bookToRelayLevels(b.Asks),
+			NoBids:                  bookToRelayLevels(b.NoBids),
+			Tick:                    b.Tick,
+			MinSize:                 b.MinSize,
+			TSUnixMs:                tsMs,
 		}
 		if platform == appcommon.PlatformSxbet {
 			if bNo, ok := snap.Get(platform, id+":not"); ok && len(bNo.Asks) > 0 {
@@ -192,11 +218,11 @@ func (w *watch) buildRelayPayloadsFromMemory(e event) []noderelay.BookPayload {
 			ID:                      id,
 			PlatformMarketOutcomeID: w.platformMarketOutcomeIDForBook(platform, id),
 			Bids:                    bookToRelayLevels(b.Bids),
-			Asks:     bookToRelayLevels(b.Asks),
-			NoBids:   bookToRelayLevels(b.NoBids),
-			Tick:     b.Tick,
-			MinSize:  b.MinSize,
-			TSUnixMs: tsMs,
+			Asks:                    bookToRelayLevels(b.Asks),
+			NoBids:                  bookToRelayLevels(b.NoBids),
+			Tick:                    b.Tick,
+			MinSize:                 b.MinSize,
+			TSUnixMs:                tsMs,
 		}
 		if platform == appcommon.PlatformSxbet && !strings.Contains(id, ":not") {
 			if bNo, ok2 := w.Books.Get(platform, id+":not"); ok2 && len(bNo.Asks) > 0 {
@@ -234,4 +260,28 @@ func relayToBookLevels(in []noderelay.Level) []book.Level {
 		out[i] = book.Level{Price: in[i].Price, Size: in[i].Size}
 	}
 	return out
+}
+
+func (w *watch) platformMarketOutcomeIDForBook(platform, bookID string) string {
+	if w == nil {
+		return ""
+	}
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return ""
+	}
+	platform = strings.ToUpper(strings.TrimSpace(platform))
+	for i := range w.Outcomes {
+		oc := &w.Outcomes[i]
+		if !strings.EqualFold(oc.Platform, platform) {
+			continue
+		}
+		if bookID == strings.TrimSpace(oc.YesTokenID) || bookID == strings.TrimSpace(oc.NoTokenID) {
+			return strings.TrimSpace(oc.PlatformMarketOutcomeID)
+		}
+		if bookID == strings.TrimSpace(oc.PlatformMarketOutcomeID) {
+			return bookID
+		}
+	}
+	return ""
 }

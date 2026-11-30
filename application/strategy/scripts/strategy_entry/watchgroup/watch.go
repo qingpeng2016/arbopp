@@ -11,11 +11,17 @@ import (
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
 
+type LocalLegSender func(outcomeIndex int, platform string, buyYes bool, px, qty float64) (SendResult, error)
+type LegSender func(outcomeIndex int, buyYes bool, px, qty float64, sideNo uint8) (SendResult, error)
+type FireWindow func(arbID, strategyType string, triggerUnixMs int64, fn func())
+
+type FireOpportunityResolver func(ctx context.Context, mapKey, arbOppNo, extData string, maxWait time.Duration) uint
+
 // Ops 本组 watch 上由 strategy_entry 注入的行情以外能力（参数、发单、落库）。
 // 约定：WS 热路径（盘口→选腿→发单）只读内存；机会/订单在 Fire 后异步落库。
 type Ops struct {
-	StrategyParams   func() (maxCost, minAmount, maxAmount float64)
-	OneX2Limits      func() (yesTripleMax, noTripleMax float64)
+	StrategyParams func() (maxCost, minAmount, maxAmount float64)
+	OneX2Limits    func() (yesTripleMax, noTripleMax float64)
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。
 	FillShareMismatchPct func() float64
 	TradeFee             func(platform, category, sub string) float64
@@ -32,27 +38,26 @@ type Ops struct {
 	TryConsumeOrderSlot func() bool
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。
 	OrderCountSnapshot func() (placed, max int64)
-	SendOnOutcome      func(outcomeIndex int, buyYes bool, px, qty float64, relaySideNo uint8) (SendResult, error)
+	SendOnOutcome      LegSender
 	FlattenOnOutcome   func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
-	BookAgeMs func(platform string) int64
-	// AwaitFireArbOppID Fire 窗口内等待异步占位完成的 opportunity.id（仅 opp 表 Save 用；orders 只写 arb_opp_no）。
-	AwaitFireArbOppID func(maxWait time.Duration) uint
+	BookAgeMs              func(platform string) int64
+	ResolveFireOpportunity FireOpportunityResolver
 	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type；triggerUnixMs=本次 WS 触发毫秒时间戳。
-	WithFireArbID func(arbID, strategyType string, triggerUnixMs int64, fn func())
+	WithFireArbID FireWindow
 	// FireTimeListJSON Fire 窗口结束后的 orders.time_list JSON（发起方多平台 key）。
 	FireTimeListJSON func() string
 	// SimOrdersEnabled 当前是否模拟下单（写 orders.is_sim）。
 	SimOrdersEnabled func() bool
-	OppRepo               func() persistentrepo.ArbBinaryOpportunityRepo
-	OrderRepo             func() persistentrepo.ArbBinaryOrderRepo
-	BookRepo              func() persistentrepo.OrderBookRepo
-	BooksJSONForPair      func(outcomeIndexA, outcomeIndexB int) string
-	BookRowsForPair       func(view book.Snapshot, outcomeIndexA, outcomeIndexB int) []*persistententity.OrderBook
+	OppRepo          func() persistentrepo.ArbBinaryOpportunityRepo
+	OrderRepo        func() persistentrepo.ArbBinaryOrderRepo
+	BookRepo         func() persistentrepo.OrderBookRepo
+	BooksJSONForPair func(outcomeIndexA, outcomeIndexB int) string
+	BookRowsForPair  func(view book.Snapshot, outcomeIndexA, outcomeIndexB int) []*persistententity.OrderBook
 
 	BacktestMode      bool
 	BacktestTaskID    uint

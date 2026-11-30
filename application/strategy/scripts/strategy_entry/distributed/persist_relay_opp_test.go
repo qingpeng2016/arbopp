@@ -1,4 +1,4 @@
-package yesno
+package distributed
 
 import (
 	"context"
@@ -10,6 +10,11 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"gorm.io/gorm"
 )
+
+type captureOpportunityRepo struct {
+	repository.ArbBinaryOpportunityRepo
+	rows []*entity.ArbBinaryOpportunity
+}
 
 type captureRelayOrderRepo struct {
 	repository.ArbBinaryOrderRepo
@@ -24,7 +29,7 @@ func (r *captureRelayOrderRepo) BatchCreate(_ context.Context, _ *gorm.DB, list 
 func TestSaveInboundHedgeReusesInitiatorArbOppID(t *testing.T) {
 	orders := &captureRelayOrderRepo{}
 	opp := &captureOpportunityRepo{}
-	d := PersistGrab{OppRepo: opp, OrderRepo: orders, SimOrders: true}
+	d := InboundOrders{OppRepo: opp, OrderRepo: orders, SimOrders: true}
 	cmd := noderelay.HedgeCmd{
 		ArbID: "arb-test", ArbOppNo: "arb-test", MapKey: "mk", Platform: "POLYMARKET", BookID: "t1",
 		BuyYes: true, Px: 0.5, Qty: 10, StrategyType: strategyTypeYesNo, SideNo: 1,
@@ -50,7 +55,7 @@ func TestSaveInboundHedgeResolvesByArbID(t *testing.T) {
 	mk := "mk"
 	ext := `{"arb_id":"PRED-1","fire_stub":true}`
 	opp.rows = []*entity.ArbBinaryOpportunity{{ID: 9, ArbOppNo: "PRED-1", MapKey: &mk, ExtData: &ext}}
-	d := PersistGrab{OppRepo: opp, OrderRepo: orders, SimOrders: true}
+	d := InboundOrders{OppRepo: opp, OrderRepo: orders, SimOrders: true}
 	cmd := noderelay.HedgeCmd{
 		ArbID: "PRED-1", ArbOppNo: "PRED-1", MapKey: "mk", Platform: "POLYMARKET", BookID: "t1",
 		BuyYes: true, Px: 0.5, Qty: 10, StrategyType: strategyTypeYesNo, SideNo: 1,

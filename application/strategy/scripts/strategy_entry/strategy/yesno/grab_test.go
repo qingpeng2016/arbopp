@@ -1,6 +1,7 @@
 package yesno
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"testing/synctest"
@@ -13,6 +14,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 func TestGrabOnePolymarketSxbet(t *testing.T) {
@@ -113,4 +115,14 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 			})
 		})
 	}
+}
+
+type captureRelayOrderRepo struct {
+	repository.ArbBinaryOrderRepo
+	rows []*entity.ArbBinaryOrder
+}
+
+func (r *captureRelayOrderRepo) BatchCreate(_ context.Context, _ *gorm.DB, list []*entity.ArbBinaryOrder) error {
+	r.rows = append(r.rows, list...)
+	return nil
 }

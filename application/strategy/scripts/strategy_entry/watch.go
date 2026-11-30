@@ -7,13 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	obcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
@@ -27,7 +25,6 @@ import (
 	predictws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/predict"
 	sxbetws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/sxbet"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -67,21 +64,20 @@ type connState struct {
 
 type watch struct {
 	*watchgroup.Watch
-	entry         *Entry
-	ev            chan event
-	mu            sync.Mutex
-	conn          map[string]*connState
-	yesno         *yesno.Runner
-	onextwo       *onextwo.Runner
-	negRisk       []bool
-	wsHealth      *wsHealth
-	wsPersistMu   sync.Mutex
-	wsPersistLast map[string]time.Time
-	fireArbID         atomic.Value // string
-	fireStrategyType  atomic.Value // string
-	fireArbOppID      atomic.Uint64
-	fireTimelineMu    sync.Mutex
-	fireTimeline      *ordertimelist.TimeList
+	entry          *Entry
+	ev             chan event
+	mu             sync.Mutex
+	conn           map[string]*connState
+	yesno          *yesno.Runner
+	onextwo        *onextwo.Runner
+	negRisk        []bool
+	wsHealth       *wsHealth
+	wsPersistMu    sync.Mutex
+	wsPersistLast  map[string]time.Time
+	mayInitiate    func(string) bool
+	publishBook    func(event)
+	fireTimelineMu sync.Mutex
+	fireTimeline   *ordertimelist.TimeList
 }
 
 // newWatch 为一组 map_key 建内存盘口，并记下 token、ticker 对应哪条结果。
@@ -162,12 +158,6 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().Fee(platform, category, sub)
 		},
-		CanTrade: func(platform string) bool {
-			if w.entry == nil {
-				return false
-			}
-			return w.entry.canTrade(platform)
-		},
 		MapKeyHasOpenOrders: func(mapKey string) bool {
 			if w.entry == nil {
 				return false
@@ -208,17 +198,14 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.OrderCount(), w.entry.Params().MaxOrderCount
 		},
-		BookAgeMs:     w.bookAgeMs,
-		AwaitFireArbOppID: w.awaitFireArbOppID,
-		WithFireArbID:        w.withFireArbID,
-		FireTimeListJSON:     w.fireTimeListJSON,
+		BookAgeMs:        w.bookAgeMs,
+		FireTimeListJSON: w.fireTimeListJSON,
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {
 				return false
 			}
 			return w.entry.Params().SimOrdersEnabled
 		},
-		SendOnOutcome: w.sendOnOutcome,
 		// FlattenOnOutcome: w.flattenOnOutcome, // 暂时关闭：单边成交后不再自动反向平仓
 		// RecordDetectLatency：WS收包→下单前 + 纯试算（Fire 之前）。
 		RecordDetectLatency: func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration) {
@@ -264,6 +251,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		BooksJSONForPair: w.booksJSONForOutcomePair,
 		BookRowsForPair:  w.bookRowsForHit,
 	}
+	w.bindExecution()
 	w.yesno = yesno.Entry(wg)
 	w.onextwo = onextwo.Entry(wg)
 	return w
@@ -275,8 +263,7 @@ const groupRescanInterval = 5 * time.Second
 // run 同时盯多平台行情，这组被换掉或进程停时一起退出。
 func (w *watch) run() {
 	prof := w.entry.NodeProfile()
-	allMode := conf.IsNodeAllMode()
-	if prof == nil && !allMode {
+	if prof == nil && w.entry.distributed != nil {
 		notification.SendErrorLog(w.Ctx, "strategy_entry-watch-skip",
 			zap.String("reason", "node profile missing"))
 		return
@@ -290,10 +277,7 @@ func (w *watch) run() {
 		}()
 	}
 	serves := func(platform string) bool {
-		if allMode || prof == nil {
-			return true
-		}
-		return prof.ServesOfficialWS(platform)
+		return prof == nil || prof.ServesOfficialWS(platform)
 	}
 	if serves(appcommon.PlatformPolymarket) {
 		start(w.servePoly)
@@ -580,7 +564,9 @@ func (w *watch) write(e event) {
 		go w.dispatchBookUpdate(oid, platform, start)
 	}
 
-	w.maybeRelayBook(e)
+	if w.publishBook != nil {
+		w.publishBook(e)
+	}
 
 	if w.entry != nil && w.entry.wsBookQueue != nil {
 		go w.persistBookEventWS(e)
@@ -687,10 +673,8 @@ func (w *watch) dispatchBookUpdate(outcomeID uint, platform string, start time.T
 	if w.yesno == nil && w.onextwo == nil {
 		return
 	}
-	if !conf.IsNodeAllMode() {
-		if prof := w.entry.NodeProfile(); prof != nil && !prof.MayInitiateArb(platform) {
-			return
-		}
+	if w.mayInitiate != nil && !w.mayInitiate(platform) {
+		return
 	}
 	// yesno / onextwo 并行：各自测 WS→试算，互不把对方发单耗时算进去。
 	if w.yesno != nil {
@@ -1224,90 +1208,6 @@ func (w *watch) bookRowsForHit(view book.Snapshot, aIndex, bIndex int) []*persis
 	return rows
 }
 
-func (w *watch) predictSlippage() broker.PredictSlippage {
-	if w.entry == nil {
-		return broker.PredictSlippage{Abs: 0.03}
-	}
-	p := w.entry.Params()
-	abs := p.PredictSlippage
-	if !(abs > 0) {
-		abs = 0.03
-	}
-	return broker.PredictSlippage{Abs: abs}
-}
-
-func (w *watch) reserveFireOpportunity(mapKey, arbID, strategyType string) uint {
-	if w == nil || w.entry == nil || w.entry.oppRepo == nil {
-		return 0
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	pg := yesno.PersistGrab{
-		OppRepo:   w.entry.oppRepo,
-		SimOrders: w.entry.Params().SimOrdersEnabled,
-	}
-	id, err := yesno.ReserveFireOpportunity(ctx, pg, mapKey, arbID, arbID, strategyType)
-	if err != nil {
-		notification.SendErrorLog(ctx, "strategy_entry-ReserveFireOpportunityFailed",
-			zap.String("map_key", mapKey), zap.String("arb_id", arbID), zap.Error(err))
-		return 0
-	}
-	return id
-}
-
-func (w *watch) reserveFireOppAsync(mapKey, arbID, strategyType string) {
-	if w == nil || w.entry == nil {
-		return
-	}
-	id := w.reserveFireOpportunity(mapKey, arbID, strategyType)
-	if id > 0 {
-		w.fireArbOppID.Store(uint64(id))
-	}
-}
-
-func (w *watch) awaitFireArbOppID(maxWait time.Duration) uint {
-	if w == nil || maxWait <= 0 {
-		if w != nil {
-			return uint(w.fireArbOppID.Load())
-		}
-		return 0
-	}
-	deadline := time.Now().Add(maxWait)
-	for time.Now().Before(deadline) {
-		if id := uint(w.fireArbOppID.Load()); id > 0 {
-			return id
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	return uint(w.fireArbOppID.Load())
-}
-
-func (w *watch) withFireArbID(arbID, strategyType string, triggerUnixMs int64, fn func()) {
-	if fn == nil {
-		return
-	}
-	arbID = strings.TrimSpace(arbID)
-	strategyType = strings.TrimSpace(strategyType)
-	if arbID != "" {
-		w.fireArbID.Store(arbID)
-		defer w.fireArbID.Store("")
-	}
-	if strategyType != "" {
-		w.fireStrategyType.Store(strategyType)
-		defer w.fireStrategyType.Store("")
-	}
-	w.fireArbOppID.Store(0)
-	defer w.fireArbOppID.Store(0)
-	w.beginFireTimeline(triggerUnixMs)
-	defer w.endFireTimeline()
-	// 仅双节点：异步占位 arb_binary_opportunity（arb_opp_no=arb_id）；--node=ALL 不占位，SaveGrabHit 单次 BatchCreate。
-	if arbID != "" && !conf.IsNodeAllMode() {
-		mapKey := strings.TrimSpace(w.MapKey)
-		go w.reserveFireOppAsync(mapKey, arbID, strategyType)
-	}
-	fn()
-}
-
 func (w *watch) beginFireTimeline(triggerUnixMs int64) {
 	if w == nil {
 		return
@@ -1362,16 +1262,6 @@ func (w *watch) mergeSendTiming(platform string, t watchgroup.LegTiming) {
 	w.fireTimeline.MergeSendTiming(platform, t.PreAPIMS, t.ExchangeMS, t.KnownMS)
 }
 
-func (w *watch) recordRelayOutTerminal(platform string) {
-	known := time.Now().UnixMilli()
-	w.fireTimelineMu.Lock()
-	defer w.fireTimelineMu.Unlock()
-	if w.fireTimeline == nil {
-		return
-	}
-	w.fireTimeline.SetTerminal(platform, nil, known)
-}
-
 func (w *watch) bookAgeMs(platform string) int64 {
 	if w == nil {
 		return -1
@@ -1385,122 +1275,6 @@ func (w *watch) bookAgeMs(platform string) int64 {
 		return -1
 	}
 	return time.Since(t).Milliseconds()
-}
-
-func (w *watch) sendOnOutcome(outcomeIndex int, buyYes bool, px, qty float64, relaySideNo uint8) (watchgroup.SendResult, error) {
-	if outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) || w.entry == nil {
-		return watchgroup.SendResult{}, nil
-	}
-	oc := &w.Outcomes[outcomeIndex]
-	platform := strings.ToUpper(strings.TrimSpace(oc.Platform))
-	if prof := w.entry.NodeProfile(); prof != nil && !prof.IsLocalPlatform(platform) {
-		if prof.EdgeForPlatform(platform) == nil {
-			return watchgroup.SendResult{}, errors.New("no relay edge for platform " + platform)
-		}
-		hub := w.entry.Relay()
-		if hub == nil {
-			return watchgroup.SendResult{}, errors.New("relay hub unavailable for platform " + platform)
-		}
-		cmd := noderelay.HedgeCmd{
-			MapKey:                  w.MapKey,
-			Platform:                platform,
-			BookID:                  PlatformBookWireID(platform, oc, buyYes),
-			LegTokenID:              relayLegTokenForWire(platform, oc, buyYes),
-			PlatformMarketOutcomeID: strings.TrimSpace(oc.PlatformMarketOutcomeID),
-			BuyYes:                  buyYes,
-			Px:                      px,
-			Qty:                     qty,
-		}
-		arbID := ""
-		if v := w.fireArbID.Load(); v != nil {
-			if id, _ := v.(string); strings.TrimSpace(id) != "" {
-				arbID = strings.TrimSpace(id)
-			}
-		}
-		if arbID == "" {
-			arbID = yesno.NewArbID()
-		}
-		cmd.ArbID = arbID
-		if v := w.fireStrategyType.Load(); v != nil {
-			if st, _ := v.(string); strings.TrimSpace(st) != "" {
-				cmd.StrategyType = strings.TrimSpace(st)
-			}
-		}
-		if relaySideNo > 0 {
-			cmd.SideNo = relaySideNo
-		}
-		cmd.ClientOrderID = noderelay.LegClientOrderID(arbID, cmd)
-		cmd.ArbOppNo = arbID
-		w.recordPreAPI(platform)
-		err := hub.SendHedge(platform, cmd)
-		w.recordRelayOutTerminal(platform)
-		if err != nil {
-			return watchgroup.SendResult{}, err
-		}
-		// 对端写 RELAY_IN 到共享库；发起侧不落 RELAY_OUT 行。
-		return watchgroup.SendResult{RoutedPeer: true, ClientOrderID: cmd.ClientOrderID}, nil
-	}
-	if w.entry.Params().SimOrdersEnabled {
-		w.recordPreAPI(platform)
-		res := broker.SimulateSend(px, qty)
-		now := time.Now().UnixMilli()
-		res.Timing = watchgroup.LegTiming{PreAPIMS: now, KnownMS: now, ExchangeMS: now}
-		w.mergeSendTiming(platform, res.Timing)
-		return res, nil
-	}
-	c := w.entry.credsNow()
-	orderQty := qty
-	view, _ := w.StrategySnapshot()
-	es, esOK := yesno.QuoteExecSide(w.Watch, view, outcomeIndex)
-	if esOK {
-		orderQty = es.OrderShares(buyYes, qty)
-	}
-	w.recordPreAPI(platform)
-	res, err := broker.SendOnOutcome(
-		w.entry.poly, w.entry.kalshi, w.entry.predict, w.entry.sxbet,
-		broker.PolyCreds{Account: c.poly, OK: c.polyOK},
-		broker.KalshiCreds{Account: c.kalshi, OK: c.kalshiOK},
-		broker.PredictCreds{Account: c.predict, OK: c.predictOK},
-		broker.SxbetCreds{Account: c.sxbet, OK: c.sxbetOK},
-		oc, buyYes, px, orderQty,
-		outcomeIndex < len(w.negRisk) && w.negRisk[outcomeIndex],
-		w.predictSlippage(),
-	)
-	if esOK {
-		res.Fill = es.FillToNet(buyYes, res.Fill)
-	}
-	if res.Timing.KnownMS == 0 && err == nil {
-		now := time.Now().UnixMilli()
-		res.Timing.KnownMS = now
-		if res.Timing.ExchangeMS == 0 {
-			res.Timing.ExchangeMS = now
-		}
-	}
-	w.mergeSendTiming(platform, res.Timing)
-	return res, err
-}
-
-func (w *watch) flattenOnOutcome(outcomeIndex int, boughtYes bool, mine, other float64) {
-	if outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) || w.entry == nil || mine <= 0 || other > 0 {
-		return
-	}
-	oc := &w.Outcomes[outcomeIndex]
-	c := w.entry.credsNow()
-	qty := mine
-	view, _ := w.StrategySnapshot()
-	if es, esOK := yesno.QuoteExecSide(w.Watch, view, outcomeIndex); esOK {
-		qty = es.OrderShares(boughtYes, mine)
-	}
-	broker.FlattenOnOutcome(
-		w.entry.poly, w.entry.kalshi, w.entry.predict, w.entry.sxbet,
-		broker.PolyCreds{Account: c.poly, OK: c.polyOK},
-		broker.KalshiCreds{Account: c.kalshi, OK: c.kalshiOK},
-		broker.PredictCreds{Account: c.predict, OK: c.predictOK},
-		broker.SxbetCreds{Account: c.sxbet, OK: c.sxbetOK},
-		oc, boughtYes, qty, 0,
-		outcomeIndex < len(w.negRisk) && w.negRisk[outcomeIndex],
-		w.predictSlippage(),
-	)
 }
 
 // savePoly 把这个 token 的盘口交给异步落库。

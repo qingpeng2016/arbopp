@@ -1,4 +1,4 @@
-package strategyentry
+package distributed
 
 import (
 	"strings"
@@ -66,28 +66,4 @@ func ResolveHedgeOutcomeIndex(outcomes []persistententity.MarketOutcome, cmd nod
 		}
 	}
 	return -1
-}
-
-func (w *watch) platformMarketOutcomeIDForBook(platform, bookID string) string {
-	if w == nil {
-		return ""
-	}
-	bookID = strings.TrimSpace(bookID)
-	if bookID == "" {
-		return ""
-	}
-	platform = strings.ToUpper(strings.TrimSpace(platform))
-	for i := range w.Outcomes {
-		oc := &w.Outcomes[i]
-		if !strings.EqualFold(oc.Platform, platform) {
-			continue
-		}
-		if bookID == strings.TrimSpace(oc.YesTokenID) || bookID == strings.TrimSpace(oc.NoTokenID) {
-			return strings.TrimSpace(oc.PlatformMarketOutcomeID)
-		}
-		if bookID == strings.TrimSpace(oc.PlatformMarketOutcomeID) {
-			return bookID
-		}
-	}
-	return ""
 }

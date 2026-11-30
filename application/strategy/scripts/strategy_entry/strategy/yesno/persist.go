@@ -3,14 +3,12 @@ package yesno
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
@@ -37,7 +35,8 @@ type PersistGrab struct {
 	// OnOrdersWritten 实盘写 orders 成功后回调（刷新内存未终态集合）。
 	OnOrdersWritten func(mapKey string)
 	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
-	SimOrders bool
+	SimOrders              bool
+	ResolveFireOpportunity watchgroup.FireOpportunityResolver
 
 	BacktestTaskID    uint
 	BacktestOppRepo   persistentrepo.BacktestArbBinaryOpportunityRepo
@@ -70,7 +69,6 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "err_b", Value: errB},
 	})
 }
-
 
 // EstProfitMaxQtyMinusCost 预计利润 = max(trade_qty) - Σtrade_amount - Σfee。
 func EstProfitMaxQtyMinusCost(tradeQtys, tradeAmounts, fees []float64) float64 {
@@ -133,52 +131,6 @@ func FillsAligned(fills []float64, mismatchPct float64) (matched float64, ok boo
 	return minF, true
 }
 
-// ReserveFireOpportunity 双节点 Fire 前占位（watch 在 !IsNodeAllMode 时异步调用）；共用 arb_opp_no，SaveGrabHit 更新同行。ALL 模式勿调。
-func ReserveFireOpportunity(ctx context.Context, d PersistGrab, mapKey, arbOppNo, arbID, oppKind string) (uint, error) {
-	if d.OppRepo == nil {
-		return 0, nil
-	}
-	mapKey = strings.TrimSpace(mapKey)
-	arbOppNo = strings.TrimSpace(arbOppNo)
-	arbID = strings.TrimSpace(arbID)
-	oppKind = strings.TrimSpace(oppKind)
-	if arbOppNo == "" {
-		arbOppNo = arbID
-	}
-	if mapKey == "" || arbOppNo == "" {
-		return 0, nil
-	}
-	if arbID == "" {
-		arbID = arbOppNo
-	}
-	if oppKind == "" {
-		oppKind = strategyTypeYesNo
-	}
-	now := time.Now().UTC()
-	ext := ExtDataJSON(nil, map[string]any{
-		"arb_id":    arbID,
-		"fire_stub": true,
-		"node":      strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
-	})
-	row := &persistententity.ArbBinaryOpportunity{
-		ArbOppNo: arbOppNo, OppKind: oppKind, MapKey: strPtr(mapKey),
-		Leg1Info: emptyLegJSON, Leg1OrderBooks: emptyLegJSON,
-		Leg2Info: emptyLegJSON, Leg2OrderBooks: emptyLegJSON,
-		Leg3Info: emptyLegJSON, Leg3OrderBooks: emptyLegJSON,
-		TotalCost:     decimal.Zero,
-		ProfitSpace:   decimal.Zero,
-		ThresholdKey:  thresholdKeyMaxCost,
-		BookUpdatedAt: &now, SnapshotAt: now, SnapshotAtMs: now.UnixMilli(),
-		ExtData:       extDataPtr(ext),
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if err := d.OppRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOpportunity{row}); err != nil {
-		return 0, err
-	}
-	return row.ID, nil
-}
-
 // ArbOppNoFrom 实盘关联键：GrabHit.ArbOppNo 或 ext_data.arb_id（ALL / 双节点通用）。
 func ArbOppNoFrom(arbOppNo, extData string) string {
 	if no := strings.TrimSpace(arbOppNo); no != "" {
@@ -206,67 +158,12 @@ func fireArbIDFromExt(ext string) string {
 	return ""
 }
 
-func waitArbOppIDByFireArbID(ctx context.Context, d PersistGrab, mapKey, arbID string, maxWait time.Duration) uint {
-	if d.OppRepo == nil || maxWait <= 0 {
-		return 0
-	}
-	arbID = strings.TrimSpace(arbID)
-	mapKey = strings.TrimSpace(mapKey)
-	if arbID == "" || mapKey == "" {
-		return 0
-	}
-	deadline := time.Now().Add(maxWait)
-	for {
-		id, err := d.OppRepo.FindIDByFireArbID(ctx, mapKey, arbID)
-		if err == nil && id > 0 {
-			return id
-		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	id, _ := d.OppRepo.FindIDByFireArbID(ctx, mapKey, arbID)
-	return id
-}
-
-func waitArbOppIDByNo(ctx context.Context, d PersistGrab, arbOppNo string, maxWait time.Duration) uint {
-	if d.OppRepo == nil || maxWait <= 0 {
-		return 0
-	}
-	arbOppNo = strings.TrimSpace(arbOppNo)
-	if arbOppNo == "" {
-		return 0
-	}
-	deadline := time.Now().Add(maxWait)
-	for {
-		id, err := d.OppRepo.FindIDByArbOppNo(ctx, arbOppNo)
-		if err == nil && id > 0 {
-			return id
-		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	id, _ := d.OppRepo.FindIDByArbOppNo(ctx, arbOppNo)
-	return id
-}
-
-// ResolveFireOppID 双节点异步落库用：按 arb_opp_no / arb_id 等占位行 id；--node=ALL 通常直接 BatchCreate，不等待。
+// ResolveFireOppID uses a supplied reservation ID before consulting the runtime's resolver.
 func ResolveFireOppID(ctx context.Context, d PersistGrab, mapKey string, reservedOppID uint, arbOppNo, extData string, maxWait time.Duration) uint {
-	oppID := reservedOppID
-	if oppID == 0 && !conf.IsNodeAllMode() {
-		if no := strings.TrimSpace(arbOppNo); no != "" {
-			oppID = waitArbOppIDByNo(ctx, d, no, maxWait)
-		}
-		if oppID == 0 {
-			if aid := fireArbIDFromExt(extData); aid != "" {
-				oppID = waitArbOppIDByFireArbID(ctx, d, mapKey, aid, maxWait)
-			}
-		}
+	if reservedOppID == 0 && d.ResolveFireOpportunity != nil {
+		return d.ResolveFireOpportunity(ctx, mapKey, arbOppNo, extData, maxWait)
 	}
-	return oppID
+	return reservedOppID
 }
 
 // SaveGrabHitAsync 异步保存机会；只有已尝试发单的机会会写 orders。
@@ -281,84 +178,6 @@ func SaveGrabHitAsync(d PersistGrab, mapKey string, hit GrabHit) {
 				zap.String("skip", hit.SkipOrderReason))
 		}
 	}()
-}
-
-// SaveInboundHedgeAsync 对端 TCP HEDGE 在本机 broker 成交后异步落库（单腿 + 关联 arb_id）。
-func SaveInboundHedgeAsync(d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error, timeListJSON string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := saveInboundHedge(ctx, d, mapKey, cmd, send, sendErr, timeListJSON); err != nil {
-			notification.SendErrorLog(ctx, "strategy_entry-SaveInboundHedgeFailed",
-				zap.String("map_key", mapKey),
-				zap.String("arb_id", cmd.ArbID),
-				zap.Error(err))
-		}
-	}()
-}
-
-func saveInboundHedge(ctx context.Context, d PersistGrab, mapKey string, cmd noderelay.HedgeCmd, send watchgroup.SendResult, sendErr error, timeListJSON string) error {
-	if d.OppRepo == nil || d.OrderRepo == nil {
-		return nil
-	}
-	now := time.Now().UTC()
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	arbOppNo := strings.TrimSpace(cmd.ArbOppNo)
-	if arbOppNo == "" {
-		arbOppNo = strings.TrimSpace(cmd.ArbID)
-	}
-	if arbOppNo == "" {
-		return fmt.Errorf("relay hedge: missing arb_opp_no map_key=%s", mapKey)
-	}
-	status, errMsg := orderStatus(send.Fill, cmd.Qty, sendErr, send)
-	side := "NO"
-	if cmd.BuyYes {
-		side = "YES"
-	}
-	pmo := strings.TrimSpace(cmd.PlatformMarketOutcomeID)
-	if pmo == "" {
-		pmo = strings.TrimSpace(cmd.BookID)
-	}
-	tokenID := strings.TrimSpace(cmd.LegTokenID)
-	if tokenID == "" {
-		tokenID = strings.TrimSpace(cmd.BookID)
-	}
-	tp, ta, tq := orderTradeFill(cmd.Px, send.Fill)
-	strategyType := strings.TrimSpace(cmd.StrategyType)
-	if strategyType == "" {
-		strategyType = strategyTypeYesNo
-	}
-	sideNo := cmd.SideNo
-	if sideNo == 0 {
-		sideNo = 1
-	}
-	legCID := relayOrderClientOrderID(cmd)
-	ord := &persistententity.ArbBinaryOrder{
-		StrategyType: strategyType, ArbOppNo: arbOppNo, TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
-		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
-		PlatformMarketOutcomeID: pmo,
-		TokenID:                 tokenID,
-		ClientOrderID:           legCID,
-		PlatformOrderID:         strings.TrimSpace(send.PlatformOrderID),
-		Side: side, Action: "BUY",
-		Price: decimal.NewFromFloat(cmd.Px).Round(8), Qty: decimal.NewFromFloat(cmd.Qty).Round(8),
-		TradePrice: tp, TradeQty: tq, TradeAmount: ta,
-		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
-		Status:       status,
-		OrderTrigger: persistententity.OrderTriggerRelayIn,
-		IsSim:        boolToSimFlag(orderIsSim(d, send)),
-		Node:         strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
-		ErrMsg:       errMsg,
-		SentAt:       now,
-	}
-	if err := d.OrderRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOrder{ord}); err != nil {
-		return err
-	}
-	if d.OnOrdersWritten != nil {
-		d.OnOrdersWritten(mapKey)
-	}
-	return nil
 }
 
 func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit) bool {
@@ -489,12 +308,12 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		side = "YES"
 	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
-	tp, ta, tq := orderTradeFill(px, fill)
+	tp, ta, tq := OrderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
 		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
 		Platform: s.Platform, PlatformMarketOutcomeID: s.MarketID,
-		TokenID: sideToken(s.Platform, s.YesToken, s.NoToken, buyYes),
+		TokenID:       sideToken(s.Platform, s.YesToken, s.NoToken, buyYes),
 		ClientOrderID: send.ClientOrderID, PlatformOrderID: send.PlatformOrderID,
 		Side: side, Action: "BUY",
 		Price: decimal.NewFromFloat(px).Round(8), Qty: decimal.NewFromFloat(qty).Round(8),
@@ -502,35 +321,21 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
 		Status:       status,
 		OrderTrigger: persistententity.OrderTriggerLocal,
-		IsSim:        boolToSimFlag(orderIsSim(d, send)),
+		IsSim:        OrderSimFlag(d.SimOrders, send),
 		Node:         strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
 		ErrMsg:       errMsg,
 		SentAt:       sentAt,
 	}
 }
 
-// relayOrderClientOrderID RELAY_IN 关联键；禁止用对端 sim 单号当 client_order_id。
-func relayOrderClientOrderID(cmd noderelay.HedgeCmd) string {
-	if cid := strings.TrimSpace(cmd.ClientOrderID); cid != "" {
-		return cid
-	}
-	if cid := noderelay.LegClientOrderID(cmd.ArbID, cmd); cid != "" {
-		return cid
-	}
-	return strings.TrimSpace(cmd.ArbID)
-}
-
-func orderIsSim(d PersistGrab, send watchgroup.SendResult) bool {
-	if d.SimOrders {
-		return true
+// OrderSimFlag is shared by local and relayed order rows.
+func OrderSimFlag(sim bool, send watchgroup.SendResult) int {
+	if sim {
+		return 1
 	}
 	oid := strings.TrimSpace(send.PlatformOrderID)
 	cid := strings.TrimSpace(send.ClientOrderID)
-	return strings.HasPrefix(oid, "sim-") || strings.HasPrefix(cid, "sim-")
-}
-
-func boolToSimFlag(sim bool) int {
-	if sim {
+	if strings.HasPrefix(oid, "sim-") || strings.HasPrefix(cid, "sim-") {
 		return 1
 	}
 	return 0
@@ -554,8 +359,8 @@ func sideToken(platform, yesToken, noToken string, buyYes bool) string {
 	return strings.TrimSpace(noToken)
 }
 
-// orderTradeFill 落库成交快照：无平台回补时（尤其 is_sim=1）用限价 px 作成交均价。
-func orderTradeFill(px, fill float64) (tradePrice, tradeAmount, tradeQty decimal.Decimal) {
+// OrderTradeFill 落库成交快照：无平台回补时（尤其 is_sim=1）用限价 px 作成交均价。
+func OrderTradeFill(px, fill float64) (tradePrice, tradeAmount, tradeQty decimal.Decimal) {
 	tradeQty = decimal.NewFromFloat(fill).Round(8)
 	if fill <= 0 {
 		return decimal.Zero, decimal.Zero, tradeQty

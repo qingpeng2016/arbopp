@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -136,7 +137,6 @@ func TestSaveGrabHitPersistsTripleLegPlatforms(t *testing.T) {
 }
 
 func TestSaveLiveReusesReservedOppID(t *testing.T) {
-	t.Setenv("RUN_NODE", "PRED")
 	repo := &captureOpportunityRepo{}
 	mk := "mk"
 	oppKind := OppKindNoTriple
@@ -144,7 +144,7 @@ func TestSaveLiveReusesReservedOppID(t *testing.T) {
 	hit := minimalLiveTripleHit()
 	hit.DryRun = false
 	hit.ArbOppNo = "PRED-7"
-	if !SaveGrabHit(t.Context(), persistDeps{opp: repo}, mk, hit) {
+	if !SaveGrabHit(t.Context(), persistDeps{opp: repo, resolveFireOpportunity: (distributed.OpportunityStore{Repo: repo}).Resolve}, mk, hit) {
 		t.Fatal("SaveGrabHit failed")
 	}
 	if len(repo.rows) != 1 {
@@ -156,16 +156,14 @@ func TestSaveLiveReusesReservedOppID(t *testing.T) {
 }
 
 func TestSaveLiveResolveByArbID(t *testing.T) {
-	t.Setenv("RUN_NODE", "PRED")
 	repo := &captureOpportunityRepo{}
 	mk := "mk"
 	ext := `{"arb_id":"PRED-onextwo-1","fire_stub":true}`
 	repo.rows = []*entity.ArbBinaryOpportunity{{ID: 9, ArbOppNo: "PRED-onextwo-1", MapKey: &mk, ExtData: &ext}}
 	hit := minimalLiveTripleHit()
 	hit.DryRun = false
-	hit.ArbOppNo = "PRED-onextwo-1"
 	hit.ExtData = `{"arb_id":"PRED-onextwo-1","ordered":true}`
-	if !SaveGrabHit(t.Context(), persistDeps{opp: repo}, mk, hit) {
+	if !SaveGrabHit(t.Context(), persistDeps{opp: repo, resolveFireOpportunity: (distributed.OpportunityStore{Repo: repo}).Resolve}, mk, hit) {
 		t.Fatal("SaveGrabHit failed")
 	}
 	if len(repo.rows) != 1 {

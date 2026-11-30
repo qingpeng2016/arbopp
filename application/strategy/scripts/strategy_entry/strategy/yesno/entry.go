@@ -230,12 +230,13 @@ func (r *Runner) snapPickLegs(fp FilledPick) (watchgroup.LegPersistSnap, watchgr
 func (r *Runner) grabPersist() PersistGrab {
 	ops := &r.w.Ops
 	pg := PersistGrab{
-		ScopeForOutcomeIDs: r.w.ScopeForOutcomeIDs,
-		OppRepo:            safeOppRepo(ops),
-		OrderRepo:          safeOrderRepo(ops),
-		YesLegInfo:         func(i int, buyYes bool) string { return r.w.YesLegInfoJSON(i, buyYes) },
-		NoLegInfo:          func(i int, buyYes bool) string { return r.w.NoLegInfoJSON(i, buyYes) },
-		OnOrdersWritten:    ops.NoteOpenOrdersWritten,
+		ResolveFireOpportunity: ops.ResolveFireOpportunity,
+		ScopeForOutcomeIDs:     r.w.ScopeForOutcomeIDs,
+		OppRepo:                safeOppRepo(ops),
+		OrderRepo:              safeOrderRepo(ops),
+		YesLegInfo:             func(i int, buyYes bool) string { return r.w.YesLegInfoJSON(i, buyYes) },
+		NoLegInfo:              func(i int, buyYes bool) string { return r.w.NoLegInfoJSON(i, buyYes) },
+		OnOrdersWritten:        ops.NoteOpenOrdersWritten,
 	}
 	if ops.BacktestTaskID > 0 {
 		pg.BacktestTaskID = ops.BacktestTaskID

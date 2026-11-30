@@ -6,7 +6,6 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	entrystat "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/stat"
 	kalshiws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/kalshi"
 	polyws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/polymarket"
@@ -34,10 +33,10 @@ func wsHeartbeatPlatforms() []string { return WSHeartbeatPlatforms() }
 
 // wsHealth 单组 map_key 上各平台 WS 最近活动（book/心跳），非 pause 窗口内视为在连。
 type wsHealth struct {
-	mu       sync.Mutex
-	lastRx   map[string]time.Time
-	connAt   map[string]time.Time
-	paused   map[string]bool
+	mu     sync.Mutex
+	lastRx map[string]time.Time
+	connAt map[string]time.Time
+	paused map[string]bool
 }
 
 func (w *watch) wsHealthState() *wsHealth {
@@ -83,32 +82,13 @@ func groupHasPlatformMarket(markets map[uint]persistententity.Market, platform s
 	return ok
 }
 
-// heartbeatNeedsOfficialWS 单节点模式下仅本机官方 WS 计入「WS」行；镜像平台走 relay 行。
 func heartbeatNeedsOfficialWS(e *Entry, platform string) bool {
 	platform = strings.ToUpper(strings.TrimSpace(platform))
-	if conf.IsNodeAllMode() {
-		return true
-	}
-	prof := e.NodeProfile()
-	if prof == nil {
-		return true
-	}
-	return prof.ServesOfficialWS(platform)
+	return e == nil || e.distributed == nil || e.distributed.NeedsOfficialWS(platform)
 }
 
 func heartbeatNeedsMirrorRelay(e *Entry, platform string) bool {
-	if conf.IsNodeAllMode() {
-		return false
-	}
-	prof := e.NodeProfile()
-	if prof == nil {
-		return false
-	}
-	platform = strings.ToUpper(strings.TrimSpace(platform))
-	if prof.ServesOfficialWS(platform) {
-		return false
-	}
-	return prof.EdgeForPlatform(platform) != nil
+	return e != nil && e.distributed != nil && e.distributed.NeedsMirror(platform)
 }
 
 // expectedWSCounts 与 stat_kv groups[].markets 一致：每组每平台至多 1 条 WS（仅官方 WS）。

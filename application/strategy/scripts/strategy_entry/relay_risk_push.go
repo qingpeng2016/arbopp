@@ -15,8 +15,8 @@ func (e *Entry) startRelayBookPushLoop(ctx context.Context) {
 				return
 			}
 			iv := time.Duration(0)
-			if e.relayRisk != nil {
-				iv = e.relayRisk.Config().BookPushInterval
+			if guard := e.distributed.Guard(); guard != nil {
+				iv = guard.Config().BookPushInterval
 			}
 			if iv <= 0 {
 				select {
@@ -43,7 +43,7 @@ func (e *Entry) relayPushAllMemoryBooks() {
 		return
 	}
 	prof := e.NodeProfile()
-	if prof == nil || e.relay == nil {
+	if prof == nil || e.Relay() == nil {
 		return
 	}
 	local := prof.LocalPlatform

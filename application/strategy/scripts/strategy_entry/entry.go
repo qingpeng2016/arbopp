@@ -12,9 +12,8 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderisk"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/persist"
 	entrystat "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/stat"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
@@ -43,10 +42,7 @@ type Entry struct {
 	kalshi             httprepo.KalshiRepo
 	predict            httprepo.PredictRepo
 	sxbet              httprepo.SxbetRepo
-	nodeCfgRepo        persistentrepo.NodeConfigRepo
-	nodeRouteRepo      persistentrepo.NodeRouteRepo
-	relay              *noderelay.Hub
-	relayRisk          *noderisk.Guard
+	distributed        *distributed.Runtime
 
 	mu      sync.Mutex
 	run     bool               // 为真表示监控循环已启动
@@ -72,7 +68,6 @@ type Entry struct {
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
 	fireLatOnextwo   *DetectLatency
-	nodeProf         atomic.Value // *noderoute.Profile when --node != ALL
 }
 
 type running struct {
@@ -121,13 +116,18 @@ func NewEntry(
 		kalshi:             kalshi,
 		predict:            predict,
 		sxbet:              sxbet,
-		nodeCfgRepo:        nodeCfgRepo,
-		nodeRouteRepo:      nodeRouteRepo,
 		watches:            map[string]*running{},
 		detectLatYesno:     NewDetectLatency(),
 		detectLatOnextwo:   NewDetectLatency(),
 		fireLatYesno:       NewDetectLatency(),
 		fireLatOnextwo:     NewDetectLatency(),
+	}
+	node := conf.GetRunNode()
+	if node != "" && node != "ALL" {
+		e.distributed = distributed.New(distributed.Config{
+			Node: node, NodeConfig: nodeCfgRepo, NodeRoute: nodeRouteRepo,
+			Threshold: thresholdRepo, Stat: statRepo,
+		})
 	}
 	e.paramBox.Store(defaultParams())
 	e.credBox.Store(creds{})
@@ -159,25 +159,6 @@ func (e *Entry) sxbetAPIKey() string {
 		return ""
 	}
 	return strings.TrimSpace(e.sxbet.APIKey())
-}
-
-// canTrade 这家交易所有可用账号才允许发单（发现/DryRun 不调用；仅实盘 Fire 前校验）。
-// 单节点模式：本所查账号；对端所若有 node_route 边且 relay 已启则视为可走 HEDGE。
-func (e *Entry) canTrade(platform string) bool {
-	platform = strings.ToUpper(strings.TrimSpace(platform))
-	if e.relayRisk != nil && !e.relayRisk.Allow(platform) {
-		return false
-	}
-	if prof := e.NodeProfile(); prof != nil {
-		if prof.IsLocalPlatform(platform) {
-			return e.canTradeLocalCreds(platform)
-		}
-		if e.relay != nil && prof.EdgeForPlatform(platform) != nil {
-			return true
-		}
-		return false
-	}
-	return e.canTradeLocalCreds(platform)
 }
 
 func (e *Entry) canTradeLocalCreds(platform string) bool {
@@ -516,7 +497,7 @@ func (e *Entry) Stop() {
 	if stop != nil {
 		stop()
 	}
-	e.stopRelay()
+	e.stopNodeMode()
 	if done == nil {
 		return
 	}
@@ -539,7 +520,7 @@ func (e *Entry) loop(ctx context.Context) {
 		})
 		return
 	}
-	defer e.stopRelay()
+	defer e.stopNodeMode()
 	e.flush = persist.Start(e.bookRepo, e.oppRepo)
 	defer e.flush.Stop()
 	e.reconcile(ctx)
@@ -723,9 +704,11 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 				allOK = false
 			}
 			val = fmt.Sprintf("%d/%d %s", t.ok, mirrorWant, state)
-			if e.relayRisk != nil {
-				if line := e.relayRisk.HeartbeatLine(p); line != "" {
-					val += " | " + line
+			if e.distributed != nil {
+				if guard := e.distributed.Guard(); guard != nil {
+					if line := guard.HeartbeatLine(p); line != "" {
+						val += " | " + line
+					}
 				}
 			}
 			fields = append(fields, notification.FieldPair{Key: p + " 镜像(TCP)", Value: val})
