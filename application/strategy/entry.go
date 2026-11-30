@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Entry 脚本侧入口：定时驱动 Scheduler。
+// Entry 脚本侧入口：定时驱动 Scheduler。1
 type Entry struct {
 	scheduler *Scheduler
 	ns        *gocron.Scheduler
