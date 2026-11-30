@@ -269,11 +269,8 @@ func ResolveFireOppID(ctx context.Context, d PersistGrab, mapKey string, reserve
 	return oppID
 }
 
-// SaveGrabHitAsync Fire 后异步落库，不占用 WS→下单热路径（未发单不写机会表）。
+// SaveGrabHitAsync 异步保存机会；只有已尝试发单的机会会写 orders。
 func SaveGrabHitAsync(d PersistGrab, mapKey string, hit GrabHit) {
-	if hit.DryRun {
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -370,9 +367,6 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	if d.BacktestTaskID > 0 && d.BacktestOppRepo != nil {
 		return saveBacktestGrabHit(ctx, d, mapKey, hit)
-	}
-	if hit.DryRun {
-		return false
 	}
 	if d.OppRepo == nil {
 		return false

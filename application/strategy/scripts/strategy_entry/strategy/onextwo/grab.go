@@ -6,6 +6,7 @@ import (
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 )
 
 // GrabHit 1X2 命中。
@@ -19,9 +20,9 @@ type GrabHit struct {
 	Fills           [3]float64
 	FillErrs        [3]error
 	Sends           [3]watchgroup.SendResult
-	ReservedOppID  uint
-	ArbOppNo       string
-	TimeListJSON   string
+	ReservedOppID   uint
+	ArbOppNo        string
+	TimeListJSON    string
 }
 
 func (r *Runner) grabOne(outcomeID uint, platform string, start time.Time) {
@@ -114,6 +115,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	var sends [3]watchgroup.SendResult
 	ordered := false
 	orderCapHit := false
+	lockBlocked := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -123,83 +125,48 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
 				orderCapHit = true
 			} else {
-			arbID = yesno.NewArbID()
-			fireStart = time.Now()
-			strategyType := StrategyTypeYesTriple
-			if !tradePick.BuyYes {
-				strategyType = StrategyTypeNoTriple
-			}
-			fireFn := func() {
-				fills, fillErrs, sends = fireTriple(r, tradePick)
-				if r.w.Ops.FireTimeListJSON != nil {
-					fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+				arbID = yesno.NewArbID()
+				fireStart = time.Now()
+				strategyType := StrategyTypeYesTriple
+				if !tradePick.BuyYes {
+					strategyType = StrategyTypeNoTriple
 				}
+				fireFn := func() {
+					fills, fillErrs, sends = fireTriple(r, tradePick)
+					if r.w.Ops.FireTimeListJSON != nil {
+						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+					}
+				}
+				triggerMs := start.UnixMilli()
+				if triggerMs <= 0 {
+					triggerMs = time.Now().UnixMilli()
+				}
+				if r.w.Ops.WithFireArbID != nil {
+					r.w.Ops.WithFireArbID(arbID, strategyType, triggerMs, fireFn)
+				} else {
+					fireFn()
+				}
+				fireEnd = time.Now()
+				r.noteFireLatency([]string{
+					tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
+				}, fireStart)
+				if r.w.Ops.NoteOpenOrdersWritten != nil {
+					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+				}
+				ordered = true
 			}
-			triggerMs := start.UnixMilli()
-			if triggerMs <= 0 {
-				triggerMs = time.Now().UnixMilli()
-			}
-			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyType, triggerMs, fireFn)
-			} else {
-				fireFn()
-			}
-			fireEnd = time.Now()
-			r.noteFireLatency([]string{
-				tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
-			}, fireStart)
-			if r.w.Ops.NoteOpenOrdersWritten != nil {
-				r.w.Ops.NoteOpenOrdersWritten(mapKey)
-			}
-			ordered = true
-			}
+		} else {
+			lockBlocked = true
 		}
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
 	r.recent.Prune(all[0].At)
-	var tradeHit GrabHit
-	var haveTrade bool
 	for _, p := range all {
 		isTrade := ordered && sameTriple(p, tradePick)
-		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true}
-		canAll := true
-		for i := range p.Legs {
-			if !r.canTrade(p.Legs[i].Platform) {
-				canAll = false
-				break
-			}
-		}
 		predOK, predSnap := predictTripleBookDetail(p)
-		if !p.SizeCheckOK {
-			hit.SkipOrderReason = "size_check_failed"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{"skip_order_reason": "size_check_failed"})
-		} else if !canAll {
-			hit.SkipOrderReason = "account_unavailable"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "account_unavailable",
-				"platforms":         []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform},
-			})
-		} else if !predOK {
-			hit.SkipOrderReason = "predict_fee_shares_gt_book"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, map[string]any{
-				"skip_order_reason": "predict_fee_shares_gt_book",
-			})
-		} else if openBlocked {
-			hit.SkipOrderReason = "non_terminal_orders"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "non_terminal_orders",
-				"map_key":           mapKey,
-			})
-		} else if orderCapHit {
-			hit.SkipOrderReason = "max_order_count_reached"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "max_order_count_reached",
-				"order_count":       placedN,
-				"max_order_count":   maxN,
-			})
-		} else if isTrade {
-			hit.DryRun = false
+		if isTrade {
+			hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim}
 			hit.ArbOppNo = arbID
 			hit.TimeListJSON = fireTimeListJSON
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
@@ -209,17 +176,42 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				"ordered": true, "order_qty": p.Qty, "fills": fills,
 				"order_count": placedN, "max_order_count": maxN,
 			})
-		} else {
-			hit.SkipOrderReason = "not_selected_for_order"
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, map[string]any{"skip_order_reason": hit.SkipOrderReason})
+			SaveGrabHitAsync(deps, mapKey, hit)
+			go NotifyGrab(ctx, mapKey, hit)
+			continue
 		}
-		if isTrade {
-			tradeHit, haveTrade = hit, true
+
+		var reason string
+		switch {
+		case !p.SizeCheckOK:
+			reason = "size_check_failed"
+		case !r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform):
+			reason = "account_unavailable"
+		case !predOK:
+			reason = "predict_fee_shares_gt_book"
+		case openBlocked:
+			reason = "non_terminal_orders"
+		case lockBlocked:
+			reason = "map_key_lock_unavailable"
+		case orderCapHit:
+			reason = "max_order_count_reached"
+		default:
+			reason = "not_selected_for_order"
 		}
-	}
-	if haveTrade {
-		SaveGrabHitAsync(deps, mapKey, tradeHit)
-		go NotifyGrab(ctx, mapKey, tradeHit)
+		key := watchgroup.HitKey{
+			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
+			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty, SkipReason: reason,
+		}
+		if !r.recent[key].IsZero() {
+			continue
+		}
+		r.recent[key] = p.At
+		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, SkipOrderReason: reason}
+		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, map[string]any{
+			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
+			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
+		})
+		SaveGrabHitAsync(deps, mapKey, hit)
 	}
 }
 

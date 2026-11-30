@@ -1,55 +1,116 @@
 package yesno
 
 import (
+	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
-	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"go.uber.org/zap"
 )
 
-func TestGrabOneDryRunIgnoresCanTrade(t *testing.T) {
-	yesTok, noTok := "y", "n"
-	kTicker := "k-tick"
-	store := book.NewStore()
-	store.ApplyPolyBook(yesTok, []book.Level{{Price: 0.4, Size: 800}}, []book.Level{{Price: 0.42, Size: 800}}, 0.01, 1, time.Now().UTC())
-	store.ApplyPolyBook(noTok, []book.Level{{Price: 0.58, Size: 800}}, []book.Level{{Price: 0.6, Size: 800}}, 0.01, 1, time.Now().UTC())
-	store.ApplyKalshiSnapshot(kTicker, []book.Level{{Price: 0.55, Size: 800}}, []book.Level{{Price: 0.35, Size: 800}}, 1, time.Now().UTC())
+func TestGrabOnePolymarketSxbet(t *testing.T) {
+	t.Setenv("RUN_NODE", "ALL")
+	logger.NewLogger("strategy-test", t.TempDir(), zap.ErrorLevel)
+	tests := []struct {
+		name      string
+		reason    string
+		minAmount float64
+		canTrade  bool
+		lock      bool
+	}{
+		{name: "fires both legs", minAmount: 1.2, canTrade: true, lock: true},
+		{name: "lock busy", reason: "map_key_lock_unavailable", minAmount: 1.2, canTrade: true},
+		{name: "account unavailable", reason: "account_unavailable", minAmount: 1.2, lock: true},
+		{name: "size check failed", reason: "size_check_failed", minAmount: 1000, canTrade: true, lock: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const poly, sx = appcommon.PlatformPolymarket, appcommon.PlatformSxbet
+				fixture := "v1|英超|epl-ars-sun-2026-11-21"
+				start := "2026-11-21 16:00:00"
+				name, sxName := "Will Arsenal win", "Arsenal vs Not Arsenal [1X2]"
+				comp, slug := "英超", "epl-ars-sun-2026-11-21-ars"
+				ticks := book.NewStore()
+				now := time.Now().UTC()
+				ticks.ApplyPolyBook("py", nil, []book.Level{{Price: .42, Size: 80}}, .01, 1, now)
+				ticks.ApplySxbetBook("sx", nil, nil, now)
+				ticks.ApplySxbetNotAsksBook("sx", []book.Level{{Price: .35, Size: 80}}, now)
+				opps := &captureOpportunityRepo{}
+				orders := &captureRelayOrderRepo{}
+				w := &watchgroup.Watch{
+					Ctx: t.Context(), MapKey: fixture, Books: ticks,
+					MarketsByRowID: map[uint]entity.Market{
+						1: {EventStartTime: &start}, 2: {EventStartTime: &start},
+					},
+					Outcomes: []entity.MarketOutcome{
+						{ID: 1, MarketRowID: 1, Platform: poly, PlatformMarketOutcomeID: "pm", OutcomeType: "moneyline",
+							MapKey: &fixture, OutcomeName: &name, Competition: &comp, Slug: &slug, YesTokenID: "py"},
+						{ID: 2, MarketRowID: 2, Platform: sx, PlatformMarketOutcomeID: "sx", OutcomeType: "moneyline",
+							MapKey: &fixture, OutcomeName: &sxName, Competition: &comp, Slug: &slug},
+					},
+					Ops: watchgroup.Ops{
+						StrategyParams:       func() (float64, float64, float64) { return .94, tt.minAmount, tt.minAmount },
+						CanTrade:             func(string) bool { return tt.canTrade },
+						TryAcquireMapKeyFire: func(string) bool { return tt.lock },
+						OppRepo:              func() repository.ArbBinaryOpportunityRepo { return opps },
+						OrderRepo:            func() repository.ArbBinaryOrderRepo { return orders },
+						SendOnOutcome: func(_ int, _ bool, _, qty float64, _ uint8) (watchgroup.SendResult, error) {
+							if tt.reason != "" {
+								t.Error("called send for a blocked opportunity")
+							}
+							return watchgroup.SendResult{Fill: qty}, nil
+						},
+					},
+				}
+				r := Entry(w)
 
-	comp := "英超"
-	polyName := "Will Arsenal win"
-	kalshiName := "Arsenal wins"
-	slug := "epl-ars-sun-2026-11-21-ars"
-	wg := &watchgroup.Watch{
-		MapKey: "test",
-		Outcomes: []persistententity.MarketOutcome{
-			{
-				ID: 1, Platform: appcommon.PlatformPolymarket, Competition: &comp,
-				OutcomeName: &polyName, Slug: &slug,
-				PlatformMarketOutcomeID: "pm", YesTokenID: yesTok, NoTokenID: noTok,
-			},
-			{
-				ID: 2, Platform: appcommon.PlatformKalshi, Competition: &comp,
-				OutcomeName: &kalshiName, PlatformMarketOutcomeID: kTicker,
-			},
-		},
-		Books: store,
+				r.OnBookUpdate(1, poly, now)
+				synctest.Wait()
+				if tt.reason != "" {
+					r.OnBookUpdate(1, poly, now)
+					synctest.Wait()
+				}
+				if len(opps.rows) != 1 {
+					t.Fatalf("opportunity rows = %d, want 1", len(opps.rows))
+				}
+				row := opps.rows[0]
+				if row.Leg1Platform == nil || *row.Leg1Platform != poly || row.Leg2Platform == nil || *row.Leg2Platform != sx || row.ExtData == nil {
+					t.Fatalf("unexpected opportunity: %+v", row)
+				}
+				var data struct {
+					Node       string  `json:"node"`
+					Ordered    bool    `json:"ordered"`
+					SkipReason string  `json:"skip_order_reason"`
+					MinAmount  float64 `json:"min_amount"`
+				}
+				if err := json.Unmarshal([]byte(*row.ExtData), &data); err != nil {
+					t.Fatal(err)
+				}
+				fired := tt.reason == ""
+				if data.Node != "ALL" || data.Ordered != fired || data.SkipReason != tt.reason || data.MinAmount != tt.minAmount {
+					t.Fatalf("unexpected ext_data: %s", *row.ExtData)
+				}
+				if fired {
+					if len(orders.rows) != 2 || row.ArbOppNo == "" {
+						t.Fatalf("expected both legs to be saved with the opportunity number, got %d legs and %q", len(orders.rows), row.ArbOppNo)
+					}
+					for _, order := range orders.rows {
+						if order.ArbOppNo != row.ArbOppNo {
+							t.Fatalf("order opportunity number = %q, want %q", order.ArbOppNo, row.ArbOppNo)
+						}
+					}
+				} else if len(orders.rows) != 0 {
+					t.Fatalf("saved %d orders for a blocked opportunity", len(orders.rows))
+				}
+			})
+		})
 	}
-	group := NewOutcomeGroup()
-	group.Add(appcommon.PlatformPolymarket, 0)
-	group.Add(appcommon.PlatformKalshi, 1)
-
-	groupKey := marketmap.OutcomeGroupKey(&wg.Outcomes[0])
-	if groupKey == "" {
-		t.Fatal("outcome group key")
-	}
-	r := &Runner{
-		w:             wg,
-		outcomeGroups: map[string]OutcomeGroup{groupKey: group},
-	}
-	r.w.Ops.CanTrade = func(string) bool { return false }
-	r.grabOne(1, "", time.Time{})
 }

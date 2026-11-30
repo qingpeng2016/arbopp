@@ -150,14 +150,11 @@ func (s ExecSide) PersistQuote(buyYes bool, cost, size float64) watchgroup.LegPe
 	return s.quote(buyYes).Persist(cost, size, s.Fee)
 }
 
-// SameSettlementScope excludes SX combinations without a common void policy and
-// rejects a known disagreement in the fixture start time.
+// SameSettlementScope rejects a known disagreement in the fixture start time
+// between venues, including SXBET.
 func SameSettlementScope(w *watchgroup.Watch, a, b ExecSide) bool {
 	if a.Platform == b.Platform {
 		return true
-	}
-	if a.Platform == appcommon.PlatformSxbet || b.Platform == appcommon.PlatformSxbet {
-		return false
 	}
 	x, y := fixtureStart(w, a.Index), fixtureStart(w, b.Index)
 	return x.IsZero() || y.IsZero() || x.Equal(y)

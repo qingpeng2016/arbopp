@@ -9,12 +9,13 @@ const repeatWindow = 5 * time.Second
 type RecentHits map[HitKey]time.Time
 
 type HitKey struct {
-	Kind     string
-	Indices  [3]int
-	Prices   [3]float64
-	Depths   [3]float64
-	Cost     float64
-	Quantity float64
+	Kind       string
+	Indices    [3]int
+	Prices     [3]float64
+	Depths     [3]float64
+	Cost       float64
+	Quantity   float64
+	SkipReason string
 }
 
 func (h RecentHits) Prune(at time.Time) {

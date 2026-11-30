@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 )
 
 // Sender 双边发单与单腿平仓。
@@ -166,6 +167,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	var yesErr, noErr error
 	ordered := false
 	orderCapHit := false
+	lockBlocked := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -175,43 +177,42 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				ReleaseMapKeyFire(&r.w.Ops, mapKey)
 				orderCapHit = true
 			} else {
-			arbID = newArbID()
-			fireStart = time.Now()
-			fireFn := func() {
-				yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
-				if r.w.Ops.FireTimeListJSON != nil {
-					fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+				arbID = newArbID()
+				fireStart = time.Now()
+				fireFn := func() {
+					yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+					if r.w.Ops.FireTimeListJSON != nil {
+						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+					}
 				}
+				triggerMs := start.UnixMilli()
+				if triggerMs <= 0 {
+					triggerMs = time.Now().UnixMilli()
+				}
+				if r.w.Ops.WithFireArbID != nil {
+					r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
+				} else {
+					fireFn()
+				}
+				fireEnd = time.Now()
+				r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
+				if r.w.Ops.NoteOpenOrdersWritten != nil {
+					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+				}
+				ordered = true
 			}
-			triggerMs := start.UnixMilli()
-			if triggerMs <= 0 {
-				triggerMs = time.Now().UnixMilli()
-			}
-			if r.w.Ops.WithFireArbID != nil {
-				r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
-			} else {
-				fireFn()
-			}
-			fireEnd = time.Now()
-			r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
-			if r.w.Ops.NoteOpenOrdersWritten != nil {
-				r.w.Ops.NoteOpenOrdersWritten(mapKey)
-			}
-			ordered = true
-			}
+		} else {
+			lockBlocked = true
 		}
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
 
 	r.recent.Prune(all[0].At)
-	var tradeHit GrabHit
-	var haveTrade bool
 	for _, fp := range all {
 		isTradeLeg := ordered && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
 			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes
 
-		hit := r.buildGrabHit(fp, lim)
 		yesFit, yesNeed, yesHave := fp.Yes.PredictFeeSharesFitBook(fp.YesBuyYes, fp.Qty)
 		noFit, noNeed, noHave := fp.No.PredictFeeSharesFitBook(fp.NoBuyYes, fp.Qty)
 		predBookSnap := map[string]any{
@@ -221,12 +222,12 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			},
 		}
 		if isTradeLeg {
+			hit := r.buildGrabHit(fp, lim)
 			hit.DryRun = false
 			hit.ArbOppNo = arbID
 			hit.TimeListJSON = fireTimeListJSON
 			hit.YesFill, hit.NoFill, hit.YesErr, hit.NoErr = yesFill, noFill, yesErr, noErr
 			hit.YesSend, hit.NoSend = yesRes, noRes
-			hit.SkipOrderReason = ""
 			trace := fireTraceMap(arbID, platform, start, computeStart, fireStart, fireEnd,
 				[]string{tradePick.Yes.Platform, tradePick.No.Platform}, r.w.Ops.BookAgeMs,
 				yesRes, noRes, yesErr, noErr)
@@ -234,52 +235,45 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				"ordered": true, "order_qty": fp.Qty, "fill_yes": yesFill, "fill_no": noFill,
 				"order_count": placedN, "max_order_count": maxN,
 			})
-		} else if !fp.SizeCheckOK {
-			// already set in buildGrabHit
-		} else if !r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform) {
-			hit.DryRun = true
-			hit.SkipOrderReason = "account_unavailable"
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "account_unavailable",
-				"platforms":         []string{fp.Yes.Platform, fp.No.Platform},
-			})
-		} else if !yesFit || !noFit {
-			hit.DryRun = true
-			hit.SkipOrderReason = "predict_fee_shares_gt_book"
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, map[string]any{
-				"skip_order_reason": "predict_fee_shares_gt_book",
-			})
-		} else if openBlocked {
-			hit.DryRun = true
-			hit.SkipOrderReason = "non_terminal_orders"
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "non_terminal_orders",
-				"map_key":           mapKey,
-			})
-		} else if orderCapHit {
-			hit.DryRun = true
-			hit.SkipOrderReason = "max_order_count_reached"
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "max_order_count_reached",
-				"order_count":       placedN,
-				"max_order_count":   maxN,
-			})
-		} else {
-			// 有更优腿已下单，本组合仅记机会
-			hit.DryRun = true
-			hit.SkipOrderReason = "not_selected_for_order"
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, map[string]any{
-				"skip_order_reason": "not_selected_for_order",
-			})
+			SaveGrabHitAsync(persist, mapKey, hit)
+			go NotifyGrab(ctx, mapKey, hit)
+			continue
 		}
 
-		if isTradeLeg {
-			tradeHit, haveTrade = hit, true
+		var reason string
+		switch {
+		case !fp.SizeCheckOK:
+			reason = "size_check_failed"
+		case !r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform):
+			reason = "account_unavailable"
+		case !yesFit || !noFit:
+			reason = "predict_fee_shares_gt_book"
+		case openBlocked:
+			reason = "non_terminal_orders"
+		case lockBlocked:
+			reason = "map_key_lock_unavailable"
+		case orderCapHit:
+			reason = "max_order_count_reached"
+		default:
+			reason = "not_selected_for_order"
 		}
-	}
-	if haveTrade {
-		SaveGrabHitAsync(persist, mapKey, tradeHit)
-		go NotifyGrab(ctx, mapKey, tradeHit)
+		key := watchgroup.HitKey{
+			Kind: strategyTypeYesNo, Indices: [3]int{fp.Yes.Index, fp.No.Index},
+			Prices: [3]float64{SidePx(fp.Yes.Side, fp.YesBuyYes), SidePx(fp.No.Side, fp.NoBuyYes)},
+			Depths: [3]float64{fp.TopSizes[0], fp.TopSizes[1]},
+			Cost:   fp.Per, Quantity: fp.Qty, SkipReason: reason,
+		}
+		if !r.recent[key].IsZero() {
+			continue
+		}
+		r.recent[key] = fp.At
+		hit := r.buildGrabHit(fp, lim)
+		hit.SkipOrderReason = reason
+		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, map[string]any{
+			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
+			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
+		})
+		SaveGrabHitAsync(persist, mapKey, hit)
 	}
 }
 
@@ -292,16 +286,7 @@ func (r *Runner) mustSnap(fp FilledPick) snapPair {
 
 func (r *Runner) buildGrabHit(fp FilledPick, lim Limits) GrabHit {
 	leg1, leg2 := r.snapPickLegs(fp)
-	hit := GrabHit{Pick: fp, Leg1: leg1, Leg2: leg2, MaxCost: lim.MaxCost, DryRun: true}
-	if !fp.SizeCheckOK {
-		hit.SkipOrderReason = "size_check_failed"
-		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, map[string]any{
-			"skip_order_reason": "size_check_failed",
-		})
-	} else if fp.SizeCheck.Snapshot != nil {
-		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot)
-	}
-	return hit
+	return GrabHit{Pick: fp, Leg1: leg1, Leg2: leg2, MaxCost: lim.MaxCost, DryRun: true}
 }
 
 func (r *Runner) grabOneBacktest(outcomeID uint) {

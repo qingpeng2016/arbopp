@@ -87,9 +87,6 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 
 
 func SaveGrabHitAsync(d persistDeps, mapKey string, hit GrabHit) {
-	if hit.DryRun {
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -103,9 +100,6 @@ func SaveGrabHitAsync(d persistDeps, mapKey string, hit GrabHit) {
 func SaveGrabHit(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bool {
 	if d.task > 0 && d.btOpp != nil {
 		return saveBacktest(ctx, d, mapKey, hit)
-	}
-	if hit.DryRun {
-		return false
 	}
 	if d.opp == nil {
 		return false

@@ -75,7 +75,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 			if !yesTopOK || !noTopOK {
 				continue
 			}
-			// 成本门槛通过即记入候选；份额是否可下由 CheckOrderSize 判定（失败仅试算，不落库）。
+			// 成本门槛通过即记入候选；份额是否可下由 CheckOrderSize 判定。
 			chk := CheckOrderSize(OrderSizeCheckInput{
 				Platforms: []string{yes.Platform, no.Platform},
 				BestAsks:  []float64{yesAsk, noAsk},
