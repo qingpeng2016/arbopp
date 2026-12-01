@@ -132,6 +132,8 @@ func (c *Client) GetMatchDetail(ctx context.Context, session entity.FBSession, i
 // SetQuoteCurrencyID configures the wallet currency before the client is shared.
 func (c *Client) SetQuoteCurrencyID(id int) { c.quoteCurrencyID = id }
 
+func (c *Client) HasQuoteCurrency() bool { return c.quoteCurrencyID > 0 }
+
 func (c *Client) GetSelectionQuotes(ctx context.Context, session entity.FBSession, selections []entity.FBSelection) ([]entity.FBSelectionQuote, error) {
 	var quotes struct {
 		Selections []entity.FBSelectionQuote `json:"bms"`

@@ -24,6 +24,7 @@ type Book struct {
 	NoBids     []Level
 	Seq        int64
 	Live       bool
+	PriceOnly  bool // HTTP odds without stake limits
 	MinSize    float64
 	Tick       float64
 	ExchangeTS time.Time
@@ -354,7 +355,7 @@ func (s *Store) ApplySxbetBook(marketHash string, bids, asks []Level, ts time.Ti
 }
 
 // ApplyFBQuote records one executable-direction quote and its simulated payout limits.
-func (s *Store) ApplyFBQuote(id string, asks []Level, minQty float64, observedAt time.Time) {
+func (s *Store) ApplyFBQuote(id string, asks []Level, minQty float64, priceOnly bool, observedAt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.ensure(appcommon.PlatformFB, id)
@@ -362,6 +363,7 @@ func (s *Store) ApplyFBQuote(id string, asks []Level, minQty float64, observedAt
 		return
 	}
 	b.Asks = Clone(asks)
+	b.PriceOnly = priceOnly
 	b.MinSize = minQty
 	b.ExchangeTS = observedAt
 	b.Live = len(asks) > 0

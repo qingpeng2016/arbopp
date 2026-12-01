@@ -275,6 +275,11 @@ func ordersForHit(taskID uint, strategyType, mapKey string, oppID uint, hit Grab
 }
 
 func tripleArbQtyProfit(profitSpace float64, pick TriplePick) (decimal.Decimal, decimal.Decimal) {
+	for _, leg := range pick.Legs {
+		if leg.QuoteWithoutSize(pick.BuyYes) {
+			return decimal.Zero, decimal.Zero
+		}
+	}
 	minQ := pick.LegSizes[0]
 	for i := 1; i < 3; i++ {
 		if pick.LegSizes[i] > 0 && (minQ <= 0 || pick.LegSizes[i] < minQ) {

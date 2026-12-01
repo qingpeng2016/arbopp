@@ -87,6 +87,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
 				sizeInput.AskSizes = []float64{yesSize, noSize}
+				sizeInput.PriceOnly = []bool{yes.QuoteWithoutSize(true), no.QuoteWithoutSize(false)}
 				sizeInput.LegMinQty = []float64{yes.MockMinQty(true), no.MockMinQty(false)}
 			}
 			chk := CheckOrderSize(sizeInput)

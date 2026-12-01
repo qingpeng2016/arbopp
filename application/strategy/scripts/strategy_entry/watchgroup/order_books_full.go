@@ -39,6 +39,7 @@ type LegPersistSnap struct {
 	OrderBooks string
 	TopAsk     float64
 	TopSz      float64
+	PriceOnly  bool
 	OK         bool
 }
 
@@ -47,6 +48,9 @@ func MinLegTopAskQty(legs ...LegPersistSnap) float64 {
 	var min float64
 	var have bool
 	for _, leg := range legs {
+		if leg.PriceOnly {
+			return 0
+		}
 		if !leg.OK || leg.TopSz <= 0 {
 			continue
 		}
@@ -103,6 +107,8 @@ type LegQuote struct {
 	book                        book.Book
 }
 
+func (q LegQuote) PriceOnly() bool { return q.book.PriceOnly }
+
 func (q LegQuote) MinSize() float64 { return q.book.MinSize }
 
 func (q LegQuote) Top() (price, size float64, ok bool) {
@@ -110,7 +116,7 @@ func (q LegQuote) Top() (price, size float64, ok bool) {
 		return 0, 0, false
 	}
 	ask := q.book.Asks[0]
-	return ask.Price, ask.Size, book.ValidPrice(ask.Price) && ask.Size > 0
+	return ask.Price, ask.Size, book.ValidPrice(ask.Price) && (q.book.PriceOnly || ask.Size > 0)
 }
 
 func (q LegQuote) UpdatedAt() time.Time { return q.book.ExchangeTS }
@@ -125,7 +131,7 @@ func (q LegQuote) Persist(cost, qty, feeRate float64) LegPersistSnap {
 		minQty = q.book.MinSize
 	}
 	return LegPersistSnap{
-		TopAsk: px, TopSz: size, OK: true,
+		TopAsk: px, TopSz: size, PriceOnly: q.book.PriceOnly, OK: true,
 		OrderBooks: prettyJSON(fullOutcomeBooks{
 			Platform: q.platform, PlatformMarketOutcomeID: q.market,
 			Books:        []bookSlice{{BookKey: q.key, Role: q.role, MinQty: minQty, Bids: q.book.Bids, Asks: q.book.Asks}},
@@ -189,6 +195,9 @@ func (w *Watch) readQuote(get func(string, string) (book.Book, bool), index int,
 	}
 	var found bool
 	q.book, found = get(q.platform, q.key)
+	if q.book.PriceOnly {
+		q.role = "FB_HTTP_ODDS"
+	}
 	// Historical snapshots for Predict and Kalshi can contain only the YES book.
 	if !found && !buyYes && q.market != "" &&
 		(q.platform == appcommon.PlatformPredict || q.platform == appcommon.PlatformKalshi) {

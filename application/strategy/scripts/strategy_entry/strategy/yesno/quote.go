@@ -70,6 +70,8 @@ func (s ExecSide) PayoutQuote(buyYes bool, at time.Time) (cost, depth float64, o
 	}
 }
 
+func (s ExecSide) QuoteWithoutSize(buyYes bool) bool { return s.quote(buyYes).PriceOnly() }
+
 func (s ExecSide) MockMinQty(buyYes bool) float64 {
 	if s.Platform == appcommon.PlatformFB {
 		return s.quote(buyYes).MinSize()

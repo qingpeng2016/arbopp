@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -72,6 +73,7 @@ type watch struct {
 	onextwo        *onextwo.Runner
 	negRisk        []bool
 	fbSelections   []fbWatchSelection
+	fbHTTP         atomic.Pointer[fbHTTPStatus]
 	wsHealth       *wsHealth
 	wsPersistMu    sync.Mutex
 	wsPersistLast  map[string]time.Time

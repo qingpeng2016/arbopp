@@ -50,6 +50,7 @@ type FBMatch struct {
 	StartsAtMS  int64           `json:"bt"`
 	Type        int             `json:"ty"`
 	MatchStatus *int            `json:"ms"`
+	SaleStatus  *int            `json:"ss"`
 	League      FBName          `json:"lg"`
 	Teams       []FBName        `json:"ts"`
 	Groups      []FBMarketGroup `json:"mg"`

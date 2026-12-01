@@ -16,6 +16,7 @@ type OrderSizeCheckInput struct {
 	BestAsks  []float64
 	AskSizes  []float64
 	LegMinQty []float64
+	PriceOnly []bool // FB simulated legs with no upstream capacity data
 	MinAmount float64
 	MaxAmount float64
 }
@@ -61,6 +62,10 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			sz = in.AskSizes[i]
 		}
 		leg := map[string]any{"platform": plat, "best_ask": ask, "ask_size": sz, "limit_px": ask}
+		if i < len(in.PriceOnly) && in.PriceOnly[i] {
+			delete(leg, "ask_size")
+			leg["price_only"] = true
+		}
 		if i < len(in.LegMinQty) && in.LegMinQty[i] > 0 {
 			leg["min_payout_qty"] = in.LegMinQty[i]
 		}
@@ -103,17 +108,23 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		if !(ask > 0) || math.IsNaN(ask) || math.IsInf(ask, 0) {
 			return fail("best_ask_invalid", map[string]any{"leg_index": i, "best_ask": ask})
 		}
-		if !(sz > 0) || math.IsNaN(sz) || math.IsInf(sz, 0) {
-			return fail("ask_size_invalid", map[string]any{"leg_index": i, "ask_size": sz})
-		}
 		if ask < minPrice {
 			minPrice = ask
+		}
+		if i < len(in.PriceOnly) && in.PriceOnly[i] {
+			continue
+		}
+		if !(sz > 0) || math.IsNaN(sz) || math.IsInf(sz, 0) {
+			return fail("ask_size_invalid", map[string]any{"leg_index": i, "ask_size": sz})
 		}
 		if sz < minQtyAtAsk {
 			minQtyAtAsk = sz
 		}
 	}
 
+	if math.IsInf(minQtyAtAsk, 1) {
+		return fail("missing_counterparty_depth", nil)
+	}
 	minQty := in.MinAmount / minPrice
 	maxQty := in.MaxAmount / minPrice
 	extra := map[string]any{

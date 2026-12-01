@@ -3,8 +3,10 @@ package strategyentry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
@@ -16,9 +18,10 @@ import (
 )
 
 const (
-	fbPollInterval   = 3 * time.Second
-	fbPollSelections = 18
-	fbPollTimeout    = 4 * time.Second
+	fbPollInterval    = 3 * time.Second
+	fbPollSelections  = 18
+	fbPollTimeout     = 4 * time.Second
+	fbDetailBatchSize = 3
 )
 
 type fbWatchSelection struct {
@@ -34,8 +37,9 @@ type fbQuoteKey struct {
 
 type fbQuoteUpdate struct {
 	fbWatchSelection
-	asks   []book.Level
-	minQty float64
+	asks      []book.Level
+	minQty    float64
+	priceOnly bool
 }
 
 func (e *Entry) pollFB(ctx context.Context) {
@@ -49,7 +53,11 @@ func (e *Entry) pollFB(ctx context.Context) {
 		cursor %= len(watches)
 		var batch []*watch
 		var selections []httpentity.FBSelection
-		for len(batch) < len(watches) {
+		batchSize := len(watches)
+		if !e.fb.HasQuoteCurrency() {
+			batchSize = min(batchSize, fbDetailBatchSize)
+		}
+		for len(batch) < batchSize {
 			w := watches[cursor]
 			if len(selections)+len(w.fbSelections) > fbPollSelections {
 				break
@@ -88,34 +96,97 @@ func (e *Entry) refreshFBQuotes(ctx context.Context, watches []*watch, selection
 	defer cancel()
 	session, err := e.fb.GetSession(ctx)
 	if err != nil {
+		for _, w := range watches {
+			w.recordFBFailure(err)
+		}
 		return err
+	}
+	if !e.fb.HasQuoteCurrency() {
+		return e.refreshFBDetails(ctx, session, watches)
 	}
 	// Count round trip time against the freshness window.
 	observed := time.Now()
 	rows, err := e.fb.GetSelectionQuotes(ctx, session, selections)
 	if err != nil {
 		for _, w := range watches {
-			w.ApplyBookEvent(func() bool {
-				w.Books.PausePlatform(appcommon.PlatformFB)
-				return true
-			})
+			w.recordFBFailure(err)
 		}
 		return err
 	}
 	for _, w := range watches {
-		if w.Ctx.Err() != nil {
-			continue
-		}
-		updates := fbUpdates(w.fbSelections, rows)
-		w.ApplyBookEvent(func() bool {
-			for _, u := range updates {
-				w.Books.ApplyFBQuote(u.bookID, u.asks, u.minQty, observed)
-			}
-			return true
-		})
-		w.dispatchFBQuotes(updates, observed)
+		w.applyFBUpdates(fbUpdates(w.fbSelections, rows), observed)
 	}
 	return nil
+}
+
+func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSession, watches []*watch) error {
+	errs := make([]error, len(watches))
+	var wg sync.WaitGroup
+	for i, w := range watches {
+		wg.Go(func() {
+			if w.Ctx.Err() != nil {
+				return
+			}
+			matchID := w.fbSelections[0].selection.MatchID
+			observed := time.Now()
+			detail, err := e.fb.GetMatchDetail(ctx, session, matchID)
+			if err == nil && (detail.ID != matchID || detail.Groups == nil) {
+				err = errors.New("FB 赛事详情响应不完整或赛事 ID 不符")
+			}
+			if err != nil {
+				w.recordFBFailure(err)
+				errs[i] = fmt.Errorf("FB 赛事 %d: %w", matchID, err)
+				return
+			}
+			w.applyFBUpdates(fbDetailUpdates(w.fbSelections, detail), observed)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *watch) applyFBUpdates(updates []fbQuoteUpdate, observed time.Time) {
+	if w.Ctx.Err() != nil {
+		return
+	}
+	available := 0
+	w.ApplyBookEvent(func() bool {
+		for _, u := range updates {
+			w.Books.ApplyFBQuote(u.bookID, u.asks, u.minQty, u.priceOnly, observed)
+			if len(u.asks) > 0 {
+				available++
+			}
+		}
+		return true
+	})
+	w.fbHTTP.Store(&fbHTTPStatus{updatedAt: time.Now(), available: available})
+	w.dispatchFBQuotes(updates, observed)
+}
+
+func fbDetailUpdates(selections []fbWatchSelection, detail httpentity.FBMatch) []fbQuoteUpdate {
+	if detail.SaleStatus != nil && *detail.SaleStatus != 1 {
+		return matchFBUpdates(selections, nil, true)
+	}
+	var rows []httpentity.FBSelectionQuote
+	for _, g := range detail.Groups {
+		if g.MarketType != 1005 || g.Period != 1001 {
+			continue
+		}
+		for _, m := range g.Markets {
+			if m.Line != "" {
+				continue
+			}
+			for _, option := range m.Options {
+				rows = append(rows, httpentity.FBSelectionQuote{MarketID: m.ID, SaleStatus: m.SaleStatus, Option: &option})
+			}
+		}
+	}
+	return matchFBUpdates(selections, rows, true)
 }
 
 func (w *watch) dispatchFBQuotes(updates []fbQuoteUpdate, observed time.Time) {
@@ -140,6 +211,10 @@ func (w *watch) dispatchFBQuotes(updates []fbQuoteUpdate, observed time.Time) {
 }
 
 func fbUpdates(selections []fbWatchSelection, rows []httpentity.FBSelectionQuote) []fbQuoteUpdate {
+	return matchFBUpdates(selections, rows, false)
+}
+
+func matchFBUpdates(selections []fbWatchSelection, rows []httpentity.FBSelectionQuote, priceOnly bool) []fbQuoteUpdate {
 	byKey := make(map[fbQuoteKey]*httpentity.FBSelectionQuote, len(rows))
 	closed := make(map[int64]bool)
 	for i := range rows {
@@ -162,25 +237,36 @@ func fbUpdates(selections []fbWatchSelection, rows []httpentity.FBSelectionQuote
 	}
 	updates := make([]fbQuoteUpdate, 0, len(selections))
 	for _, s := range selections {
-		u := fbQuoteUpdate{fbWatchSelection: s}
+		u := fbQuoteUpdate{fbWatchSelection: s, priceOnly: priceOnly}
 		if row := byKey[fbQuoteKey{s.selection.MarketID, s.selection.Type}]; row != nil && !closed[s.selection.MarketID] {
-			u.asks, u.minQty = fbAsk(row)
+			if priceOnly {
+				if px, _, ok := fbPrice(row); ok {
+					u.asks = []book.Level{{Price: px}}
+				}
+			} else {
+				u.asks, u.minQty = fbAsk(row)
+			}
 		}
 		updates = append(updates, u)
 	}
 	return updates
 }
 
-func fbAsk(row *httpentity.FBSelectionQuote) ([]book.Level, float64) {
-	if row.Option == nil || row.SaleStatus == nil || *row.SaleStatus != 1 {
-		return nil, 0
+func fbPrice(row *httpentity.FBSelectionQuote) (float64, float64, bool) {
+	if row.Option == nil || row.Option.Line != "" || row.SaleStatus == nil || *row.SaleStatus != 1 {
+		return 0, 0, false
 	}
-	odds, oddsErr := row.Option.Odds.Float64()
+	odds, err := row.Option.Odds.Float64()
+	price := 1 / odds
+	return price, odds, err == nil && book.ValidPrice(price)
+}
+
+func fbAsk(row *httpentity.FBSelectionQuote) ([]book.Level, float64) {
+	price, odds, ok := fbPrice(row)
 	minStake, minErr := row.MinStake.Float64()
 	maxStake, maxErr := row.MaxStake.Float64()
-	price := 1 / odds
 	maxQty, minQty := maxStake*odds, minStake*odds
-	if oddsErr != nil || minErr != nil || maxErr != nil || !book.ValidPrice(price) ||
+	if !ok || minErr != nil || maxErr != nil ||
 		!(minQty >= 0 && maxQty >= minQty && maxQty > 0) || math.IsInf(maxQty, 0) {
 		return nil, 0
 	}

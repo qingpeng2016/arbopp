@@ -637,9 +637,15 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 		wantByKey[g.MapKey] = g
 	}
 	runningN := 0
+	fbListening := make(map[string]*fbHTTPStatus)
 	e.mu.Lock()
-	for _, rw := range e.watches {
+	for key, rw := range e.watches {
 		runningN++
+		if rw.ws != nil {
+			if status := rw.ws.fbHTTP.Load(); status != nil {
+				fbListening[key] = status
+			}
+		}
 		for _, p := range platforms {
 			exp := false
 			healthy := false
@@ -742,6 +748,13 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	if sumShould != sumOK {
 		allOK = false
 	}
+
+	fbLine, fbOK := fbHTTPHeartbeat(wantByKey, fbListening, time.Now())
+	if e.distributed != nil && !e.distributed.MayInitiate("") {
+		fbLine, fbOK = "由策略发起节点监听", true
+	}
+	fields = append(fields, notification.FieldPair{Key: "FB HTTP", Value: fbLine})
+	allOK = allOK && fbOK
 
 	status := "心跳正常"
 	if shouldN == 0 && runningN == 0 {

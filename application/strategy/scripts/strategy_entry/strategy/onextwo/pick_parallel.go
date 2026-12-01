@@ -57,6 +57,7 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 	}
 	if watchgroup.HasFB(a.Platform, b.Platform, c.Platform) {
 		sizeInput.AskSizes = []float64{legs[0].size, legs[1].size, legs[2].size}
+		sizeInput.PriceOnly = []bool{a.QuoteWithoutSize(buyYes), b.QuoteWithoutSize(buyYes), c.QuoteWithoutSize(buyYes)}
 		sizeInput.LegMinQty = []float64{a.MockMinQty(buyYes), b.MockMinQty(buyYes), c.MockMinQty(buyYes)}
 	}
 	chk := yesno.CheckOrderSize(sizeInput)
