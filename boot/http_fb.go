@@ -19,8 +19,9 @@ func NewFBRepoFromPlatform(catalog *PlatformCatalog) httprepo.FBRepo {
 		return nil
 	}
 	var cfg struct {
-		TokenURL   string `json:"token_url"`
-		AppAPIBase string `json:"app_api_base_url"`
+		TokenURL    string   `json:"token_url"`
+		AppAPIBase  string   `json:"app_api_base_url"`
+		AppAPIBases []string `json:"app_api_base_urls"`
 	}
 	if raw := derefStr(p.ExtraConfig); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -33,10 +34,10 @@ func NewFBRepoFromPlatform(catalog *PlatformCatalog) httprepo.FBRepo {
 	if tokenURL == "" {
 		// Existing installations put the full GET token URL in market_api_base_url.
 		tokenURL = derefStr(p.MarketAPIBaseURL)
-	} else if appBase == "" {
+	} else if appBase == "" && len(cfg.AppAPIBases) == 0 {
 		appBase = derefStr(p.MarketAPIBaseURL)
 	}
-	client, err := fb.New(tokenURL, appBase, &http.Client{Timeout: platformTimeout(&p)})
+	client, err := fb.New(tokenURL, appBase, &http.Client{Timeout: platformTimeout(&p)}, cfg.AppAPIBases...)
 	if err != nil {
 		notification.SendErrorLog(context.Background(), "platform-fb-invalid-config", zap.Error(err))
 		return nil

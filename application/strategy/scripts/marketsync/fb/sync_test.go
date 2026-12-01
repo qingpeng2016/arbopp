@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	fbhttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http/crypto/prediction/fb"
@@ -49,10 +50,12 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		detailError     bool
+		detailLimited   bool
 		missingSnapshot bool
 	}{
 		{name: "records fixtures and decimal odds"},
 		{name: "detail failure skips stale reconciliation", detailError: true},
+		{name: "rate limiting skips stale reconciliation", detailLimited: true},
 		{name: "omitted markets do not invalidate existing options", missingSnapshot: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,6 +94,12 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 					if args.MatchID != 42 {
 						t.Error("invalid detail matchId")
 					}
+					if tc.detailLimited {
+						resp := jsonResponse("")
+						resp.StatusCode = http.StatusTooManyRequests
+						resp.Header = http.Header{"Retry-After": {"120"}}
+						return resp, nil
+					}
 					if tc.detailError {
 						return jsonResponse(`{"code":99,"success":false}`), nil
 					}
@@ -117,7 +126,10 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 			if len(requests) != 4 {
 				t.Fatalf("requests = %v, want one token, two list pages, one detail", requests)
 			}
-			if tc.detailError || tc.missingSnapshot {
+			if tc.detailError || tc.detailLimited || tc.missingSnapshot {
+				if tc.detailLimited && !errors.Is(err, httprepo.ErrFBRateLimited) {
+					t.Fatalf("expected pause to preserve HTTP 429: %v", err)
+				}
 				if err == nil || writer.closed || len(writer.batches) != 0 {
 					t.Fatalf("failure must leave markets untouched, err=%v, closed=%t", err, writer.closed)
 				}

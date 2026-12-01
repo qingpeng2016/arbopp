@@ -7,6 +7,17 @@
 --     extra_config = JSON_SET(COALESCE(NULLIF(extra_config, ''), '{}'), '$.app_api_base_url', 'https://<渠道确认的APP域名>')
 -- WHERE slug = 'FB';
 --
+-- extra_config.app_api_base_urls 可追加渠道确认的 HTTPS 基址，客户端使用会话返回且匹配的地址。
+-- 仅在渠道确认对应域名后执行配置示例。单地址配置仍可使用。
+--
+-- UPDATE platform
+-- SET extra_config = JSON_SET(COALESCE(NULLIF(extra_config, ''), '{}'),
+--     '$.app_api_base_urls', JSON_ARRAY('https://<渠道确认的主APP域名>', 'https://<渠道确认的备用APP域名>'))
+-- WHERE slug = 'FB';
+--
+-- 进程复用会话，APP HTTP 401 后下轮刷新 Token。HTTP 429 遵守 Retry-After。
+-- 缺少有效 Retry-After 时，从 1 分钟起退避，最长 15 分钟。Token 与 APP 分别计时。
+--
 -- 新配置可以用 market_api_base_url 存 APP API 基址，extra_config.token_url 存完整取 Token URL。
 -- 改 platform 后重启服务，platform catalog 在启动时读取。
 -- sport_id=1 为足球。match_types 中 1=滚球、3=今日、4=早盘。

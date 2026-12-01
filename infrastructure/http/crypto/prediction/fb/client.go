@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
@@ -19,24 +21,35 @@ const maxResponseBytes = 8 << 20
 
 type Client struct {
 	tokenURL string
-	appBase  string
+	appBases map[string]struct{}
 	http     *http.Client
+	now      func() time.Time
+
+	sessionMu sync.Mutex
+	session   entity.FBSession
+	tokenRate rateLimitState
+	appRate   rateLimitState
 }
 
 var _ repository.FBRepo = (*Client)(nil)
 
-// New accepts a full Token URL and the separately configured APP API base.
-func New(tokenURL, appBase string, client *http.Client) (*Client, error) {
+// New accepts a full Token URL and the explicitly trusted APP API bases.
+func New(tokenURL, appBase string, client *http.Client, additionalBases ...string) (*Client, error) {
 	token, err := httpsURL(tokenURL)
 	if err != nil {
 		return nil, fmt.Errorf("FB token_url: %w", err)
 	}
-	app, err := httpsURL(appBase)
-	if err != nil {
-		return nil, fmt.Errorf("FB app API base: %w", err)
+	appBases := make(map[string]struct{}, len(additionalBases)+1)
+	bases := append([]string{}, additionalBases...)
+	if strings.TrimSpace(appBase) != "" || len(bases) == 0 {
+		bases = append(bases, appBase)
 	}
-	if app.RawQuery != "" || app.ForceQuery {
-		return nil, errors.New("FB app API base must not contain a query")
+	for _, raw := range bases {
+		app, err := appBaseURL(raw)
+		if err != nil {
+			return nil, fmt.Errorf("FB app API base: %w", err)
+		}
+		appBases[strings.TrimRight(app.String(), "/")] = struct{}{}
 	}
 	if client == nil {
 		return nil, errors.New("FB HTTP client is required")
@@ -44,7 +57,7 @@ func New(tokenURL, appBase string, client *http.Client) (*Client, error) {
 	// The Token and Authorization header are only sent to the configured URLs.
 	hc := *client
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{tokenURL: token.String(), appBase: strings.TrimRight(app.String(), "/"), http: &hc}, nil
+	return &Client{tokenURL: token.String(), appBases: appBases, http: &hc, now: time.Now}, nil
 }
 
 func httpsURL(raw string) (*url.URL, error) {
@@ -55,29 +68,48 @@ func httpsURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func (c *Client) GetSession(ctx context.Context) (entity.FBSession, error) {
-	var session entity.FBSession
-	if err := c.request(ctx, "get token", http.MethodGet, c.tokenURL, "", nil, &session); err != nil {
-		return session, err
+func appBaseURL(raw string) (*url.URL, error) {
+	app, err := httpsURL(raw)
+	if err != nil {
+		return nil, err
 	}
-	if err := c.validateSession(session); err != nil {
-		return entity.FBSession{}, err
+	if app.RawQuery != "" || app.ForceQuery {
+		return nil, errors.New("APP API base must not contain a query")
 	}
-	return session, nil
+	return app, nil
 }
 
-func (c *Client) validateSession(session entity.FBSession) error {
+func (c *Client) GetSession(ctx context.Context) (entity.FBSession, error) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return entity.FBSession{}, err
+	}
+	if err := c.appRate.check(c.now(), "APP API"); err != nil {
+		return entity.FBSession{}, err
+	}
+	if c.session.Token != "" {
+		return c.session, nil
+	}
+
+	var session entity.FBSession
+	if err := c.request(ctx, &c.tokenRate, "get token", http.MethodGet, c.tokenURL, "", nil, &session); err != nil {
+		return entity.FBSession{}, err
+	}
 	if strings.TrimSpace(session.Token) == "" {
-		return errors.New("FB session has no player token")
+		return entity.FBSession{}, errors.New("FB session has no player token")
 	}
-	app, err := httpsURL(session.ServerInfo.APIServerAddress)
+	app, err := appBaseURL(session.ServerInfo.APIServerAddress)
 	if err != nil {
-		return errors.New("FB session has no valid APP API address")
+		return entity.FBSession{}, errors.New("FB session has no valid APP API address")
 	}
-	if strings.TrimRight(app.String(), "/") != c.appBase {
-		return fmt.Errorf("FB session APP API address differs from the configured base (returned host %s)", app.Hostname())
+	base := strings.TrimRight(app.String(), "/")
+	if _, allowed := c.appBases[base]; !allowed {
+		return entity.FBSession{}, fmt.Errorf("FB session APP API address is not allowed (returned host %s)", app.Hostname())
 	}
-	return nil
+	session.ServerInfo.APIServerAddress = base
+	c.session = session
+	return session, nil
 }
 
 func (c *Client) ListMatches(ctx context.Context, session entity.FBSession, args entity.FBListMatchesParams) (entity.FBMatchPage, error) {
@@ -97,13 +129,24 @@ func (c *Client) GetMatchDetail(ctx context.Context, session entity.FBSession, i
 }
 
 func (c *Client) appRequest(ctx context.Context, session entity.FBSession, path string, args, result any) error {
-	if err := c.validateSession(session); err != nil {
-		return err
+	c.sessionMu.Lock()
+	valid := session.Token != "" && session == c.session
+	c.sessionMu.Unlock()
+	if !valid {
+		return repository.ErrFBSessionExpired
 	}
-	return c.request(ctx, path, http.MethodPost, c.appBase+path, session.Token, args, result)
+	err := c.request(ctx, &c.appRate, path, http.MethodPost, session.ServerInfo.APIServerAddress+path, session.Token, args, result)
+	if errors.Is(err, repository.ErrFBSessionExpired) {
+		c.sessionMu.Lock()
+		if c.session == session {
+			c.session = entity.FBSession{}
+		}
+		c.sessionMu.Unlock()
+	}
+	return err
 }
 
-func (c *Client) request(ctx context.Context, operation, method, address, token string, args, result any) error {
+func (c *Client) request(ctx context.Context, limits *rateLimitState, operation, method, address, token string, args, result any) error {
 	var body io.Reader
 	if args != nil {
 		b, err := json.Marshal(args)
@@ -123,6 +166,10 @@ func (c *Client) request(ctx context.Context, operation, method, address, token 
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
+	started := c.now()
+	if err := limits.check(started, operation); err != nil {
+		return err
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// Transport errors may include a token URL query or a malformed header.
@@ -136,6 +183,14 @@ func (c *Client) request(ctx context.Context, operation, method, address, token 
 		return fmt.Errorf("FB %s: HTTP request failed (%T)", operation, err)
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return limits.pause(c.now(), operation, resp.Header.Get("Retry-After"))
+	case http.StatusUnauthorized:
+		if token != "" {
+			return fmt.Errorf("FB %s: HTTP 401: %w", operation, repository.ErrFBSessionExpired)
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("FB %s: HTTP %d", operation, resp.StatusCode)
 	}
@@ -157,5 +212,6 @@ func (c *Client) request(ctx context.Context, operation, method, address, token 
 	if len(envelope.Data) == 0 || bytes.Equal(envelope.Data, []byte("null")) || json.Unmarshal(envelope.Data, result) != nil {
 		return fmt.Errorf("FB %s: invalid response data", operation)
 	}
+	limits.success(started)
 	return nil
 }

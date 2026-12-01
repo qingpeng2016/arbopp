@@ -60,11 +60,21 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 	}
 	sub := strings.TrimSpace(row.SubCategory)
 	seen := leagueopt.NewSeen()
-	leagueopt.Each(ctx, concurrency, len(fixtures), func(i int) {
+	detailCtx, stopDetails := context.WithCancelCause(ctx)
+	defer stopDetails(nil)
+	leagueopt.Each(detailCtx, concurrency, len(fixtures), func(i int) {
+		if detailCtx.Err() != nil {
+			return
+		}
 		fixture := fixtures[i]
-		detail, err := s.API.GetMatchDetail(ctx, session, fixture.ID)
+		detail, err := s.API.GetMatchDetail(detailCtx, session, fixture.ID)
 		if err != nil {
-			seen.Fail(fmt.Errorf("FB match %d: %w", fixture.ID, err))
+			wrapped := fmt.Errorf("FB match %d: %w", fixture.ID, err)
+			if errors.Is(err, httprepo.ErrFBRateLimited) || errors.Is(err, httprepo.ErrFBSessionExpired) {
+				stopDetails(wrapped)
+			} else {
+				seen.Fail(wrapped)
+			}
 			return
 		}
 		if detail.ID != fixture.ID {
@@ -92,7 +102,7 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 		}
 	})
 	stats := seen.SaveStats()
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(detailCtx); err != nil {
 		return stats, err
 	}
 	if err := seen.Err(); err != nil {

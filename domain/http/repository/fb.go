@@ -2,8 +2,14 @@ package repository
 
 import (
 	"context"
+	"errors"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+)
+
+var (
+	ErrFBRateLimited    = errors.New("FB HTTP 429 rate limited")
+	ErrFBSessionExpired = errors.New("FB session is no longer authenticated")
 )
 
 // FBRepo exposes only the fixture and pricing methods required by market_sync.
