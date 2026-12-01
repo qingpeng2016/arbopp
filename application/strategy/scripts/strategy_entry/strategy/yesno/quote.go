@@ -70,6 +70,13 @@ func (s ExecSide) PayoutQuote(buyYes bool, at time.Time) (cost, depth float64, o
 	}
 }
 
+func (s ExecSide) MockMinQty(buyYes bool) float64 {
+	if s.Platform == appcommon.PlatformFB {
+		return s.quote(buyYes).MinSize()
+	}
+	return 0
+}
+
 // TopAskSz 该腿选定方向卖一价与原始挂单量（leg_*_best_ask / arb_qty 口径）。
 func (s ExecSide) TopAskSz(buyYes bool) (px, sz float64, ok bool) {
 	return s.quote(buyYes).Top()
@@ -157,6 +164,14 @@ func SameSettlementScope(w *watchgroup.Watch, a, b ExecSide) bool {
 		return true
 	}
 	x, y := fixtureStart(w, a.Index), fixtureStart(w, b.Index)
+	if watchgroup.HasFB(a.Platform, b.Platform) {
+		for _, leg := range []ExecSide{a, b} {
+			if leg.Platform == appcommon.PlatformSxbet && sxbetBinaryArbRank(w.OutcomeAt(leg.Index)) < 80 {
+				return false
+			}
+		}
+		return !x.IsZero() && !y.IsZero() && x.Equal(y)
+	}
 	return x.IsZero() || y.IsZero() || x.Equal(y)
 }
 

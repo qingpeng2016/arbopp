@@ -34,25 +34,25 @@ type creds struct {
 }
 
 const (
-	TaskName                     = "strategy_entry"
-	defaultMaxGroups             = 50
-	thresholdMaxCost             = "binary_yes_no_max_cost"
-	thresholdMinAmount           = "min_amount"
-	thresholdMaxAmount           = "max_amount"
-	threshold1X2YesMax           = "1x2_yes_triple_max_cost"
-	threshold1X2NoMax            = "1x2_no_triple_max_cost"
+	TaskName           = "strategy_entry"
+	defaultMaxGroups   = 50
+	thresholdMaxCost   = "binary_yes_no_max_cost"
+	thresholdMinAmount = "min_amount"
+	thresholdMaxAmount = "max_amount"
+	threshold1X2YesMax = "1x2_yes_triple_max_cost"
+	threshold1X2NoMax  = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
 	thresholdPredictSlippage      = "predict_polymarket_sxbet_slippage_bps"
 	thresholdFillShareMismatchPct = "fill_share_mismatch_pct"
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
-	thresholdMaxOrderCount      = "max_order_count"
-	thresholdStrategySimOrders  = "strategy_sim_orders_enabled"
-	defaultMaxCost         = 0.95
-	default1X2YesMax       = 0.95
-	default1X2NoMax        = 1.90
-	defaultMinAmount       = 5.0
-	defaultMaxAmount       = 5.0
-	defaultPredictSlippage = 0.03 // 绝对价格上浮（0.50→0.53）
+	thresholdMaxOrderCount       = "max_order_count"
+	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
+	defaultMaxCost               = 0.95
+	default1X2YesMax             = 0.95
+	default1X2NoMax              = 1.90
+	defaultMinAmount             = 5.0
+	defaultMaxAmount             = 5.0
+	defaultPredictSlippage       = 0.03 // 绝对价格上浮（0.50→0.53）
 	defaultFillShareMismatchPct  = 0.01
 	defaultMaxOrderCount         = 0 // 0=不限制
 	defaultPolySports            = 0.05
@@ -74,22 +74,22 @@ type Params struct {
 	OneX2NoMax           float64
 	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
 	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
-	MaxOrderCount         int64   // 进程实盘下单次数上限；≤0 不限制
-	SimOrdersEnabled      bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
-	fees                  map[string]float64
+	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
+	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	fees                 map[string]float64
 }
 
 // defaultParams 库里没有门槛时用的默认值。体育吃单系数按两家现行价目。
 func defaultParams() Params {
 	return Params{
-		MaxCost:               defaultMaxCost,
-		MinAmount:             defaultMinAmount,
-		MaxAmount:             defaultMaxAmount,
-		OneX2YesMax:           default1X2YesMax,
-		OneX2NoMax:            default1X2NoMax,
+		MaxCost:              defaultMaxCost,
+		MinAmount:            defaultMinAmount,
+		MaxAmount:            defaultMaxAmount,
+		OneX2YesMax:          default1X2YesMax,
+		OneX2NoMax:           default1X2NoMax,
 		PredictSlippage:      defaultPredictSlippage,
 		FillShareMismatchPct: defaultFillShareMismatchPct,
-		MaxOrderCount:         defaultMaxOrderCount,
+		MaxOrderCount:        defaultMaxOrderCount,
 		fees: map[string]float64{
 			feeKey(appcommon.PlatformPolymarket, "Sports", ""): defaultPolySports,
 			feeKey(appcommon.PlatformKalshi, "Sports", ""):     defaultKalshiSports,
@@ -225,6 +225,7 @@ type group struct {
 	Volume         float64
 	Outcomes       []persistententity.MarketOutcome
 	MarketsByRowID map[uint]persistententity.Market
+	FBOutcomeKeys  map[uint]string
 }
 
 // LoadMaxGroups 读 config_strategy.strategy_entry.max_groups（与实盘一致）。
@@ -325,6 +326,7 @@ type WatchGroupDeps struct {
 	OutcomeRepo        persistentrepo.MarketOutcomeRepo
 	ConfigStrategyRepo persistentrepo.ConfigStrategyRepo
 	PlatformRepo       persistentrepo.PlatformRepo
+	IncludeFB          bool
 }
 
 var marketEventTimeLayouts = []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05Z"}
@@ -449,32 +451,26 @@ func (e *Entry) loadGroups(ctx context.Context) ([]group, int, error) {
 		OutcomeRepo:        e.outcomeRepo,
 		ConfigStrategyRepo: e.configStrategyRepo,
 		PlatformRepo:       e.platformRepo,
+		IncludeFB:          e.fb != nil,
 	}
 	return loadWatchGroups(ctx, d, true)
 }
 
 func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) ([]group, int, error) {
-	fixtures, err := marketmap.LoadVerifiedFixturesNew(ctx, d.MarketRepo, d.ConfigStrategyRepo, d.PlatformRepo)
+	fixtures, err := marketmap.LoadVerifiedFixturesForStrategy(ctx, d.MarketRepo, d.PlatformRepo, d.IncludeFB)
 	if err != nil {
 		return nil, 0, err
 	}
 	if d.OutcomeRepo == nil || len(fixtures) == 0 {
 		return nil, 0, nil
 	}
-	marketIDs := make([]uint, 0, len(fixtures))
-	for id := range fixtures {
-		marketIDs = append(marketIDs, id)
-	}
-	_, raw, err := d.OutcomeRepo.List(ctx, nil, map[string]interface{}{
-		"market_row_id IN ?": marketIDs,
-	}, "id asc", "")
-	if err != nil {
-		return nil, 0, err
-	}
-
 	preEventScanMinutes := LoadPreEventScanMinutes(ctx, d.ConfigStrategyRepo)
 	endEventScanMinutes := LoadEndEventScanMinutes(ctx, d.ConfigStrategyRepo)
 	runnableKeys := runnableKeysFromFixtures(ctx, fixtures, alertBadKeys, time.Now().UTC(), preEventScanMinutes, endEventScanMinutes)
+	raw, err := loadGroupOutcomes(ctx, d.OutcomeRepo, fixtures, runnableKeys)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	// 获取所有市场的outcomes盘口信息（多平台的）
 	outcomes := marketmap.FilterOutcomesUnderVerifiedFixtures(raw, fixtures)
@@ -527,7 +523,8 @@ func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) (
 	}
 	list := make([]group, 0, len(byKey))
 	for _, g := range byKey {
-		if len(g.Outcomes) == 0 {
+		hadFB := prepareFBOutcomes(g)
+		if len(g.Outcomes) == 0 || (hadFB && !hasTwoOutcomePlatforms(g.Outcomes)) {
 			continue
 		}
 		list = append(list, *g)
@@ -564,12 +561,11 @@ func groupLess(a, b group) bool {
 func signature(g group) string {
 	parts := make([]string, 0, len(g.Outcomes))
 	for _, oc := range g.Outcomes {
-		parts = append(parts, strings.Join([]string{
-			oc.Platform,
-			oc.PlatformMarketOutcomeID,
-			oc.YesTokenID,
-			oc.NoTokenID,
-		}, "|"))
+		part := strings.Join([]string{oc.Platform, oc.PlatformMarketOutcomeID, oc.YesTokenID, oc.NoTokenID}, "|")
+		if key := g.FBOutcomeKeys[oc.ID]; key != "" {
+			part += "|" + key
+		}
+		parts = append(parts, part)
 	}
 	for i := 1; i < len(parts); i++ {
 		j := i

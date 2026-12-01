@@ -22,6 +22,7 @@ func NewFBRepoFromPlatform(catalog *PlatformCatalog) httprepo.FBRepo {
 		TokenURL    string   `json:"token_url"`
 		AppAPIBase  string   `json:"app_api_base_url"`
 		AppAPIBases []string `json:"app_api_base_urls"`
+		CurrencyID  int      `json:"currency_id"`
 	}
 	if raw := derefStr(p.ExtraConfig); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -42,5 +43,6 @@ func NewFBRepoFromPlatform(catalog *PlatformCatalog) httprepo.FBRepo {
 		notification.SendErrorLog(context.Background(), "platform-fb-invalid-config", zap.Error(err))
 		return nil
 	}
+	client.SetQuoteCurrencyID(cfg.CurrencyID)
 	return client
 }

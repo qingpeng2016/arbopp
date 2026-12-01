@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -13,6 +14,16 @@ import (
 
 type LocalLegSender func(outcomeIndex int, platform string, buyYes bool, px, qty float64) (SendResult, error)
 type LegSender func(outcomeIndex int, buyYes bool, px, qty float64, sideNo uint8) (SendResult, error)
+
+func HasFB(platforms ...string) bool {
+	for _, platform := range platforms {
+		if platform == appcommon.PlatformFB {
+			return true
+		}
+	}
+	return false
+}
+
 type FireWindow func(arbID, strategyType string, triggerUnixMs int64, fn func())
 
 type FireOpportunityResolver func(ctx context.Context, mapKey, arbOppNo, extData string, maxWait time.Duration) uint
@@ -39,6 +50,7 @@ type Ops struct {
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。
 	OrderCountSnapshot func() (placed, max int64)
 	SendOnOutcome      LegSender
+	SendMockOnOutcome  LegSender
 	FlattenOnOutcome   func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
@@ -78,10 +90,17 @@ type Watch struct {
 	ByTicker       map[string]int
 	ByPredict      map[string]int
 	BySxbet        map[string]int
+	OutcomeKeys    map[uint]string
 	Books          *book.Store
 	Ops            Ops
 	bookEventMu    sync.Mutex
+	mockFireMu     sync.Mutex
 }
+
+// TryAcquireMockFire serializes simulated orders without reserving a live map key.
+func (w *Watch) TryAcquireMockFire() bool { return w.mockFireMu.TryLock() }
+
+func (w *Watch) ReleaseMockFire() { w.mockFireMu.Unlock() }
 
 // ApplyBookEvent publishes one feed event, including any derived NO books.
 func (w *Watch) ApplyBookEvent(apply func() bool) bool {
@@ -118,7 +137,11 @@ func (w *Watch) OutcomeGroupKeyAt(outcomeIndex int) string {
 	if outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
 		return ""
 	}
-	return marketmap.OutcomeGroupKeyForWatch(&w.Outcomes[outcomeIndex], w.MapKey)
+	oc := &w.Outcomes[outcomeIndex]
+	if key, ok := w.OutcomeKeys[oc.ID]; ok {
+		return key
+	}
+	return marketmap.OutcomeGroupKeyForWatch(oc, w.MapKey)
 }
 
 func (w *Watch) OutcomeIndex(outcomeID uint) (int, bool) {

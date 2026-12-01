@@ -56,6 +56,10 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	}
 	title := "strategy_entry 跨所下单"
 	mode := "live"
+	if hit.Pick.mockOnly() {
+		title = "strategy_entry FB 模拟成交"
+		mode = "fb_mock"
+	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, []notification.FieldPair{
 		{Key: "mode", Value: mode},
 		{Key: "map_key", Value: mapKey},

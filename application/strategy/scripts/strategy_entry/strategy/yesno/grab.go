@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 )
@@ -84,6 +85,26 @@ func (r *Runner) grabOne(outcomeID uint, platform string, start time.Time) {
 	r.kickDetect()
 }
 
+// OnFBQuotes scans every updated outcome in an HTTP batch. A single pending WS
+// event would coalesce updates to different selection IDs in the same batch.
+func (r *Runner) OnFBQuotes(outcomeIDs []uint, observed time.Time) {
+	if !r.orderMu.TryLock() {
+		return
+	}
+	defer func() {
+		r.orderMu.Unlock()
+		if r.pending.Load() != nil {
+			go r.kickDetect()
+		}
+	}()
+	for _, id := range outcomeIDs {
+		if r.w.Context().Err() != nil {
+			return
+		}
+		r.grabOneLocked(id, appcommon.PlatformFB, observed)
+	}
+}
+
 func (r *Runner) noteDetectLatency(platform string, start, computeStart time.Time) {
 	if r == nil || r.w == nil || r.w.Ops.RecordDetectLatency == nil {
 		return
@@ -141,12 +162,17 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 
 	// 选一份可下单的最优（成本最低、份额检查通过、账号可用、Predict 费后份额盖得住内存簿）
 	var tradePick FilledPick
-	var tradeOK bool
+	var tradeOK, tradeMock bool
+	r.recent.Prune(all[0].At)
 	for _, fp := range all {
-		if !fp.SizeCheckOK {
+		mock := fp.mockOnly()
+		if !fp.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
 			continue
 		}
-		if !r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform) {
+		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockPairKey(fp)].IsZero()) {
+			continue
+		}
+		if !mock && (!r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform)) {
 			continue
 		}
 		if yesOK, _, _ := fp.Yes.PredictFeeSharesFitBook(fp.YesBuyYes, fp.Qty); !yesOK {
@@ -155,8 +181,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		if noOK, _, _ := fp.No.PredictFeeSharesFitBook(fp.NoBuyYes, fp.Qty); !noOK {
 			continue
 		}
-		if !tradeOK || fp.Per < tradePick.Per {
-			tradePick, tradeOK = fp, true
+		if !tradeOK || (tradeMock && !mock) || (tradeMock == mock && fp.Per < tradePick.Per) {
+			tradePick, tradeOK, tradeMock = fp, true, mock
 		}
 	}
 
@@ -172,15 +198,19 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && !openBlocked {
-		if TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
-			if !TryConsumeOrderSlot(&r.w.Ops) {
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 				ReleaseMapKeyFire(&r.w.Ops, mapKey)
 				orderCapHit = true
 			} else {
 				arbID = newArbID()
 				fireStart = time.Now()
+				sender := r.w.Ops.SendOnOutcome
+				if tradeMock {
+					sender = r.w.Ops.SendMockOnOutcome
+				}
 				fireFn := func() {
-					yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+					yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r: r, send: sender}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}
@@ -196,7 +226,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				}
 				fireEnd = time.Now()
 				r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
-				if r.w.Ops.NoteOpenOrdersWritten != nil {
+				if tradeMock {
+					r.recent[fbMockPairKey(tradePick)] = tradePick.At
+					r.w.ReleaseMockFire()
+				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
 					r.w.Ops.NoteOpenOrdersWritten(mapKey)
 				}
 				ordered = true
@@ -208,8 +241,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	yesFill, noFill := yesRes.Fill, noRes.Fill
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
 
-	r.recent.Prune(all[0].At)
 	for _, fp := range all {
+		if watchgroup.HasFB(platform) && !fp.mockOnly() {
+			continue
+		}
 		isTradeLeg := ordered && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
 			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes
 
@@ -231,11 +266,18 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			trace := fireTraceMap(arbID, platform, start, computeStart, fireStart, fireEnd,
 				[]string{tradePick.Yes.Platform, tradePick.No.Platform}, r.w.Ops.BookAgeMs,
 				yesRes, noRes, yesErr, noErr)
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, trace, map[string]any{
+			execution := map[string]any{
 				"ordered": true, "order_qty": fp.Qty, "fill_yes": yesFill, "fill_no": noFill,
 				"order_count": placedN, "max_order_count": maxN,
-			})
-			SaveGrabHitAsync(persist, mapKey, hit)
+			}
+			orderPersist := persist
+			if tradeMock {
+				execution["execution_mode"] = "fb_mock"
+				orderPersist.SimOrders = true
+				orderPersist.OnOrdersWritten = nil
+			}
+			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, trace, execution)
+			SaveGrabHitAsync(orderPersist, mapKey, hit)
 			go NotifyGrab(ctx, mapKey, hit)
 			continue
 		}
@@ -244,7 +286,11 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		switch {
 		case !fp.SizeCheckOK:
 			reason = "size_check_failed"
-		case !r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform):
+		case fp.mockOnly() && r.w.Ops.SendMockOnOutcome == nil:
+			reason = "mock_execution_unavailable"
+		case fp.mockOnly() && !r.recent[fbMockPairKey(fp)].IsZero():
+			reason = "mock_repeat"
+		case !fp.mockOnly() && (!r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform)):
 			reason = "account_unavailable"
 		case !yesFit || !noFit:
 			reason = "predict_fee_shares_gt_book"
@@ -278,6 +324,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 }
 
 type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }
+
+func fbMockPairKey(p FilledPick) watchgroup.HitKey {
+	return watchgroup.HitKey{Kind: "fb_mock_" + strategyTypeYesNo, Indices: [3]int{p.Yes.Index, p.No.Index}}
+}
 
 func (r *Runner) mustSnap(fp FilledPick) snapPair {
 	a, b := r.snapPickLegs(fp)

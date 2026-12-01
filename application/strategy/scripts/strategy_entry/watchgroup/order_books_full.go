@@ -11,6 +11,7 @@ import (
 type bookSlice struct {
 	BookKey string       `json:"book_key"`
 	Role    string       `json:"role"`
+	MinQty  float64      `json:"min_payout_qty,omitempty"`
 	Bids    []book.Level `json:"bids,omitempty"`
 	Asks    []book.Level `json:"asks,omitempty"`
 }
@@ -102,6 +103,8 @@ type LegQuote struct {
 	book                        book.Book
 }
 
+func (q LegQuote) MinSize() float64 { return q.book.MinSize }
+
 func (q LegQuote) Top() (price, size float64, ok bool) {
 	if !q.book.Live || len(q.book.Asks) == 0 {
 		return 0, 0, false
@@ -117,11 +120,15 @@ func (q LegQuote) Persist(cost, qty, feeRate float64) LegPersistSnap {
 	if !ok {
 		return LegPersistSnap{}
 	}
+	minQty := 0.0
+	if q.platform == appcommon.PlatformFB {
+		minQty = q.book.MinSize
+	}
 	return LegPersistSnap{
 		TopAsk: px, TopSz: size, OK: true,
 		OrderBooks: prettyJSON(fullOutcomeBooks{
 			Platform: q.platform, PlatformMarketOutcomeID: q.market,
-			Books:        []bookSlice{{BookKey: q.key, Role: q.role, Bids: q.book.Bids, Asks: q.book.Asks}},
+			Books:        []bookSlice{{BookKey: q.key, Role: q.role, MinQty: minQty, Bids: q.book.Bids, Asks: q.book.Asks}},
 			QuoteVersion: 2, QuoteAtMs: q.book.ExchangeTS.UnixMilli(),
 			NetCost: cost, NetQty: qty, FeeRate: &feeRate,
 		}),
@@ -158,6 +165,11 @@ func (w *Watch) readQuote(get func(string, string) (book.Book, bool), index int,
 		if !buyYes {
 			q.key, q.role = strings.TrimSpace(oc.NoTokenID), "NO_TOKEN"
 		}
+	case appcommon.PlatformFB:
+		if !buyYes {
+			return q
+		}
+		q.key, q.role = q.market, "FB_HTTP_QUOTE"
 	case appcommon.PlatformPredict, appcommon.PlatformKalshi, appcommon.PlatformSxbet:
 		q.key, q.role = q.market, "YES_BOOK"
 		if !buyYes {

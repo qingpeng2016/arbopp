@@ -15,6 +15,7 @@ type OrderSizeCheckInput struct {
 	Platforms []string
 	BestAsks  []float64
 	AskSizes  []float64
+	LegMinQty []float64
 	MinAmount float64
 	MaxAmount float64
 }
@@ -59,12 +60,11 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		if i < len(in.AskSizes) {
 			sz = in.AskSizes[i]
 		}
-		legs = append(legs, map[string]any{
-			"platform": plat,
-			"best_ask": ask,
-			"ask_size": sz,
-			"limit_px": ask,
-		})
+		leg := map[string]any{"platform": plat, "best_ask": ask, "ask_size": sz, "limit_px": ask}
+		if i < len(in.LegMinQty) && in.LegMinQty[i] > 0 {
+			leg["min_payout_qty"] = in.LegMinQty[i]
+		}
+		legs = append(legs, leg)
 	}
 	base := map[string]any{
 		"check":      "order_size",
@@ -134,6 +134,13 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		rule = "cap_at_max_qty"
 	}
 	extra["order_qty"] = qty
+	for i, lower := range in.LegMinQty {
+		if qty+1e-12 < lower {
+			extra["leg_index"] = i
+			extra["leg_min_payout_qty"] = lower
+			return fail("below_platform_min_payout_qty", extra)
+		}
+	}
 	extra["qty_rule"] = rule
 	extra["ok"] = true
 

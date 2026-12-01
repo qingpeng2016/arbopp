@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 // Pick 跨平台两两套利候选。
@@ -26,6 +27,8 @@ type FilledPick struct {
 	SizeCheck           OrderSizeCheckResult // 下单前份额检查快照
 	SizeCheckOK         bool
 }
+
+func (p FilledPick) mockOnly() bool { return watchgroup.HasFB(p.Yes.Platform, p.No.Platform) }
 
 func (r *Runner) bestFilledPick(group OutcomeGroup) (FilledPick, bool) {
 	_, best, ok := r.AllFilledPicks(group, r.limits())
@@ -76,12 +79,17 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				continue
 			}
 			// 成本门槛通过即记入候选；份额是否可下由 CheckOrderSize 判定。
-			chk := CheckOrderSize(OrderSizeCheckInput{
+			sizeInput := OrderSizeCheckInput{
 				Platforms: []string{yes.Platform, no.Platform},
 				BestAsks:  []float64{yesAsk, noAsk},
 				AskSizes:  []float64{yesTopSz, noTopSz},
 				MinAmount: lim.MinAmount, MaxAmount: lim.MaxAmount,
-			})
+			}
+			if watchgroup.HasFB(yes.Platform, no.Platform) {
+				sizeInput.AskSizes = []float64{yesSize, noSize}
+				sizeInput.LegMinQty = []float64{yes.MockMinQty(true), no.MockMinQty(false)}
+			}
+			chk := CheckOrderSize(sizeInput)
 			qty := chk.Qty
 			if !chk.OK {
 				qty = math.Min(yesTopSz, noTopSz)

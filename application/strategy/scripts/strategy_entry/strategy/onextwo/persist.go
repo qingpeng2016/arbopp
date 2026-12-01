@@ -64,6 +64,10 @@ func (r *Runner) persistDeps() persistDeps {
 func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	title := "strategy_entry 跨所下单"
 	mode := "live"
+	if hit.Pick.mockOnly() {
+		title = "strategy_entry FB 模拟成交"
+		mode = "fb_mock"
+	}
 	pick := hit.Pick
 	tripleSide := "NO"
 	if pick.BuyYes {

@@ -85,26 +85,24 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	openBlocked := yesno.HasBlockingOpenOrders(&r.w.Ops, mapKey)
 
 	var tradePick TriplePick
-	var tradeOK bool
+	var tradeOK, tradeMock bool
+	r.recent.Prune(all[0].At)
 	for _, p := range all {
-		if !p.SizeCheckOK {
+		mock := p.mockOnly()
+		if !p.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
 			continue
 		}
-		okTrade := true
-		for i := range p.Legs {
-			if !r.canTrade(p.Legs[i].Platform) {
-				okTrade = false
-				break
-			}
+		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockTripleKey(p)].IsZero()) {
+			continue
 		}
-		if !okTrade {
+		if !mock && (!r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform)) {
 			continue
 		}
 		if !predictTripleBookOK(p) {
 			continue
 		}
-		if !tradeOK || p.Per < tradePick.Per {
-			tradePick, tradeOK = p, true
+		if !tradeOK || (tradeMock && !mock) || (tradeMock == mock && p.Per < tradePick.Per) {
+			tradePick, tradeOK, tradeMock = p, true, mock
 		}
 	}
 
@@ -120,8 +118,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && !openBlocked {
-		if yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
-			if !yesno.TryConsumeOrderSlot(&r.w.Ops) {
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
 				orderCapHit = true
 			} else {
@@ -131,8 +129,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				if !tradePick.BuyYes {
 					strategyType = StrategyTypeNoTriple
 				}
+				sender := r.w.Ops.SendOnOutcome
+				if tradeMock {
+					sender = r.w.Ops.SendMockOnOutcome
+				}
 				fireFn := func() {
-					fills, fillErrs, sends = fireTriple(r, tradePick)
+					fills, fillErrs, sends = fireTriple(sender, tradePick)
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}
@@ -150,7 +152,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				r.noteFireLatency([]string{
 					tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
 				}, fireStart)
-				if r.w.Ops.NoteOpenOrdersWritten != nil {
+				if tradeMock {
+					r.recent[fbMockTripleKey(tradePick)] = tradePick.At
+					r.w.ReleaseMockFire()
+				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
 					r.w.Ops.NoteOpenOrdersWritten(mapKey)
 				}
 				ordered = true
@@ -161,8 +166,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
-	r.recent.Prune(all[0].At)
 	for _, p := range all {
+		if watchgroup.HasFB(platform) && !p.mockOnly() {
+			continue
+		}
 		isTrade := ordered && sameTriple(p, tradePick)
 		predOK, predSnap := predictTripleBookDetail(p)
 		if isTrade {
@@ -172,11 +179,18 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
 			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)
-			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, trace, map[string]any{
+			execution := map[string]any{
 				"ordered": true, "order_qty": p.Qty, "fills": fills,
 				"order_count": placedN, "max_order_count": maxN,
-			})
-			SaveGrabHitAsync(deps, mapKey, hit)
+			}
+			orderDeps := deps
+			if tradeMock {
+				execution["execution_mode"] = "fb_mock"
+				orderDeps.simOrders = true
+				orderDeps.onOrdersWritten = nil
+			}
+			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, trace, execution)
+			SaveGrabHitAsync(orderDeps, mapKey, hit)
 			go NotifyGrab(ctx, mapKey, hit)
 			continue
 		}
@@ -185,7 +199,11 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		switch {
 		case !p.SizeCheckOK:
 			reason = "size_check_failed"
-		case !r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform):
+		case p.mockOnly() && r.w.Ops.SendMockOnOutcome == nil:
+			reason = "mock_execution_unavailable"
+		case p.mockOnly() && !r.recent[fbMockTripleKey(p)].IsZero():
+			reason = "mock_repeat"
+		case !p.mockOnly() && (!r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform)):
 			reason = "account_unavailable"
 		case !predOK:
 			reason = "predict_fee_shares_gt_book"
@@ -213,6 +231,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		})
 		SaveGrabHitAsync(deps, mapKey, hit)
 	}
+}
+
+func fbMockTripleKey(p TriplePick) watchgroup.HitKey {
+	return watchgroup.HitKey{Kind: "fb_mock_" + p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index}}
 }
 
 func sameTriple(a, b TriplePick) bool {
@@ -248,17 +270,17 @@ func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 	return ok, snap
 }
 
-func fireTriple(r *Runner, pick TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
+func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
 	var wg sync.WaitGroup
 	wg.Add(3)
 	for i := 0; i < 3; i++ {
 		i := i
 		go func() {
 			defer wg.Done()
-			if r.w.Ops.SendOnOutcome == nil {
+			if send == nil {
 				return
 			}
-			res, err := r.w.Ops.SendOnOutcome(pick.Legs[i].Index, pick.BuyYes, pick.Prices[i], pick.Qty, uint8(i+1))
+			res, err := send(pick.Legs[i].Index, pick.BuyYes, pick.Prices[i], pick.Qty, uint8(i+1))
 			sends[i], fills[i], errs[i] = res, res.Fill, err
 		}()
 	}

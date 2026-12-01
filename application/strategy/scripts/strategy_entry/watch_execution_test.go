@@ -13,7 +13,7 @@ func TestWatchBindsExecutionFromStartupNode(t *testing.T) {
 	for _, node := range []string{"ALL", "PRED"} {
 		t.Run(node, func(t *testing.T) {
 			t.Setenv("RUN_NODE", node)
-			e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 			params := defaultParams()
 			params.SimOrdersEnabled = true
 			e.paramBox.Store(params)

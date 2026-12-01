@@ -17,4 +17,5 @@ type FBRepo interface {
 	GetSession(context.Context) (entity.FBSession, error)
 	ListMatches(context.Context, entity.FBSession, entity.FBListMatchesParams) (entity.FBMatchPage, error)
 	GetMatchDetail(context.Context, entity.FBSession, int64) (entity.FBMatch, error)
+	GetSelectionQuotes(context.Context, entity.FBSession, []entity.FBSelection) ([]entity.FBSelectionQuote, error)
 }

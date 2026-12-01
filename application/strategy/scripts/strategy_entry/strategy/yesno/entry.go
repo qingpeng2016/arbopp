@@ -206,13 +206,16 @@ func deref(s *string) string {
 	return *s
 }
 
-type outcomeSender struct{ r *Runner }
+type outcomeSender struct {
+	r    *Runner
+	send watchgroup.LegSender
+}
 
 func (s outcomeSender) Send(side Side, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
-	if s.r.w.Ops.SendOnOutcome == nil {
+	if s.send == nil {
 		return watchgroup.SendResult{}, nil
 	}
-	return s.r.w.Ops.SendOnOutcome(side.Index, buyYes, px, qty, 0)
+	return s.send(side.Index, buyYes, px, qty, 0)
 }
 
 func (s outcomeSender) Flatten(side Side, boughtYes bool, mine, other float64) {

@@ -42,6 +42,7 @@ type Entry struct {
 	kalshi             httprepo.KalshiRepo
 	predict            httprepo.PredictRepo
 	sxbet              httprepo.SxbetRepo
+	fb                 httprepo.FBRepo
 	distributed        *distributed.Runtime
 
 	mu      sync.Mutex
@@ -98,6 +99,7 @@ func NewEntry(
 	sxbet httprepo.SxbetRepo,
 	nodeCfgRepo persistentrepo.NodeConfigRepo,
 	nodeRouteRepo persistentrepo.NodeRouteRepo,
+	fb httprepo.FBRepo,
 ) *Entry {
 	e := &Entry{
 		marketRepo:         marketRepo,
@@ -116,6 +118,7 @@ func NewEntry(
 		kalshi:             kalshi,
 		predict:            predict,
 		sxbet:              sxbet,
+		fb:                 fb,
 		watches:            map[string]*running{},
 		detectLatYesno:     NewDetectLatency(),
 		detectLatOnextwo:   NewDetectLatency(),
@@ -523,6 +526,19 @@ func (e *Entry) loop(ctx context.Context) {
 	defer e.stopNodeMode()
 	e.flush = persist.Start(e.bookRepo, e.oppRepo)
 	defer e.flush.Stop()
+	defer e.stopWatches()
+	if e.fb != nil {
+		pollCtx, cancelPoll := context.WithCancel(ctx)
+		pollDone := make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			e.pollFB(pollCtx)
+		}()
+		defer func() {
+			cancelPoll()
+			<-pollDone
+		}()
+	}
 	e.reconcile(ctx)
 	tick := time.NewTicker(20 * time.Second)
 	hb := time.NewTicker(2 * time.Minute)
@@ -531,8 +547,6 @@ func (e *Entry) loop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// 等待停止信息
-			e.stopWatches()
 			return
 		case <-tick.C:
 			e.reconcile(ctx)
@@ -813,8 +827,8 @@ func (e *Entry) runWatch(ctx context.Context, rw *running, g group) {
 
 	w := newWatch(ctx, e, g)
 	e.mu.Lock()
-	if cur, ok := e.watches[g.MapKey]; ok {
-		cur.ws = w
+	if e.watches[g.MapKey] == rw {
+		rw.ws = w
 	}
 	e.mu.Unlock()
 

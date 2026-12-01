@@ -52,6 +52,10 @@ func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, c
 
 // LoadVerifiedFixturesNew 供策略和统计使用，取 ACTIVE 平台下已核对的场次。FB 当前只同步欧赔。
 func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo, _ persistentrepo.ConfigStrategyRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
+	return LoadVerifiedFixturesForStrategy(ctx, repo, platformRepo, false)
+}
+
+func LoadVerifiedFixturesForStrategy(ctx context.Context, repo persistentrepo.MarketRepo, platformRepo persistentrepo.PlatformRepo, includeFB bool) (map[uint]persistententity.Market, error) {
 	if repo == nil {
 		return map[uint]persistententity.Market{}, nil
 	}
@@ -67,7 +71,9 @@ func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo
 		"status = ?":       marketActive,
 		"map_verified = ?": 1,
 		"map_key <> ?":     "",
-		"platform <> ?":    string(cryptoPredictionEnum.PlatformFB),
+	}
+	if !includeFB {
+		where["platform <> ?"] = string(cryptoPredictionEnum.PlatformFB)
 	}
 	if len(platIN) > 0 {
 		where["platform IN ?"] = platIN

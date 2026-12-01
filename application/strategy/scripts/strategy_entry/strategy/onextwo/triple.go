@@ -6,20 +6,25 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 // TriplePick 三路 YES 或三路 NO 组合。
 type TriplePick struct {
-	Kind     string // OppKindYesTriple | OppKindNoTriple
-	BuyYes   bool
-	Legs     [3]yesno.ExecSide
-	Prices   [3]float64 // 卖一裸价（不含费，与 leg_*_best_ask 一致）
-	Costs    [3]float64 // 单位净兑付含费成本
-	At       time.Time
+	Kind        string // OppKindYesTriple | OppKindNoTriple
+	BuyYes      bool
+	Legs        [3]yesno.ExecSide
+	Prices      [3]float64 // 卖一裸价（不含费，与 leg_*_best_ask 一致）
+	Costs       [3]float64 // 单位净兑付含费成本
+	At          time.Time
 	LegSizes    [3]float64 // 各腿卖一原始挂单量（arb_qty 取 min）
 	Qty, Per    float64
 	SizeCheck   yesno.OrderSizeCheckResult
 	SizeCheckOK bool
+}
+
+func (p TriplePick) mockOnly() bool {
+	return watchgroup.HasFB(p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform)
 }
 
 func outcomeNormFromGroupKey(groupKey string) string {

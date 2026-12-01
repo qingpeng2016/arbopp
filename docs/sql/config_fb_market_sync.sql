@@ -20,6 +20,8 @@
 --
 -- 新配置可以用 market_api_base_url 存 APP API 基址，extra_config.token_url 存完整取 Token URL。
 -- 改 platform 后重启服务，platform catalog 在启动时读取。
+-- FB 策略通过 HTTP 查询已对齐的足球全场胜平负。含 FB 的组合整组模拟。
+-- 如果渠道要求报价币种，在 platform.extra_config.currency_id 填与策略结算币种对应的 FB 币种 ID。
 -- sport_id=1 为足球。match_types 中 1=滚球、3=今日、4=早盘。
 -- league_aliases 统一已核对联赛的中英文名，同时保留全量足球同步。
 -- items 可选，配置后只同步所列联赛。改完本配置后依次运行 market_sync 和 market_map。

@@ -71,6 +71,7 @@ type watch struct {
 	yesno          *yesno.Runner
 	onextwo        *onextwo.Runner
 	negRisk        []bool
+	fbSelections   []fbWatchSelection
 	wsHealth       *wsHealth
 	wsPersistMu    sync.Mutex
 	wsPersistLast  map[string]time.Time
@@ -96,6 +97,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		ByPredict:      map[string]int{},
 		BySxbet:        map[string]int{},
 		Books:          book.NewStore(),
+		OutcomeKeys:    g.FBOutcomeKeys,
 	}
 	w := &watch{
 		Watch:   wg,
@@ -128,6 +130,9 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			if id := strings.TrimSpace(oc.PlatformMarketOutcomeID); id != "" {
 				w.BySxbet[id] = i
 			}
+		}
+		if selection, ok := fbSelection(oc); ok {
+			w.fbSelections = append(w.fbSelections, fbWatchSelection{id: oc.ID, bookID: oc.PlatformMarketOutcomeID, selection: selection})
 		}
 		w.negRisk[i] = broker.ReadNegRisk(oc.Config)
 	}
@@ -248,8 +253,9 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.bookRepo
 		},
-		BooksJSONForPair: w.booksJSONForOutcomePair,
-		BookRowsForPair:  w.bookRowsForHit,
+		SendMockOnOutcome: w.sendMockLeg,
+		BooksJSONForPair:  w.booksJSONForOutcomePair,
+		BookRowsForPair:   w.bookRowsForHit,
 	}
 	w.bindExecution()
 	w.yesno = yesno.Entry(wg)
@@ -1182,6 +1188,8 @@ func (w *watch) bookRowsForHit(view book.Snapshot, aIndex, bIndex int) []*persis
 			idx, ok = w.ByPredict[bookID]
 		case appcommon.PlatformSxbet:
 			idx, ok = w.BySxbet[bookID]
+		case appcommon.PlatformFB:
+			idx, ok = outcomeIndex, true
 		default:
 			continue
 		}

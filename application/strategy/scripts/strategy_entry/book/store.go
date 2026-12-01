@@ -353,6 +353,20 @@ func (s *Store) ApplySxbetBook(marketHash string, bids, asks []Level, ts time.Ti
 	return true
 }
 
+// ApplyFBQuote records one executable-direction quote and its simulated payout limits.
+func (s *Store) ApplyFBQuote(id string, asks []Level, minQty float64, observedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.ensure(appcommon.PlatformFB, id)
+	if observedAt.Before(b.ExchangeTS) {
+		return
+	}
+	b.Asks = Clone(asks)
+	b.MinSize = minQty
+	b.ExchangeTS = observedAt
+	b.Live = len(asks) > 0
+}
+
 // ApplyPredictBook Predict WS 全量（YES 视角；NO 由 SyncComplementNoFromYes 维护）。
 func (s *Store) ApplyPredictBook(marketID string, bids, asks []Level, ts time.Time) bool {
 	tick := 0.01

@@ -25,10 +25,11 @@ type Client struct {
 	http     *http.Client
 	now      func() time.Time
 
-	sessionMu sync.Mutex
-	session   entity.FBSession
-	tokenRate rateLimitState
-	appRate   rateLimitState
+	sessionMu       sync.Mutex
+	session         entity.FBSession
+	quoteCurrencyID int
+	tokenRate       rateLimitState
+	appRate         rateLimitState
 }
 
 var _ repository.FBRepo = (*Client)(nil)
@@ -126,6 +127,22 @@ func (c *Client) GetMatchDetail(ctx context.Context, session entity.FBSession, i
 		OddsType     int    `json:"oddsType"`
 	}{MatchID: id, LanguageType: "ENG", OddsType: 1}, &match)
 	return match, err
+}
+
+// SetQuoteCurrencyID configures the wallet currency before the client is shared.
+func (c *Client) SetQuoteCurrencyID(id int) { c.quoteCurrencyID = id }
+
+func (c *Client) GetSelectionQuotes(ctx context.Context, session entity.FBSession, selections []entity.FBSelection) ([]entity.FBSelectionQuote, error) {
+	var quotes struct {
+		Selections []entity.FBSelectionQuote `json:"bms"`
+	}
+	err := c.appRequest(ctx, session, "/v1/order/batchBetMatchMarketOfJumpLine", struct {
+		Selections     []entity.FBSelection `json:"betMatchMarketList"`
+		LanguageType   string               `json:"languageType"`
+		IsSelectSeries bool                 `json:"isSelectSeries"`
+		CurrencyID     int                  `json:"currencyId,omitempty"`
+	}{Selections: selections, LanguageType: "ENG", CurrencyID: c.quoteCurrencyID}, &quotes)
+	return quotes.Selections, err
 }
 
 func (c *Client) appRequest(ctx context.Context, session entity.FBSession, path string, args, result any) error {

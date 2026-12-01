@@ -1,9 +1,11 @@
 package strategyentry
 
 import (
+	"errors"
 	"strings"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/standalone"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
@@ -33,13 +35,11 @@ func (w *watch) canTradeLocal(platform string) bool {
 // sendLocalLeg is the shared exchange boundary for ALL and legs owned by this node.
 func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 	oc := &w.Outcomes[outcomeIndex]
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		return watchgroup.SendResult{}, errors.New("FB execution requires a simulated combination")
+	}
 	if w.entry.Params().SimOrdersEnabled {
-		w.recordPreAPI(platform)
-		res := broker.SimulateSend(px, qty)
-		now := time.Now().UnixMilli()
-		res.Timing = watchgroup.LegTiming{PreAPIMS: now, KnownMS: now, ExchangeMS: now}
-		w.mergeSendTiming(platform, res.Timing)
-		return res, nil
+		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
 	}
 	c := w.entry.credsNow()
 	orderQty := qty
@@ -71,6 +71,16 @@ func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px,
 	}
 	w.mergeSendTiming(platform, res.Timing)
 	return res, err
+}
+
+func (w *watch) sendMockLeg(outcomeIndex int, _ bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
+	platform := strings.ToUpper(strings.TrimSpace(w.Outcomes[outcomeIndex].Platform))
+	w.recordPreAPI(platform)
+	res := broker.SimulateSend(px, qty)
+	now := time.Now().UnixMilli()
+	res.Timing = watchgroup.LegTiming{PreAPIMS: now, KnownMS: now, ExchangeMS: now}
+	w.mergeSendTiming(platform, res.Timing)
+	return res, nil
 }
 
 func (w *watch) predictSlippage() broker.PredictSlippage {

@@ -5,12 +5,13 @@ import (
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 type pricedLeg struct {
-	side            yesno.ExecSide
-	cost, size      float64 // size：PayoutQuote 净兑付深度
-	topPx, topSize  float64 // 卖一裸价与原始挂单量
+	side           yesno.ExecSide
+	cost, size     float64 // size：PayoutQuote 净兑付深度
+	topPx, topSize float64 // 卖一裸价与原始挂单量
 }
 
 func (r *Runner) priceGroup(view book.Snapshot, at time.Time, group yesno.OutcomeGroup, buyYes bool) []pricedLeg {
@@ -48,12 +49,17 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 	if cost >= maxCost {
 		return TriplePick{}, false
 	}
-	chk := yesno.CheckOrderSize(yesno.OrderSizeCheckInput{
-		Platforms: []string{legs[0].side.Platform, legs[1].side.Platform, legs[2].side.Platform},
+	sizeInput := yesno.OrderSizeCheckInput{
+		Platforms: []string{a.Platform, b.Platform, c.Platform},
 		BestAsks:  []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
 		AskSizes:  []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
 		MinAmount: lim.MinAmount, MaxAmount: lim.MaxAmount,
-	})
+	}
+	if watchgroup.HasFB(a.Platform, b.Platform, c.Platform) {
+		sizeInput.AskSizes = []float64{legs[0].size, legs[1].size, legs[2].size}
+		sizeInput.LegMinQty = []float64{a.MockMinQty(buyYes), b.MockMinQty(buyYes), c.MockMinQty(buyYes)}
+	}
+	chk := yesno.CheckOrderSize(sizeInput)
 	qty := chk.Qty
 	if !chk.OK {
 		qty = min(legs[0].topSize, legs[1].topSize, legs[2].topSize)

@@ -20,6 +20,22 @@ type FBListMatchesParams struct {
 	OddsType     int    `json:"oddsType"`
 }
 
+type FBSelection struct {
+	MatchID  int64 `json:"matchId"`
+	MarketID int64 `json:"marketId"`
+	Type     int   `json:"type"`
+	OddsType int   `json:"oddsType"`
+}
+
+type FBSelectionQuote struct {
+	MarketID   int64       `json:"mid"`
+	PreviousID int64       `json:"omid"`
+	SaleStatus *int        `json:"ss"`
+	MinStake   json.Number `json:"smin"`
+	MaxStake   json.Number `json:"smax"`
+	Option     *FBOption   `json:"op"`
+}
+
 type FBMatchPage struct {
 	Current   int       `json:"current"`
 	Size      int       `json:"size"`
