@@ -741,10 +741,6 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 		totalState = "异常"
 		allOK = false
 	}
-	fields = append(fields, notification.FieldPair{
-		Key:   "WS 合计",
-		Value: fmt.Sprintf("%d/%d %s", sumOK, sumShould, totalState),
-	})
 	if sumShould != sumOK {
 		allOK = false
 	}
@@ -755,6 +751,11 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	}
 	fields = append(fields, notification.FieldPair{Key: "FB HTTP", Value: fbLine})
 	allOK = allOK && fbOK
+
+	fields = append(fields, notification.FieldPair{
+		Key:   "WS 合计",
+		Value: fmt.Sprintf("%d/%d %s", sumOK, sumShould, totalState),
+	})
 
 	status := "心跳正常"
 	if shouldN == 0 && runningN == 0 {
