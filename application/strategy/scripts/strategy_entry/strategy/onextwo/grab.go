@@ -117,7 +117,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked {
+	if tradeOK && !openBlocked && ctx.Err() == nil {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
 			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)

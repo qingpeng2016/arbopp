@@ -326,6 +326,7 @@ type WatchGroupDeps struct {
 	OutcomeRepo        persistentrepo.MarketOutcomeRepo
 	ConfigStrategyRepo persistentrepo.ConfigStrategyRepo
 	PlatformRepo       persistentrepo.PlatformRepo
+	ThresholdRepo      persistentrepo.ConfigStrategyThresholdRepo
 	IncludeFB          bool
 }
 
@@ -451,15 +452,25 @@ func (e *Entry) loadGroups(ctx context.Context) ([]group, int, error) {
 		OutcomeRepo:        e.outcomeRepo,
 		ConfigStrategyRepo: e.configStrategyRepo,
 		PlatformRepo:       e.platformRepo,
+		ThresholdRepo:      e.thresholdRepo,
 		IncludeFB:          e.fb != nil,
 	}
 	return loadWatchGroups(ctx, d, true)
 }
 
 func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) ([]group, int, error) {
+	filter, err := loadWatchCategoryFilter(ctx, d.ThresholdRepo)
+	if err != nil {
+		return nil, 0, err
+	}
 	fixtures, err := marketmap.LoadVerifiedFixturesForStrategy(ctx, d.MarketRepo, d.PlatformRepo, d.IncludeFB)
 	if err != nil {
 		return nil, 0, err
+	}
+	for id, fixture := range fixtures {
+		if !filter.allows(fixture) {
+			delete(fixtures, id)
+		}
 	}
 	if d.OutcomeRepo == nil || len(fixtures) == 0 {
 		return nil, 0, nil

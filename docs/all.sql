@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS `config_strategy_threshold` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `config_key` varchar(64) NOT NULL,
   `config_value` decimal(20,8) NOT NULL,
+  `config_text` text COMMENT '文本配置值',
   `value_type` varchar(16) NOT NULL DEFAULT 'DECIMAL',
   `description` varchar(500) DEFAULT NULL,
   `status` tinyint NOT NULL DEFAULT 1,
@@ -303,6 +304,10 @@ INSERT INTO `config_strategy_threshold` (`config_key`, `config_value`, `value_ty
   ('stochastic_min_expected_return_pct', 0.10000000, 'DECIMAL', '偶然事件期望收益率'),
   ('stochastic_high_priority_return_pct', 0.20000000, 'DECIMAL', '偶然高优先级')
 ON DUPLICATE KEY UPDATE `config_value` = VALUES(`config_value`);
+
+INSERT INTO `config_strategy_threshold` (`config_key`, `config_value`, `config_text`, `value_type`, `description`, `status`)
+VALUES ('strategy_watch_categories', 0, NULL, 'JSON', '策略监控及下单分类 JSON；大类对应子类数组，空数组放行该大类全部子类', 1)
+ON DUPLICATE KEY UPDATE `description` = VALUES(`description`);
 
 INSERT INTO `config_strategy` (`group_name`, `item_key`, `item_value`, `value_type`, `description`, `sort_no`, `is_enabled`) VALUES
   ('market_sync', 'polymarket_sports', '[{"sport_cn":"足球","sub_category":"Football","items":[{"name":"英超","sport_id":"epl","pair_kalshi_ticker":"KXEPLGAME"},{"name":"欧冠","sport_id":"ucl","pair_kalshi_ticker":"KXUCLGAME"},{"name":"西甲","sport_id":"lal","pair_kalshi_ticker":"KXLALIGAGAME"},{"name":"德甲","sport_id":"bun","pair_kalshi_ticker":"KXBUNDESLIGAGAME"},{"name":"意甲","sport_id":"sea","pair_kalshi_ticker":"KXSERIEAGAME"},{"name":"法甲","sport_id":"fl1"},{"name":"欧联","sport_id":"uel"},{"name":"美职联","sport_id":"mls"},{"name":"国际足球","sport_id":"fif"},{"name":"欧国联","sport_id":"uef"},{"name":"美洲杯","sport_id":"con"},{"name":"非洲杯","sport_id":"caf"},{"name":"金杯赛","sport_id":"cof"},{"name":"巴甲","sport_id":"bra"},{"name":"阿甲","sport_id":"arg"},{"name":"墨超","sport_id":"mex"},{"name":"解放者杯","sport_id":"lib"},{"name":"南美杯","sport_id":"sud"},{"name":"土超","sport_id":"tur"},{"name":"俄超","sport_id":"rus"},{"name":"英格兰足总杯","sport_id":"efa"},{"name":"英格兰联赛杯","sport_id":"efl"},{"name":"荷甲","sport_id":"ere"},{"name":"意大利杯","sport_id":"itc"},{"name":"国王杯","sport_id":"cdr"},{"name":"德国杯","sport_id":"dfb"},{"name":"法国杯","sport_id":"cde"},{"name":"哥伦甲","sport_id":"col"},{"name":"亚冠","sport_id":"afc"},{"name":"大洋洲","sport_id":"ofc"},{"name":"J1","sport_id":"jap"},{"name":"J2","sport_id":"ja2"},{"name":"K联赛","sport_id":"kor"},{"name":"沙特联","sport_id":"spl"},{"name":"中超","sport_id":"chi"},{"name":"澳超","sport_id":"aus"},{"name":"印尼联","sport_id":"idn1"},{"name":"挪超","sport_id":"nor"},{"name":"丹超","sport_id":"den"},{"name":"葡超","sport_id":"por"},{"name":"非洲国家杯","sport_id":"acn"},{"name":"西班牙超级杯","sport_id":"ssc"}]}]', 'json', 'Polymarket 足球联赛 JSON（见 docs/sql/polymarket_sports.json）', 1, 1),

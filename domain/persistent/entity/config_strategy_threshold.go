@@ -6,11 +6,12 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// ConfigStrategyThreshold 扫描阈值（0.95/1.9 等）
+// ConfigStrategyThreshold 策略阈值和扫描配置。
 type ConfigStrategyThreshold struct {
 	ID          uint            `gorm:"primaryKey;column:id;type:bigint unsigned;not null;autoIncrement"`
 	ConfigKey   string          `gorm:"column:config_key;type:varchar(64);not null"`
 	ConfigValue decimal.Decimal `gorm:"column:config_value;type:decimal(20,8);not null"`
+	ConfigText  *string         `gorm:"column:config_text;type:text;default:null"`
 	ValueType   string          `gorm:"column:value_type;type:varchar(16);not null;default:DECIMAL"`
 	Description *string         `gorm:"column:description;type:varchar(500)"`
 	Status      int             `gorm:"column:status;type:tinyint;not null;default:1"`

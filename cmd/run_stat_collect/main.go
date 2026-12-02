@@ -20,6 +20,7 @@ func main() {
 		mysql.NewMarketImpl(db),
 		mysql.NewMarketOutcomeImpl(db),
 		mysql.NewConfigStrategyImpl(db),
+		mysql.NewConfigStrategyThresholdImpl(db),
 		mysql.NewPlatformImpl(db),
 	)
 	c.Run(context.Background())

@@ -42,6 +42,7 @@ type Collect struct {
 	marketRepo         persistentrepo.MarketRepo
 	outcomeRepo        persistentrepo.MarketOutcomeRepo
 	configStrategyRepo persistentrepo.ConfigStrategyRepo
+	thresholdRepo      persistentrepo.ConfigStrategyThresholdRepo
 	platformRepo       persistentrepo.PlatformRepo
 }
 
@@ -51,6 +52,7 @@ func NewCollect(
 	marketRepo persistentrepo.MarketRepo,
 	outcomeRepo persistentrepo.MarketOutcomeRepo,
 	configStrategyRepo persistentrepo.ConfigStrategyRepo,
+	thresholdRepo persistentrepo.ConfigStrategyThresholdRepo,
 	platformRepo persistentrepo.PlatformRepo,
 ) *Collect {
 	return &Collect{
@@ -59,6 +61,7 @@ func NewCollect(
 		marketRepo:         marketRepo,
 		outcomeRepo:        outcomeRepo,
 		configStrategyRepo: configStrategyRepo,
+		thresholdRepo:      thresholdRepo,
 		platformRepo:       platformRepo,
 	}
 }
@@ -284,6 +287,7 @@ func (c *Collect) loadWatchGroupCounts(ctx context.Context) (strategyentry.Watch
 		MarketRepo:         c.marketRepo,
 		OutcomeRepo:        c.outcomeRepo,
 		ConfigStrategyRepo: c.configStrategyRepo,
+		ThresholdRepo:      c.thresholdRepo,
 		PlatformRepo:       c.platformRepo,
 	})
 }
