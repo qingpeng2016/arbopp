@@ -199,25 +199,24 @@ func SendPredict(predict httprepo.PredictRepo, cred PredictCreds, oc *persistent
 	if out.PlatformOrderID == "" {
 		out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
 	}
-	var exchangeMS int64
 	if out.PlatformOrderID != "" {
-		out.Fill, exchangeMS = pollPredictFill(ctx, predict, cred.Account, out.PlatformOrderID, qty)
+		out.Fill = pollPredictFill(ctx, predict, cred.Account, out.PlatformOrderID, qty)
 	}
-	known := time.Now().UnixMilli()
-	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: exchangeMS}
+	// REST 查单没有交易所终态时间，KnownMS 是本机获知时间。
+	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: time.Now().UnixMilli()}
 	return out, nil
 }
 
 // pollPredictFill 下单后短轮询查单：FILLED/有 amountFilled 即返回；CANCELLED 等终态停。
-func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc httpentity.PredictAccount, orderHash string, qty float64) (fill float64, exchangeMS int64) {
+func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc httpentity.PredictAccount, orderHash string, qty float64) (fill float64) {
 	if predict == nil || strings.TrimSpace(orderHash) == "" {
-		return 0, 0
+		return 0
 	}
 	for i := 0; i < 6; i++ {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
-				return fill, exchangeMS
+				return fill
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
@@ -230,27 +229,18 @@ func pollPredictFill(ctx context.Context, predict httprepo.PredictRepo, acc http
 			if qty > 0 && fill > qty {
 				fill = qty
 			}
-			if exchangeMS == 0 {
-				exchangeMS = time.Now().UnixMilli()
-			}
 		}
 		st := strings.ToUpper(strings.TrimSpace(d.Status))
 		switch st {
 		case "FILLED":
 			if fill > 0 {
-				if exchangeMS == 0 {
-					exchangeMS = time.Now().UnixMilli()
-				}
-				return fill, exchangeMS
+				return fill
 			}
 		case "CANCELLED", "CANCELED", "EXPIRED", "INVALIDATED":
-			if exchangeMS == 0 {
-				exchangeMS = time.Now().UnixMilli()
-			}
-			return fill, exchangeMS
+			return fill
 		}
 	}
-	return fill, exchangeMS
+	return fill
 }
 
 func orderIDFromErrMsg(msg string) string {

@@ -539,7 +539,9 @@ func (e *Entry) loop(ctx context.Context) {
 			<-pollDone
 		}()
 	}
-	e.reconcile(ctx)
+	var wallet predictWalletWatch
+	defer wallet.stop()
+	e.reconcile(ctx, &wallet)
 	tick := time.NewTicker(20 * time.Second)
 	hb := time.NewTicker(2 * time.Minute)
 	defer tick.Stop()
@@ -549,7 +551,7 @@ func (e *Entry) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			e.reconcile(ctx)
+			e.reconcile(ctx, &wallet)
 		case <-hb.C:
 			e.notifyWSHeartbeat(ctx)
 		}
@@ -557,7 +559,7 @@ func (e *Entry) loop(ctx context.Context) {
 }
 
 // reconcile 刷新阈值和账号。场次没变就接着盯，变了就换掉那一组。
-func (e *Entry) reconcile(ctx context.Context) {
+func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -565,6 +567,7 @@ func (e *Entry) reconcile(ctx context.Context) {
 	e.paramBox.Store(params)
 	e.wsStaggerBox.Store(e.loadWsStagger(ctx))
 	e.refreshCreds(ctx)
+	e.refreshPredictWallet(ctx, wallet, params.SimOrdersEnabled)
 	e.refreshOpenOrderKeys(ctx)
 
 	// 取比赛信息（同一个比赛多平台分为一组）

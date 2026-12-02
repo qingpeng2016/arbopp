@@ -77,7 +77,7 @@ func (c *Client) ensureJWT(ctx context.Context, acc entity.PredictAccount) (stri
 		Error   string `json:"error"`
 		Message string `json:"message"`
 	}
-	if err := c.doPOSTWithKey(ctx, apiKey, "/auth", body, "", &authResp); err != nil {
+	if err := c.doPOSTWithKey(ctx, apiKey, "/auth", body, "", &authResp, nil); err != nil {
 		return "", err
 	}
 	if !authResp.Success || strings.TrimSpace(authResp.Data.Token) == "" {

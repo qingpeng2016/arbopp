@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ordertimelist"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
@@ -65,7 +66,7 @@ func (r *Runtime) HandleHedge(cmd noderelay.HedgeCmd, mapKey string, outcomes []
 	if res.Timing.ExchangeMS > 0 {
 		ex := res.Timing.ExchangeMS
 		exPtr = &ex
-	} else if res.Timing.KnownMS > 0 {
+	} else if res.Timing.KnownMS > 0 && platform != appcommon.PlatformPredict {
 		ex := res.Timing.KnownMS
 		exPtr = &ex
 	}

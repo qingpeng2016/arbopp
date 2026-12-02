@@ -129,7 +129,7 @@ type PredictCreateOrderData struct {
 	PricePerShare  string             `json:"pricePerShare"`
 	Strategy       string             `json:"strategy"`
 	SlippageBps    string             `json:"slippageBps,omitempty"`
-	IsMinAmountOut bool               `json:"isMinAmountOut,omitempty"`
+	IsMinAmountOut bool               `json:"isMinAmountOut"`
 }
 
 // PredictCreateOrderResponse POST /orders 响应。

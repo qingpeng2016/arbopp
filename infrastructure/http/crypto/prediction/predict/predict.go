@@ -8,10 +8,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -116,7 +118,14 @@ func (c *Client) doGETAuth(ctx context.Context, apiKey, bearer, path string, que
 	return nil
 }
 
-func (c *Client) doPOSTWithKey(ctx context.Context, apiKey, path string, body any, bearer string, out any) error {
+type postTiming struct {
+	startedMS  int64
+	writtenMS  atomic.Int64
+	receivedMS int64
+	status     int
+}
+
+func (c *Client) doPOSTWithKey(ctx context.Context, apiKey, path string, body any, bearer string, out any, timing *postTiming) error {
 	if c == nil {
 		return fmt.Errorf("predict client is nil")
 	}
@@ -141,9 +150,22 @@ func (c *Client) doPOSTWithKey(ctx context.Context, apiKey, path string, body an
 	if bearer := strings.TrimSpace(bearer); bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
+	if timing != nil {
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				timing.writtenMS.Store(time.Now().UnixMilli())
+			}
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+		timing.startedMS = time.Now().UnixMilli()
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
+	}
+	if timing != nil {
+		timing.receivedMS = time.Now().UnixMilli()
+		timing.status = resp.StatusCode
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))

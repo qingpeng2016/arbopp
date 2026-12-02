@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	"go.uber.org/zap"
+
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 )
@@ -125,7 +128,27 @@ func (c *Client) PlaceMarketOrder(ctx context.Context, acc httpentity.PredictAcc
 		apiKey = strings.TrimSpace(c.apiKey)
 	}
 	var resp httpentity.PredictCreateOrderResponse
-	if err := c.doPOSTWithKey(ctx, apiKey, "/orders", body, jwt, &resp); err != nil {
+	var timing postTiming
+	err = c.doPOSTWithKey(ctx, apiKey, "/orders", body, jwt, &resp, &timing)
+	if log := logger.GetLogger(); log != nil {
+		log.Info("predict-order-post",
+			zap.String("order_hash", strings.ToLower(order.Hash)),
+			zap.String("order_id", resp.Data.OrderID),
+			zap.String("market_id", marketID),
+			zap.Bool("buy_yes", req.BuyYes),
+			zap.Bool("sell", req.Sell),
+			zap.Float64("price_per_share", req.PriceLimit),
+			zap.Float64("qty", req.Quantity),
+			zap.Int64("slippage_bps", amounts.slippageBps),
+			zap.Bool("is_min_amount_out", amounts.isMinAmountOut),
+			zap.Int64("post_start_ms", timing.startedMS),
+			zap.Int64("post_written_ms", timing.writtenMS.Load()),
+			zap.Int64("http_response_ms", timing.receivedMS),
+			zap.Int("http_status", timing.status),
+			zap.Bool("accepted", err == nil && resp.Success),
+		)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if !resp.Success {
