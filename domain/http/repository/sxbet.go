@@ -36,6 +36,8 @@ type SxbetRepo interface {
 	GetSports(ctx context.Context) ([]entity.SxbetSport, error)
 	GetRealtimeToken(ctx context.Context) (string, error)
 	GetOrderbookSnapshot(ctx context.Context, marketHash string) (*entity.SxbetOrderbookV3, error)
+	// GetBestOdds 批量查询两边最优挂单，每批最多 100 个 marketHash。
+	GetBestOdds(ctx context.Context, marketHashes []string) ([]entity.SxbetBestOdds, error)
 	GetMetadataObv3(ctx context.Context) (*entity.SxbetMetadataObv3, error)
 	// PlaceIOCOrder LIMIT+IOC（当场能成交多少是多少），waitForOutcome 取成交量。
 	PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq) (*SxbetPlaceOrderResult, error)

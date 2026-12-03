@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 )
@@ -55,11 +56,16 @@ type PredictOrderFill struct {
 	AvgPrice     float64 // 签名金额推算均价（买=maker/taker）；0=未知
 }
 
+// ErrPredictQuotesDeferred marks a quote poll skipped locally to preserve API quota.
+var ErrPredictQuotesDeferred = errors.New("predict quotes deferred for rate limit")
+
 // PredictRepo Predict.fun REST（x-api-key）。
 type PredictRepo interface {
 	GetCategories(ctx context.Context, params PredictListCategoriesParams) (*entity.PredictGetCategoriesResponse, error)
 	// GetOrderbooks 批量订单簿，单次最多 100 个 market id；无盘口的市场不会出现在结果里。
 	GetOrderbooks(ctx context.Context, marketIDs []string) ([]entity.PredictOrderbook, error)
+	// GetQuotes 批量查询买一、卖一，遵循交易请求额度。
+	GetQuotes(ctx context.Context, marketIDs []string) ([]entity.PredictMarketQuote, error)
 	GetMarket(ctx context.Context, marketID string) (*entity.PredictMarket, error)
 	PlaceMarketOrder(ctx context.Context, acc entity.PredictAccount, req PredictMarketOrderReq) (*PredictPlaceOrderResult, error)
 	GetOrderByHash(ctx context.Context, acc entity.PredictAccount, orderHash string) (*PredictOrderFill, error)

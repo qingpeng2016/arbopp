@@ -41,12 +41,14 @@ func newPooledTransport() *http.Transport {
 
 // Client Predict.fun REST。
 type Client struct {
-	baseURL     string
-	apiKey      string
-	httpClient  *http.Client
-	jwtMu       sync.Mutex
-	jwtByKey    map[string]jwtSlot
-	marketCache sync.Map // marketID -> *entity.PredictMarket
+	baseURL       string
+	apiKey        string
+	httpClient    *http.Client
+	jwtMu         sync.Mutex
+	jwtByKey      map[string]jwtSlot
+	marketCache   sync.Map // marketID -> *entity.PredictMarket
+	quoteMu       sync.Mutex
+	nextQuotePoll time.Time
 }
 
 var _ repo.PredictRepo = (*Client)(nil)
@@ -77,6 +79,10 @@ func (c *Client) doGETWithKey(ctx context.Context, apiKey, path string, query ur
 }
 
 func (c *Client) doGETAuth(ctx context.Context, apiKey, bearer, path string, query url.Values, out any) error {
+	return c.doGETAuthResponse(ctx, apiKey, bearer, path, query, out, nil)
+}
+
+func (c *Client) doGETAuthResponse(ctx context.Context, apiKey, bearer, path string, query url.Values, out any, onResponse func(*http.Response)) error {
 	if c == nil {
 		return fmt.Errorf("predict client is nil")
 	}
@@ -105,6 +111,9 @@ func (c *Client) doGETAuth(ctx context.Context, apiKey, bearer, path string, que
 		return err
 	}
 	defer resp.Body.Close()
+	if onResponse != nil {
+		onResponse(resp)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return err

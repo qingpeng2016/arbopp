@@ -94,6 +94,18 @@ type PredictOrderbook struct {
 	Bids              [][]float64 `json:"bids"`
 }
 
+// PredictMarketQuote GET /v1/markets/quotes 的 YES 视角最优价量。
+type PredictMarketQuote struct {
+	MarketID int64              `json:"marketId"`
+	BestBid  *PredictQuoteLevel `json:"bestBid"`
+	BestAsk  *PredictQuoteLevel `json:"bestAsk"`
+}
+
+type PredictQuoteLevel struct {
+	Price float64 `json:"price"`
+	Size float64 `json:"size"`
+}
+
 // PredictGetOrderbooksResponse GET /v1/markets/orderbooks。
 type PredictGetOrderbooksResponse struct {
 	PredictEnvelope

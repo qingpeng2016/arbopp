@@ -8,22 +8,20 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
-	predictws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/predict"
 	sxbetws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/sxbet"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	"go.uber.org/zap"
 )
 
 const (
 	httpBookPollInterval = 500 * time.Millisecond
 	httpBookPollTimeout  = 1500 * time.Millisecond
-	httpSxbetConcurrency = 8
 )
 
 type httpBookSource struct {
@@ -140,7 +138,8 @@ func (e *Entry) refreshHTTPBooks(ctx context.Context, lastWarn map[string]time.T
 	for range sources {
 		res := <-results
 		source := res.source
-		if res.err != nil && e.httpFeed.Load() && time.Since(lastWarn[source.platform]) > 30*time.Second {
+		deferred := errors.Is(res.err, httprepo.ErrPredictQuotesDeferred)
+		if res.err != nil && !deferred && e.httpFeed.Load() && time.Since(lastWarn[source.platform]) > 30*time.Second {
 			lastWarn[source.platform] = time.Now()
 			if log := logger.GetLogger(); log != nil {
 				log.Warn("strategy_entry-http-books-failed", zap.String("platform", source.platform), zap.Error(res.err))
@@ -149,13 +148,19 @@ func (e *Entry) refreshHTTPBooks(ctx context.Context, lastWarn map[string]time.T
 		for w, ids := range source.targets {
 			events := make([]event, 0, len(ids))
 			for _, id := range ids {
-				if ev, ok := res.books[id]; ok {
+				key := id
+				if source.platform == appcommon.PlatformSxbet {
+					key = strings.ToLower(id)
+				}
+				if ev, ok := res.books[key]; ok {
 					ev.Platform, ev.Kind, ev.ID = source.platform, source.kind, id
 					events = append(events, ev)
 				}
 			}
 			round := rounds[w]
-			round.books[source.platform] = events
+			if !deferred {
+				round.books[source.platform] = events
+			}
 			round.pending--
 			if round.pending == 0 {
 				w.finishHTTPBookRound(round.books, start)
@@ -240,19 +245,14 @@ func (e *Entry) fetchHTTPBooks(ctx context.Context, platform string, ids []strin
 		if e.predict == nil {
 			break
 		}
-		for chunk := range slices.Chunk(ids, 100) {
-			observed := time.Now()
-			rows, err := e.predict.GetOrderbooks(ctx, chunk)
-			if err != nil {
-				return out, err
-			}
-			for _, row := range rows {
-				out[strconv.FormatInt(row.MarketID, 10)] = event{
-					Bids: predictws.LevelsFrom(row.Bids), Asks: predictws.LevelsFrom(row.Asks), TS: observed,
-				}
+		observed := time.Now()
+		rows, err := e.predict.GetQuotes(ctx, ids)
+		for _, row := range rows {
+			out[strconv.FormatInt(row.MarketID, 10)] = event{
+				Bids: predictHTTPLevels(row.BestBid), Asks: predictHTTPLevels(row.BestAsk), TS: observed,
 			}
 		}
-		return out, nil
+		return out, err
 	case appcommon.PlatformKalshi:
 		if e.kalshi == nil {
 			break
@@ -279,43 +279,38 @@ func (e *Entry) fetchHTTPBooks(ctx context.Context, platform string, ids []strin
 }
 
 func (e *Entry) fetchSxbetHTTPBooks(ctx context.Context, ids []string) (map[string]event, error) {
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	var firstErr error
-	semaphore := make(chan struct{}, httpSxbetConcurrency)
 	out := make(map[string]event, len(ids))
-send:
-	for _, id := range ids {
-		select {
-		case <-ctx.Done():
-			break send
-		case semaphore <- struct{}{}:
+	for chunk := range slices.Chunk(ids, 100) {
+		observed := time.Now()
+		rows, err := e.sxbet.GetBestOdds(ctx, chunk)
+		if err != nil {
+			return out, err
 		}
-		wg.Go(func() {
-			defer func() { <-semaphore }()
-			observed := time.Now()
-			snapshot, err := e.sxbet.GetOrderbookSnapshot(ctx, id)
-			if msg, ok := sxbetws.MessageFromSnapshot(0, snapshot); err == nil && ok && strings.EqualFold(msg.ID, id) {
-				mu.Lock()
-				out[id] = event{Bids: msg.Bids, Asks: msg.Asks, NotAsks: msg.NotAsks, TS: observed}
-				mu.Unlock()
-			} else {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					if firstErr == nil {
-						firstErr = errors.New("SXBET 盘口响应为空或市场不符")
-					}
-				}
-				mu.Unlock()
+		for _, row := range rows {
+			hash := strings.ToLower(strings.TrimSpace(row.MarketHash))
+			if hash == "" {
+				continue
 			}
-		})
+			one, two := sxbetHTTPLevels(row.OutcomeOne), sxbetHTTPLevels(row.OutcomeTwo)
+			bids, asks := sxbetws.LevelsToYesBook(one, two)
+			out[hash] = event{Bids: bids, Asks: asks, NotAsks: sxbetws.LevelsToNotAsks(one), TS: observed}
+		}
 	}
-	wg.Wait()
-	if firstErr == nil {
-		firstErr = ctx.Err()
+	return out, nil
+}
+
+func sxbetHTTPLevels(level *httpentity.SxbetBookLevel) []httpentity.SxbetBookLevel {
+	if level == nil {
+		return nil
 	}
-	return out, firstErr
+	return []httpentity.SxbetBookLevel{*level}
+}
+
+func predictHTTPLevels(level *httpentity.PredictQuoteLevel) []book.Level {
+	if level == nil {
+		return nil
+	}
+	return []book.Level{{Price: level.Price, Size: level.Size}}
 }
 
 func polyHTTPLevels(rows []httpentity.OrderBookEntry) []book.Level {

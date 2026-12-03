@@ -3,6 +3,8 @@ package strategyentry
 import (
 	"context"
 	"errors"
+	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -61,14 +63,22 @@ func (c *httpFeedPoly) BatchGetOrderBooks(_ context.Context, req httpentity.Batc
 
 type httpFeedPredict struct {
 	httprepo.PredictRepo
+	err error
 }
 
-func (httpFeedPredict) GetOrderbooks(context.Context, []string) ([]httpentity.PredictOrderbook, error) {
-	return []httpentity.PredictOrderbook{{MarketID: 12, Bids: [][]float64{{0.35, 8}}, Asks: [][]float64{{0.4, 8}}}}, nil
+func (c *httpFeedPredict) GetQuotes(context.Context, []string) ([]httpentity.PredictMarketQuote, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return []httpentity.PredictMarketQuote{{
+		MarketID: 12,
+		BestBid:  &httpentity.PredictQuoteLevel{Price: 0.35, Size: 8},
+		BestAsk:  &httpentity.PredictQuoteLevel{Price: 0.40, Size: 8},
+	}}, nil
 }
 
 func TestHTTPFeedImportsCurrentRoundAndPausesFailedPlatform(t *testing.T) {
-	e := &Entry{poly: &httpFeedPoly{}, predict: httpFeedPredict{}, watches: make(map[string]*running)}
+	e := &Entry{poly: &httpFeedPoly{}, predict: &httpFeedPredict{}, watches: make(map[string]*running)}
 	e.httpFeed.Store(true)
 	w := newWatch(t.Context(), e, group{MapKey: "match", Outcomes: []entity.MarketOutcome{
 		{ID: 1, Platform: appcommon.PlatformPolymarket, YesTokenID: "yes", NoTokenID: "no"},
@@ -98,6 +108,18 @@ func TestHTTPFeedImportsCurrentRoundAndPausesFailedPlatform(t *testing.T) {
 	pred, _ = w.Books.Get(appcommon.PlatformPredict, "12")
 	if poly.Live || !pred.Live {
 		t.Fatalf("failed round left stale POLY live or discarded valid PREDICT")
+	}
+	e.predict.(*httpFeedPredict).err = httprepo.ErrPredictQuotesDeferred
+	e.refreshHTTPBooks(t.Context(), lastWarn)
+	pred, _ = w.Books.Get(appcommon.PlatformPredict, "12")
+	if !pred.Live {
+		t.Fatal("local pacing discarded the last successful quote")
+	}
+	e.predict.(*httpFeedPredict).err = errors.New("HTTP 429")
+	e.refreshHTTPBooks(t.Context(), lastWarn)
+	pred, _ = w.Books.Get(appcommon.PlatformPredict, "12")
+	if pred.Live {
+		t.Fatal("failed quote request left old liquidity live")
 	}
 	e.httpFeed.Store(false)
 	if w.feedActive() || len(e.httpBookSources()) != 0 {
@@ -137,5 +159,36 @@ func TestHTTPMirrorAcceptsOnlyHTTPSnapshotsAndClearsOmittedBooks(t *testing.T) {
 	e.onRelayBook(p)
 	if b, _ := w.Books.Get(appcommon.PlatformPolymarket, "yes"); b.Live {
 		t.Fatal("HTTP mirror was applied in WS mode")
+	}
+}
+
+type httpFeedSxbet struct {
+	httprepo.SxbetRepo
+	calls [][]string
+}
+
+func (c *httpFeedSxbet) GetBestOdds(_ context.Context, ids []string) ([]httpentity.SxbetBestOdds, error) {
+	c.calls = append(c.calls, ids)
+	return []httpentity.SxbetBestOdds{{
+		MarketHash: ids[0],
+		OutcomeOne: &httpentity.SxbetBookLevel{PercentageOdds: "40000000000000000000", Size: "2000000"},
+	}}, nil
+}
+
+func TestSxbetHTTPFeedBatchesAndPreservesMakerConversion(t *testing.T) {
+	client := &httpFeedSxbet{}
+	e := &Entry{sxbet: client}
+	ids := make([]string, 101)
+	for i := range ids {
+		ids[i] = "0x" + strconv.Itoa(i)
+	}
+	books, err := e.fetchHTTPBooks(t.Context(), appcommon.PlatformSxbet, ids)
+	if err != nil || len(client.calls) != 2 || len(client.calls[0]) != 100 || len(client.calls[1]) != 1 {
+		t.Fatalf("expected two batches, calls=%v error=%v", client.calls, err)
+	}
+	b := books[ids[0]]
+	if len(b.Asks) != 0 || len(b.NotAsks) != 1 || math.Abs(b.NotAsks[0].Price-0.60) > 1e-8 ||
+		math.Abs(b.NotAsks[0].Size-3) > 1e-8 {
+		t.Fatalf("wrong side or taker size: %+v", b)
 	}
 }

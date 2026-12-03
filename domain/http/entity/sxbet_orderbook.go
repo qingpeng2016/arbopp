@@ -15,6 +15,13 @@ type SxbetOrderbookV3 struct {
 	OutcomeTwo []SxbetBookLevel `json:"outcomeTwo"`
 }
 
+// SxbetBestOdds GET /orders-v3/odds/best 返回的两侧最优挂单（maker frame）。
+type SxbetBestOdds struct {
+	MarketHash string `json:"marketHash"`
+	OutcomeOne *SxbetBookLevel `json:"outcomeOne"`
+	OutcomeTwo *SxbetBookLevel `json:"outcomeTwo"`
+}
+
 // SxbetRealtimeTokenResponse GET /user/realtime-token-v3/api-key。
 type SxbetRealtimeTokenResponse struct {
 	Status string `json:"status"`
