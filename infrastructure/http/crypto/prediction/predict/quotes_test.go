@@ -20,11 +20,11 @@ func TestGetQuotesBatchesAndReservesTradingQuota(t *testing.T) {
 	calls := 0
 	client := NewClientWithOptions("https://example.invalid/v1", "test", &http.Client{Transport: quoteTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
-		ids := strings.Split(req.URL.Query().Get("ids"), ",")
+		ids := req.URL.Query()["ids"]
 		if req.Method != http.MethodGet || req.URL.Path != "/v1/markets/quotes" || req.Header.Get(apiKeyHeader) != "test" {
 			t.Fatalf("wrong quote request: %s %s", req.Method, req.URL.Path)
 		}
-		wantCount := 500
+		wantCount := quotesPerRequest
 		remaining := "300"
 		if calls == 2 {
 			wantCount, remaining = 1, "60"
@@ -32,13 +32,18 @@ func TestGetQuotesBatchesAndReservesTradingQuota(t *testing.T) {
 		if len(ids) != wantCount {
 			t.Fatalf("batch %d contains %d markets, want %d", calls, len(ids), wantCount)
 		}
+		for _, id := range ids {
+			if _, err := strconv.Atoi(id); err != nil {
+				t.Fatalf("ids query needs one parameter per market, got %q", id)
+			}
+		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{
 			"Ratelimit-Limit": {"500"}, "Ratelimit-Remaining": {remaining}, "Ratelimit-Reset": {"30"},
 		}, Body: io.NopCloser(strings.NewReader(`{"success":true,"data":[{"marketId":42,"bestBid":{"price":0.34,"size":3},"bestAsk":null}]}`))}, nil
 	})})
 	var ids []string
-	for id := 1; id <= 501; id++ {
-		ids = append(ids, strconv.Itoa(id))
+	for id := 1; id <= quotesPerRequest+1; id++ {
+		ids = append(ids, strconv.Itoa(4_100_000+id))
 	}
 	quotes, err := client.GetQuotes(t.Context(), ids)
 	if err != nil || len(quotes) != 2 || quotes[0].BestBid == nil || quotes[0].BestBid.Size != 3 || quotes[0].BestAsk != nil {

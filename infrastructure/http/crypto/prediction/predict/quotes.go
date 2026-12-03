@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -15,7 +14,7 @@ import (
 )
 
 const (
-	quotesPerRequest      = 500
+	quotesPerRequest      = 100
 	quoteReservedRequests = 60
 	quoteFallbackReset    = 5 * time.Second
 	quoteResetMargin      = 250 * time.Millisecond
@@ -41,7 +40,8 @@ func (c *Client) GetQuotes(ctx context.Context, marketIDs []string) ([]entity.Pr
 			entity.PredictEnvelope
 			Data []entity.PredictMarketQuote `json:"data"`
 		}{}
-		query := url.Values{"ids": {strings.Join(chunk, ",")}}
+		// A single comma-separated ids value can exceed the API's query parser limit.
+		query := url.Values{"ids": chunk}
 		var budget quoteBudget
 		err := c.doGETAuthResponse(ctx, c.apiKey, "", "/markets/quotes", query, &batch, func(resp *http.Response) {
 			budget = readQuoteBudget(resp, time.Now())
