@@ -52,6 +52,7 @@ type Entry struct {
 	watches map[string]*running
 	flush   *persist.Flush
 
+	httpFeed     atomic.Bool
 	paramBox     atomic.Value
 	credBox      atomic.Value
 	wsStaggerBox atomic.Value
@@ -72,11 +73,12 @@ type Entry struct {
 }
 
 type running struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	sig    string
-	mapKey string
-	ws     *watch
+	cancel   context.CancelFunc
+	done     chan struct{}
+	sig      string
+	mapKey   string
+	httpFeed bool
+	ws       *watch
 }
 
 // NewEntry 装上仓库和两家交易所客户端。阈值、账号先放默认空值。
@@ -539,6 +541,16 @@ func (e *Entry) loop(ctx context.Context) {
 			<-pollDone
 		}()
 	}
+	httpCtx, cancelHTTP := context.WithCancel(ctx)
+	httpDone := make(chan struct{})
+	go func() {
+		defer close(httpDone)
+		e.pollStrategyHTTP(httpCtx)
+	}()
+	defer func() {
+		cancelHTTP()
+		<-httpDone
+	}()
 	var wallet predictWalletWatch
 	defer wallet.stop()
 	e.reconcile(ctx, &wallet)
@@ -567,27 +579,33 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 	e.paramBox.Store(params)
 	e.wsStaggerBox.Store(e.loadWsStagger(ctx))
 	e.refreshCreds(ctx)
-	e.refreshPredictWallet(ctx, wallet, params.SimOrdersEnabled)
 	e.refreshOpenOrderKeys(ctx)
 
 	// 取比赛信息（同一个比赛多平台分为一组）
 	groups, _, err := e.loadGroups(ctx)
 	if err != nil {
 		notification.SendErrorLog(ctx, "strategy_entry-LoadGroupsFailed", zap.Error(err))
+		e.refreshPredictWallet(ctx, wallet, params.SimOrdersEnabled || e.httpFeed.Load())
 		return
 	}
 	want := make(map[string]group, len(groups))
 	for _, g := range groups {
 		want[g.MapKey] = g
 	}
-	// 已有市场：进行可能会关闭1
+	httpFeed, err := loadMarketFeedMode(ctx, e.thresholdRepo)
+	if err != nil {
+		notification.SendErrorLog(ctx, "strategy_entry-feed-mode-invalid", zap.Error(err))
+		httpFeed = e.httpFeed.Load()
+	}
+	e.refreshPredictWallet(ctx, wallet, params.SimOrdersEnabled || httpFeed)
 	e.mu.Lock()
+	e.httpFeed.Store(httpFeed)
 	removed := 0
 	for k, rw := range e.watches {
 		g, ok := want[k]
 		// 如果比赛全局watches（也就是比赛没结束），且签名OK，就不管继续它跑。
 		// 否则就delete(e.watches, k)
-		if ok && signature(g) == rw.sig {
+		if ok && signature(g) == rw.sig && rw.httpFeed == httpFeed {
 			continue
 		}
 		// 关闭ws
@@ -605,7 +623,7 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		}
 		// 新增不在全局watches中的比赛，进行开启监控
 		wctx, cancel := context.WithCancel(ctx)
-		rw := &running{cancel: cancel, done: make(chan struct{}), sig: signature(g), mapKey: k}
+		rw := &running{cancel: cancel, done: make(chan struct{}), sig: signature(g), mapKey: k, httpFeed: httpFeed}
 		e.watches[k] = rw
 		go e.runWatch(wctx, rw, g)
 		added++
@@ -621,6 +639,10 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	if e == nil {
 		return
+	}
+	feed := marketFeedWS
+	if e.httpFeed.Load() {
+		feed = marketFeedHTTP
 	}
 	platforms := WSHeartbeatPlatforms()
 	shouldGroups, matched, loadErr := e.loadGroups(ctx)
@@ -719,7 +741,7 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 			if t.inRun != want {
 				val += fmt.Sprintf(" (在连%d)", t.inRun)
 			}
-			fields = append(fields, notification.FieldPair{Key: p + " WS", Value: val})
+			fields = append(fields, notification.FieldPair{Key: p + " " + feed, Value: val})
 		} else if mirrorWant > 0 {
 			state := "正常"
 			if t.ok != mirrorWant || t.inRun != mirrorWant {
@@ -734,9 +756,13 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 					}
 				}
 			}
-			fields = append(fields, notification.FieldPair{Key: p + " 镜像(TCP)", Value: val})
+			label := p + " 镜像(TCP)"
+			if feed == marketFeedHTTP {
+				label = p + " HTTP 镜像(TCP)"
+			}
+			fields = append(fields, notification.FieldPair{Key: label, Value: val})
 		} else if want == 0 && mirrorWant == 0 {
-			fields = append(fields, notification.FieldPair{Key: p + " WS", Value: val})
+			fields = append(fields, notification.FieldPair{Key: p + " " + feed, Value: val})
 		}
 	}
 	totalState := "正常"
@@ -756,7 +782,7 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	allOK = allOK && fbOK
 
 	fields = append(fields, notification.FieldPair{
-		Key:   "WS 合计",
+		Key:   feed + " 合计",
 		Value: fmt.Sprintf("%d/%d %s", sumOK, sumShould, totalState),
 	})
 
@@ -769,7 +795,7 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	}
 	fields = append(fields, notification.FieldPair{Key: "状态", Value: status})
 
-	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "strategy_entry WS 心跳", fields)
+	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "strategy_entry "+feed+" 心跳", fields)
 	e.flushMarketRunningCountStrategy(ctx, wantByKey)
 	e.flushDetectLatencyStat(ctx)
 }
@@ -843,6 +869,7 @@ func (e *Entry) runWatch(ctx context.Context, rw *running, g group) {
 	}()
 
 	w := newWatch(ctx, e, g)
+	w.httpFeed = rw.httpFeed
 	e.mu.Lock()
 	if e.watches[g.MapKey] == rw {
 		rw.ws = w

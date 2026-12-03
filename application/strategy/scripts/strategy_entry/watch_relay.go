@@ -136,7 +136,7 @@ func (w *watch) relayBookIDs(e event) []string {
 
 // relayPushAllMemoryBooks 定时主动扇出本机官方平台当前内存全量簿。
 func (w *watch) relayPushAllMemoryBooks(localPlatform string) {
-	if w == nil || w.entry == nil {
+	if w == nil || w.entry == nil || w.httpFeed || !w.feedActive() {
 		return
 	}
 	hub := w.entry.Relay()

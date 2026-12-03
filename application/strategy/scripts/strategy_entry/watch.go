@@ -66,6 +66,7 @@ type connState struct {
 type watch struct {
 	*watchgroup.Watch
 	entry          *Entry
+	httpFeed       bool
 	ev             chan event
 	mu             sync.Mutex
 	conn           map[string]*connState
@@ -108,6 +109,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		conn:    map[string]*connState{},
 		negRisk: make([]bool, len(g.Outcomes)),
 	}
+	w.wsHealthState()
 	for i := range w.Outcomes {
 		oc := &w.Outcomes[i]
 		if strings.EqualFold(oc.Platform, appcommon.PlatformPolymarket) {
@@ -276,6 +278,10 @@ func (w *watch) run() {
 			zap.String("reason", "node profile missing"))
 		return
 	}
+	if w.httpFeed {
+		<-w.Ctx.Done()
+		return
+	}
 	var wg sync.WaitGroup
 	start := func(fn func()) {
 		wg.Add(1)
@@ -318,11 +324,14 @@ func (w *watch) serveGroupRescan() {
 }
 
 func (w *watch) rescanAllOutcomeGroups() {
+	w.scanOutcomeGroups(time.Now())
+}
+
+func (w *watch) scanOutcomeGroups(start time.Time) {
 	if w.yesno == nil && w.onextwo == nil {
 		return
 	}
 	seenKey := map[string]struct{}{}
-	start := time.Now()
 	for i := range w.Outcomes {
 		key := w.OutcomeGroupKeyAt(i)
 		if key == "" {
@@ -546,6 +555,9 @@ func (w *watch) applyKalshi(msg kalshiws.Feed) {
 // write 把这一条写入内存盘口。price_change 的多档是消息体，写完检测一次。
 // 热路径：先改簿 → 立刻派发试算；Redis 落库异步，不挡 WS→检测。
 func (w *watch) write(e event) {
+	if !w.feedActive() {
+		return
+	}
 	if e.TS.IsZero() {
 		e.TS = recvAtOrNow(e.RecvAt)
 	}
@@ -678,7 +690,7 @@ func (w *watch) outcomeIDsForGrab(e event) []uint {
 }
 
 func (w *watch) dispatchBookUpdate(outcomeID uint, platform string, start time.Time) {
-	if w.yesno == nil && w.onextwo == nil {
+	if !w.feedActive() || (w.yesno == nil && w.onextwo == nil) {
 		return
 	}
 	if w.mayInitiate != nil && !w.mayInitiate(platform) {
@@ -1224,7 +1236,11 @@ func (w *watch) beginFireTimeline(triggerUnixMs int64) {
 	}
 	w.fireTimelineMu.Lock()
 	defer w.fireTimelineMu.Unlock()
-	w.fireTimeline = ordertimelist.NewWS(triggerUnixMs)
+	if w.httpFeed {
+		w.fireTimeline = ordertimelist.NewHTTP(triggerUnixMs)
+	} else {
+		w.fireTimeline = ordertimelist.NewWS(triggerUnixMs)
+	}
 }
 
 func (w *watch) endFireTimeline() {

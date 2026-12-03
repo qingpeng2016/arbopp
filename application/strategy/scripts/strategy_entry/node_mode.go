@@ -40,7 +40,11 @@ func (e *Entry) onRelayBook(p noderelay.BookPayload) {
 	if e == nil {
 		return
 	}
-	if guard := e.distributed.Guard(); guard != nil {
+	isHTTP := p.Kind == noderelay.BookHTTPRound
+	if e.httpFeed.Load() != isHTTP {
+		return
+	}
+	if guard := e.distributed.Guard(); guard != nil && (!isHTTP || len(p.HTTPBooks) != 0) {
 		guard.RecordMirrorBook(p.Platform)
 	}
 	mapKey := strings.TrimSpace(p.MapKey)
@@ -48,12 +52,19 @@ func (e *Entry) onRelayBook(p noderelay.BookPayload) {
 		return
 	}
 	e.mu.Lock()
-	r := e.watches[mapKey]
+	var w *watch
+	if r := e.watches[mapKey]; r != nil {
+		w = r.ws
+	}
 	e.mu.Unlock()
-	if r == nil || r.ws == nil {
+	if w == nil || !w.feedActive() || w.httpFeed != isHTTP {
 		return
 	}
-	r.ws.ingestMirrorBook(p)
+	if isHTTP {
+		w.ingestHTTPMirror(p)
+	} else {
+		w.ingestMirrorBook(p)
+	}
 }
 
 func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) {

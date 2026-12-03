@@ -13,9 +13,12 @@ type Envelope struct {
 	Type string `json:"type"`
 }
 
-// BookPayload mirror quote relay (official WS → TCP peers; typically top-of-book only).
+const BookHTTPRound = "http_round"
+
+// BookPayload mirrors market data over TCP. HTTP rounds carry a whole platform snapshot.
 // ID = 平台盘口键（Poly token / Kalshi ticker / Predict hash 等），非 DB 自增 id。
 type BookPayload struct {
+	HTTPBooks               []BookPayload `json:"http_books,omitempty"`
 	Type                    string  `json:"type"`
 	MapKey                  string  `json:"map_key"`
 	Platform                string  `json:"platform"`

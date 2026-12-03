@@ -10,6 +10,7 @@ const Version = 1
 
 const (
 	TriggerWS    = "ws"
+	TriggerHTTP  = "http"
 	TriggerHedge = "hedge"
 )
 
@@ -23,13 +24,17 @@ type TerminalPair struct {
 type TimeList struct {
 	V           int                       `json:"v"`
 	TriggerMS   int64                     `json:"trigger_ms"`
-	TriggerKind string                    `json:"trigger_kind"` // ws | hedge
+	TriggerKind string                    `json:"trigger_kind"` // ws | http | hedge
 	PreAPIMS    map[string]int64          `json:"pre_api_ms"`
 	TerminalMS  map[string]TerminalPair   `json:"terminal_ms"`
 }
 
 func NewWS(triggerMS int64) *TimeList {
 	return newList(triggerMS, TriggerWS)
+}
+
+func NewHTTP(triggerMS int64) *TimeList {
+	return newList(triggerMS, TriggerHTTP)
 }
 
 func NewHedge(triggerMS int64) *TimeList {

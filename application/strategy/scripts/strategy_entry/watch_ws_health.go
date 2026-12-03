@@ -177,6 +177,9 @@ func (w *watch) wsLinkOK(platform string) (expected, healthy bool) {
 		return true, false
 	}
 	t, has := h.lastRx[platform]
+	if w.httpFeed {
+		return true, has && time.Since(t) <= 5*time.Second
+	}
 	if has && time.Since(t) <= wsStaleAfter {
 		return true, true
 	}

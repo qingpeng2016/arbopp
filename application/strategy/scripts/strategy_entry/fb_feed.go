@@ -190,7 +190,7 @@ func fbDetailUpdates(selections []fbWatchSelection, detail httpentity.FBMatch) [
 }
 
 func (w *watch) dispatchFBQuotes(updates []fbQuoteUpdate, observed time.Time) {
-	if w.mayInitiate != nil && !w.mayInitiate("") {
+	if !w.feedActive() || (w.mayInitiate != nil && !w.mayInitiate("")) {
 		return
 	}
 	ids := make([]uint, 0, len(updates))
