@@ -181,14 +181,6 @@ func (w *watch) finishHTTPBookRound(batch map[string][]event, start time.Time) {
 		}
 	}
 	w.publishHTTPBooks(batch, start)
-	for _, events := range batch {
-		for _, ev := range events {
-			for _, row := range w.orderBookRowsFromEvent(ev) {
-				w.enrichBookRow(row)
-				w.entry.flush.Book(row)
-			}
-		}
-	}
 }
 
 // applyHTTPBooks atomically replaces each platform included in a round. A failed

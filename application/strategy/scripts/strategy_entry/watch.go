@@ -570,7 +570,7 @@ func (w *watch) write(e event) {
 
 	if e.Mirror {
 		// 镜像簿：不抢单、不向对端 relay；落库与官方 WS 相同（异步 Redis → ws_book_flush）。
-		if w.entry != nil && w.entry.wsBookQueue != nil {
+		if !w.httpFeed && w.entry != nil && w.entry.wsBookQueue != nil {
 			go w.persistBookEventWS(e)
 		}
 		return
@@ -588,12 +588,15 @@ func (w *watch) write(e event) {
 		w.publishBook(e)
 	}
 
-	if w.entry != nil && w.entry.wsBookQueue != nil {
+	if !w.httpFeed && w.entry != nil && w.entry.wsBookQueue != nil {
 		go w.persistBookEventWS(e)
 	}
 }
 
 func (w *watch) persistBookEventWS(e event) {
+	if w.httpFeed {
+		return
+	}
 	rows := w.orderBookRowsFromEvent(e)
 	w.enqueueBookPersistWS(e, rows)
 }
