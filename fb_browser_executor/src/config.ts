@@ -57,7 +57,7 @@ function parseBool(v: string | undefined, fallback: boolean): boolean {
 }
 
 export function loadAppConfig(): AppConfig {
-  const defaultChannel = process.platform === "darwin" ? "chrome" : "";
+  const defaultChannel = "chrome";
   return {
     host: process.env.FB_HOST?.trim() || "127.0.0.1",
     port: Number(process.env.FB_PORT || "18080"),
