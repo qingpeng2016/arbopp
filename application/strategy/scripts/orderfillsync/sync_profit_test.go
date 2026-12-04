@@ -55,9 +55,16 @@ func TestAllOrdersTerminal(t *testing.T) {
 }
 
 func TestResolveFillUpdate(t *testing.T) {
-	// OPEN 且 0 成交：不落库，避免写成 NO_FILL
+	// OPEN / ACTIVE 且 0 成交：不落库，避免写成 NO_FILL
 	if _, _, apply := resolveFillUpdate(0, 0, 10, "OPEN"); apply {
 		t.Fatal("open zero should skip")
+	}
+	if _, _, apply := resolveFillUpdate(0, 0, 10, "ACTIVE"); apply {
+		t.Fatal("active zero should skip")
+	}
+	// SX Bet stake → shares 兜底换算
+	if got := sxbetStakeToShares(1.209266, 0.23375); got < 5.17 || got > 5.18 {
+		t.Fatalf("sxbetStakeToShares=%v want ~5.1733", got)
 	}
 	// FILLED 结算中：保留 prev，不冲掉
 	fill, st, apply := resolveFillUpdate(10, 0, 10, "FILLED")

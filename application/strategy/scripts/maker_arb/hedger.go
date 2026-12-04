@@ -1,0 +1,457 @@
+package makerarb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	cryptoPredictionEnum "github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"github.com/shopspring/decimal"
+)
+
+// PolyHedgeClient Polymarket 对冲发单抽象接口（便于单测 mock）。
+type PolyHedgeClient interface {
+	PlaceBuyFAK(ctx context.Context, acc httpentity.PolymarketAccount, tokenID string, limitPrice, shares float64, negRisk bool) (orderID string, filledShares float64, avgPrice float64, err error)
+}
+
+// realPolyHedgeClient 基于 httprepo.PolymarketRepo 的实盘对冲实现。
+type realPolyHedgeClient struct {
+	repo httprepo.PolymarketRepo
+}
+
+func NewRealPolyHedgeClient(repo httprepo.PolymarketRepo) PolyHedgeClient {
+	if repo == nil {
+		return nil
+	}
+	return &realPolyHedgeClient{repo: repo}
+}
+
+func alignPolyBuyPrice(p float64) float64 {
+	// Polymarket 标准最小变动价位 0.01，买单向上取整确保能吃进卖盘同时避免 breaks minimum tick size。
+	aligned := math.Ceil((p-1e-12)*100.0) / 100.0
+	if aligned > 0.99 {
+		aligned = 0.99
+	}
+	if aligned < 0.01 {
+		aligned = 0.01
+	}
+	return aligned
+}
+
+func alignPolySize(shares float64) float64 {
+	// Polymarket 限价单 size 保留 2 位小数（与 signOrder 截断精度对齐）。
+	return math.Round(shares*100.0) / 100.0
+}
+
+func extractPolyOrderIDFromErr(msg string) string {
+	i := strings.IndexByte(msg, '{')
+	if i < 0 {
+		return ""
+	}
+	var payload struct {
+		OrderID string `json:"orderID"`
+		ID      string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(msg[i:]), &payload); err != nil {
+		return ""
+	}
+	if s := strings.TrimSpace(payload.OrderID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(payload.ID)
+}
+
+func (c *realPolyHedgeClient) PlaceBuyFAK(
+	ctx context.Context,
+	acc httpentity.PolymarketAccount,
+	tokenID string,
+	limitPrice, shares float64,
+	negRisk bool,
+) (string, float64, float64, error) {
+	if c == nil || c.repo == nil {
+		return "", 0, 0, fmt.Errorf("poly hedge client is nil")
+	}
+	alignedPx := alignPolyBuyPrice(limitPrice)
+	alignedSz := alignPolySize(shares)
+	if alignedSz <= 0 {
+		return "", 0, 0, fmt.Errorf("poly hedge invalid shares %.6f", shares)
+	}
+	req := httpentity.PlaceOrderReq{
+		TokenID:    strings.TrimSpace(tokenID),
+		Side:       cryptoPredictionEnum.OrderSideBuy,
+		OrderType:  cryptoPredictionEnum.PolymarketOrderTypeFAK,
+		IsMarket:   false,
+		NegRisk:    negRisk,
+		LimitPrice: strconv.FormatFloat(alignedPx, 'f', 2, 64),
+		LimitSize:  strconv.FormatFloat(alignedSz, 'f', 2, 64),
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	resp, err := c.repo.PlaceOrder(callCtx, req, acc)
+	if err != nil || resp == nil {
+		if err == nil {
+			err = fmt.Errorf("poly empty order response")
+		}
+		// FAK 返回 400 时响应体可能仍附带 orderID，尝试回查一次防止漏计真实成交。
+		if oid := extractPolyOrderIDFromErr(err.Error()); oid != "" {
+			if detail, err2 := c.repo.GetOrderById(callCtx, httpentity.GetOrderReq{OrderID: oid}, acc); err2 == nil && detail != nil {
+				if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m > 0 {
+					avgPx := alignedPx
+					if px, perr2 := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr2 == nil && px > 0 && px < 1 {
+						avgPx = px
+					}
+					return oid, m, avgPx, nil
+				}
+			}
+			return oid, 0, alignedPx, err
+		}
+		return "", 0, 0, err
+	}
+	oid := strings.TrimSpace(resp.OrderID)
+	filled := 0.0
+	avgPx := alignedPx
+	switch strings.ToLower(strings.TrimSpace(string(resp.Status))) {
+	case "filled", "matched":
+		filled = alignedSz
+	}
+	if oid != "" {
+		if detail, err2 := c.repo.GetOrderById(callCtx, httpentity.GetOrderReq{OrderID: oid}, acc); err2 == nil && detail != nil {
+			if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m > 0 {
+				filled = m
+			}
+			if px, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr == nil && px > 0 && px < 1 {
+				avgPx = px
+			}
+		}
+	}
+	return oid, filled, avgPx, nil
+}
+
+// OrderRecorder 落库 orders 表抽象接口（便于单测校验写入字段）。
+type OrderRecorder interface {
+	RecordOrders(ctx context.Context, rows []*persistententity.ArbBinaryOrder) error
+}
+
+type dbOrderRecorder struct {
+	repo persistentrepo.ArbBinaryOrderRepo
+}
+
+func NewDBOrderRecorder(repo persistentrepo.ArbBinaryOrderRepo) OrderRecorder {
+	if repo == nil {
+		return nil
+	}
+	return &dbOrderRecorder{repo: repo}
+}
+
+func (r *dbOrderRecorder) RecordOrders(ctx context.Context, rows []*persistententity.ArbBinaryOrder) error {
+	if r == nil || r.repo == nil || len(rows) == 0 {
+		return nil
+	}
+	return r.repo.BatchCreate(ctx, nil, rows)
+}
+
+// HedgeOutcome 单笔 SX Maker 成交触发 Polymarket 对冲后的完整结果。
+type HedgeOutcome struct {
+	FillID          string
+	MapKey          string
+	SimOrder        bool
+	Duplicate       bool
+	FullyHedged     bool
+	PartiallyHedged bool
+	Failed          bool
+	SXShares        float64
+	SXStakeUSDC     float64
+	SXAvgPrice      float64
+	PolyTokenID     string
+	PolyOrderID     string
+	PolyShares      float64
+	PolyAvgPrice    float64
+	PolyFeeUSDC     float64
+	TotalCostUSDC   float64
+	LockedPnLUSDC   float64
+	ErrMsg          string
+}
+
+// Hedger 负责幂等去重、Polymarket FAK 对冲（含一次追价兜底强平）以及落库记账。
+type Hedger struct {
+	poly     PolyHedgeClient
+	recorder OrderRecorder
+	node     string
+	seq      atomic.Int64
+
+	mu                  sync.Mutex
+	processedFill       map[string]time.Time
+	hedgedSharesByOrder map[string]float64 // orderID → 已触发对冲的 SX 份额（防止对账补偿与 WS 推送双重对冲）
+}
+
+func NewHedger(poly PolyHedgeClient, recorder OrderRecorder) *Hedger {
+	node := strings.TrimSpace(conf.GetRunNode())
+	if node == "" {
+		node = "ALL"
+	}
+	return &Hedger{
+		poly:                poly,
+		recorder:            recorder,
+		node:                node,
+		processedFill:       make(map[string]time.Time),
+		hedgedSharesByOrder: make(map[string]float64),
+	}
+}
+
+// HedgedSharesForOrder 返回该 SX 订单已触发过对冲的累计净份额（供对账补偿计算未对冲差额）。
+func (h *Hedger) HedgedSharesForOrder(orderID string) float64 {
+	if h == nil || strings.TrimSpace(orderID) == "" {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hedgedSharesByOrder[strings.TrimSpace(orderID)]
+}
+
+// HedgeFill 收到 SX Maker 成交后立刻去 Polymarket 对冲。
+// getLatestPolyBook 允许二次强平追单时拿到最新盘口。
+func (h *Hedger) HedgeFill(
+	ctx context.Context,
+	pair QuotePair,
+	fill SXFillEvent,
+	polyAcc httpentity.PolymarketAccount,
+	polyAccOK bool,
+	getLatestPolyBook func(tokenID string) (PolyBookSnapshot, bool),
+	cfg Config,
+	simMode bool,
+	now time.Time,
+) HedgeOutcome {
+	out := HedgeOutcome{
+		FillID:      fill.FillID,
+		MapKey:      pair.MapKey,
+		SimOrder:    simMode,
+		SXShares:    fill.NetShares,
+		SXStakeUSDC: fill.StakeUSDC,
+		SXAvgPrice:  fill.AvgPrice,
+	}
+
+	// 1. 按 FillID 幂等去重（防止 MATCHED 与后续 LOCKED 重复触发对冲）
+	h.mu.Lock()
+	if _, seen := h.processedFill[fill.FillID]; seen {
+		h.mu.Unlock()
+		out.Duplicate = true
+		return out
+	}
+	if len(h.processedFill) > 50000 {
+		cutoff := now.Add(-6 * time.Hour)
+		for k, ts := range h.processedFill {
+			if ts.Before(cutoff) {
+				delete(h.processedFill, k)
+			}
+		}
+	}
+	h.processedFill[fill.FillID] = now
+	if oid := strings.TrimSpace(fill.OrderID); oid != "" && fill.NetShares > 0 {
+		if len(h.hedgedSharesByOrder) > 50000 {
+			h.hedgedSharesByOrder = make(map[string]float64)
+		}
+		h.hedgedSharesByOrder[oid] += fill.NetShares
+	}
+	h.mu.Unlock()
+
+	if fill.NetShares <= 0 {
+		out.Failed = true
+		out.ErrMsg = "invalid_sx_net_shares"
+		return out
+	}
+
+	hedgeToken, polySide := pair.HedgeTokenForSide(fill.IsBettingOutcomeOne)
+	out.PolyTokenID = hedgeToken
+	if hedgeToken == "" {
+		out.Failed = true
+		out.ErrMsg = "missing_poly_hedge_token"
+		return out
+	}
+
+	snap, hasSnap := PolyBookSnapshot{}, false
+	if getLatestPolyBook != nil {
+		snap, hasSnap = getLatestPolyBook(hedgeToken)
+	}
+	baseAsk := snap.BestAsk
+	if !hasSnap || !(baseAsk > 0 && baseAsk < 1) {
+		// 盘口暂缺时按理论互补价兜底
+		baseAsk = math.Max(0.01, math.Min(0.98, 1.0-fill.AvgPrice))
+	}
+
+	var polyOrderID string
+	var totalPolyFilled float64
+	var polyWeightedNotional float64
+	var hedgeErr error
+
+	if simMode {
+		// 模拟盘：按当前 Poly 实时卖一成交，不调用交易所
+		polyOrderID = "sim_poly_" + strconv.FormatInt(now.UnixNano(), 36)
+		totalPolyFilled = fill.NetShares
+		polyWeightedNotional = fill.NetShares * baseAsk
+	} else {
+		if h.poly == nil || !polyAccOK {
+			hedgeErr = fmt.Errorf("poly hedge credentials or client missing")
+		} else {
+			// 第 1 次尝试：当前卖一 + hedge_max_slippage
+			limit1 := math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
+			oid1, f1, px1, err1 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit1, fill.NetShares, pair.PolyNegRisk)
+			polyOrderID = oid1
+			if f1 > 0 {
+				totalPolyFilled += f1
+				polyWeightedNotional += f1 * px1
+			}
+			hedgeErr = err1
+
+			// 若未吃满（缺口 > 1%），立即刷最新盘口再追一次兜底强平（绝不留裸单赌球）
+			remain := fill.NetShares - totalPolyFilled
+			if remain > fill.NetShares*0.01 && remain >= 0.5 {
+				retryAsk := baseAsk
+				if getLatestPolyBook != nil {
+					if snap2, ok2 := getLatestPolyBook(hedgeToken); ok2 && snap2.BestAsk > 0 && snap2.BestAsk < 1 {
+						retryAsk = snap2.BestAsk
+					}
+				}
+				limit2 := math.Min(0.99, retryAsk+cfg.HedgeMaxSlippage*1.5)
+				oid2, f2, px2, err2 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit2, remain, pair.PolyNegRisk)
+				if polyOrderID == "" {
+					polyOrderID = oid2
+				}
+				if f2 > 0 {
+					totalPolyFilled += f2
+					polyWeightedNotional += f2 * px2
+				}
+				if err2 != nil {
+					hedgeErr = err2
+				} else if totalPolyFilled >= fill.NetShares*0.99 {
+					hedgeErr = nil
+				}
+			}
+		}
+	}
+
+	if totalPolyFilled > 0 {
+		out.PolyShares = totalPolyFilled
+		out.PolyAvgPrice = polyWeightedNotional / totalPolyFilled
+		out.PolyFeeUSDC = totalPolyFilled * PolyTakerFeePerShare(out.PolyAvgPrice, cfg.PolyTakerFeeCoef)
+	}
+	out.PolyOrderID = polyOrderID
+
+	matchedShares := math.Min(fill.NetShares, totalPolyFilled)
+	out.TotalCostUSDC = fill.StakeUSDC + polyWeightedNotional + out.PolyFeeUSDC
+	if totalPolyFilled >= fill.NetShares*0.99 {
+		out.FullyHedged = true
+		out.LockedPnLUSDC = matchedShares - out.TotalCostUSDC
+	} else if totalPolyFilled > 0 {
+		out.PartiallyHedged = true
+		out.LockedPnLUSDC = matchedShares - out.TotalCostUSDC
+		if hedgeErr != nil {
+			out.ErrMsg = hedgeErr.Error()
+		} else {
+			out.ErrMsg = fmt.Sprintf("partial_hedge_%.4f_of_%.4f", totalPolyFilled, fill.NetShares)
+		}
+	} else {
+		out.Failed = true
+		if hedgeErr != nil {
+			out.ErrMsg = hedgeErr.Error()
+		} else {
+			out.ErrMsg = "poly_hedge_zero_fill"
+		}
+	}
+
+	// 落库两条腿（与 orders 表字段兼容，strategy_type='maker_arb'）
+	h.persistPairOrders(ctx, pair, fill, out, polySide, simMode, now)
+	return out
+}
+
+func (h *Hedger) persistPairOrders(
+	ctx context.Context,
+	pair QuotePair,
+	fill SXFillEvent,
+	out HedgeOutcome,
+	polySide string,
+	simMode bool,
+	now time.Time,
+) {
+	if h.recorder == nil {
+		return
+	}
+	isSim := 0
+	if simMode {
+		isSim = 1
+	}
+	seq := h.seq.Add(1)
+	oppNo := "mk_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatInt(seq, 36)
+	sxSide := "NO"
+	if fill.IsBettingOutcomeOne {
+		sxSide = "YES"
+	}
+	polyStatus := "FILLED"
+	if out.Failed {
+		polyStatus = "NO_FILL"
+	} else if out.PartiallyHedged {
+		polyStatus = "PARTIAL"
+	}
+
+	sxRow := &persistententity.ArbBinaryOrder{
+		StrategyType:            TaskName,
+		ArbOppNo:                oppNo,
+		MapKey:                  pair.MapKey,
+		SideNo:                  1,
+		Platform:                appcommon.PlatformSxbet,
+		PlatformMarketOutcomeID: pair.SXMarketHash,
+		TokenID:                 pair.SXMarketHash,
+		ClientOrderID:           fill.ClientOrderID,
+		PlatformOrderID:         fill.OrderID,
+		Side:                    sxSide,
+		Action:                  "BUY",
+		Price:                   decimal.NewFromFloat(fill.AvgPrice),
+		Qty:                     decimal.NewFromFloat(fill.NetShares),
+		TradeQty:                decimal.NewFromFloat(fill.NetShares),
+		TradePrice:              decimal.NewFromFloat(fill.AvgPrice),
+		TradeAmount:             decimal.NewFromFloat(fill.StakeUSDC),
+		Fee:                     decimal.NewFromFloat(fill.CeRefundFeeUSDC),
+		Status:                  "FILLED",
+		OrderTrigger:            persistententity.OrderTriggerLocal,
+		IsSim:                   isSim,
+		Node:                    h.node,
+		SentAt:                  now,
+	}
+	polyRow := &persistententity.ArbBinaryOrder{
+		StrategyType:            TaskName,
+		ArbOppNo:                oppNo,
+		MapKey:                  pair.MapKey,
+		SideNo:                  2,
+		Platform:                appcommon.PlatformPolymarket,
+		PlatformMarketOutcomeID: pair.PolyConditionID,
+		TokenID:                 out.PolyTokenID,
+		ClientOrderID:           "mkh_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatInt(seq, 36),
+		PlatformOrderID:         out.PolyOrderID,
+		Side:                    polySide,
+		Action:                  "BUY",
+		Price:                   decimal.NewFromFloat(out.PolyAvgPrice),
+		Qty:                     decimal.NewFromFloat(fill.NetShares),
+		TradeQty:                decimal.NewFromFloat(out.PolyShares),
+		TradePrice:              decimal.NewFromFloat(out.PolyAvgPrice),
+		TradeAmount:             decimal.NewFromFloat(out.PolyShares * out.PolyAvgPrice),
+		Fee:                     decimal.NewFromFloat(out.PolyFeeUSDC),
+		Status:                  polyStatus,
+		OrderTrigger:            persistententity.OrderTriggerLocal,
+		IsSim:                   isSim,
+		Node:                    h.node,
+		ErrMsg:                  out.ErrMsg,
+		SentAt:                  now,
+	}
+	_ = h.recorder.RecordOrders(ctx, []*persistententity.ArbBinaryOrder{sxRow, polyRow})
+}

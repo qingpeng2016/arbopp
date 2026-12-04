@@ -41,6 +41,18 @@ type SxbetRepo interface {
 	GetMetadataObv3(ctx context.Context) (*entity.SxbetMetadataObv3, error)
 	// PlaceIOCOrder LIMIT+IOC（当场能成交多少是多少），waitForOutcome 取成交量。
 	PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq) (*SxbetPlaceOrderResult, error)
+	// PlaceGTCOrder LIMIT+GTC 挂单（Maker，支持 postOnly=true，0 延迟进簿）。
+	PlaceGTCOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq) (*SxbetPlaceOrderResult, error)
+	// CancelOrdersByID DELETE /orders-v3 按 orderId 批量撤单（同步等待引擎确认）。
+	CancelOrdersByID(ctx context.Context, acc entity.SxbetAccount, orderIDs []string) (*entity.SxbetCancelOrdersData, error)
+	// CancelAllOrders DELETE /orders-v3/all 撤光当前账号全部挂单。
+	CancelAllOrders(ctx context.Context, acc entity.SxbetAccount) error
+	// SendHeartbeat POST /heartbeat/v3 续期或关闭（timeoutSeconds=0）断线全撤保护。
+	SendHeartbeat(ctx context.Context, acc entity.SxbetAccount, timeoutSeconds int) (*entity.SxbetHeartbeatData, error)
+	// GetUserFees GET /user/fees-v3 查询账号级 Maker/Taker 费率。
+	GetUserFees(ctx context.Context, acc entity.SxbetAccount) (*entity.SxbetUserFees, error)
+	// GetActiveOrders GET /orders-v3 查询当前活跃挂单（marketHash 可空）。
+	GetActiveOrders(ctx context.Context, acc entity.SxbetAccount, marketHash string) ([]entity.SxbetOrderView, error)
 	// GetOrderByID GET /orders-v3/{orderId}；INACTIVE 后约 10–20 分钟仍可查。
 	GetOrderByID(ctx context.Context, acc entity.SxbetAccount, orderID string) (*SxbetOrderFill, error)
 	// GetFillsByOrderID GET /fills-v3?orderId=
@@ -49,9 +61,11 @@ type SxbetRepo interface {
 
 // SxbetOrderFill 查单/成交回补。
 type SxbetOrderFill struct {
-	OrderID  string
-	Status   string
-	FillQty  float64 // USDC stake
-	FeeUSDT  float64 // ceRefundFee 等已付费汇总
-	RawError string
+	OrderID      string
+	Status       string
+	FillQty      float64 // USDC stake（实际投入本金）
+	NetPayoutQty float64 // 净兑付份额（优先取 fills-v3 netReturnAmount，与 orders.qty 同口径）
+	AvgPrice     float64 // 净份额单价（FillQty / NetPayoutQty，乘以 NetPayoutQty 等于真实本金）
+	FeeUSDT      float64 // ceRefundFee 等已付费汇总
+	RawError     string
 }

@@ -38,6 +38,9 @@ func newPooledTransport() *http.Transport {
 // realtimeTokenCacheTTL 多场次共用同一 api key 时避免每场 Connect 都打 token（易 429）。
 const realtimeTokenCacheTTL = 4 * time.Minute
 
+// metadataObv3CacheTTL /metadata/obv3 的 EIP-712 域与结算代币极少变更，缓存避免每单热路径多打一次 RTT。
+const metadataObv3CacheTTL = 30 * time.Minute
+
 // Client SX Bet HTTP 客户端。
 type Client struct {
 	baseURL    string
@@ -47,6 +50,10 @@ type Client struct {
 	tokenMu    sync.Mutex
 	cachedTok  string
 	tokenUntil time.Time
+
+	metaMu     sync.Mutex
+	cachedMeta *entity.SxbetMetadataObv3
+	metaUntil  time.Time
 }
 
 var _ repo.SxbetRepo = (*Client)(nil)

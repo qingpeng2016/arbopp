@@ -376,21 +376,36 @@ func (s *Sync) queryFill(ctx context.Context, row *persistententity.ArbBinaryOrd
 		if s.sxbet == nil || !creds.sxOK {
 			return 0, 0, 0, "", errUnavailable("sxbet")
 		}
-		// fills-v3 当前无成交价字段；均价由上层回退下单限价。
+		rowPx := row.Price.InexactFloat64()
 		if f, err := s.sxbet.GetFillsByOrderID(ctx, creds.sxbet, oid); err == nil && f != nil {
+			if f.NetPayoutQty > 0 {
+				return f.NetPayoutQty, f.FeeUSDT, f.AvgPrice, f.Status, nil
+			}
 			if f.FillQty > 0 || f.FeeUSDT > 0 {
-				return f.FillQty, f.FeeUSDT, 0, f.Status, nil
+				shares := sxbetStakeToShares(f.FillQty, rowPx)
+				return shares, f.FeeUSDT, rowPx, f.Status, nil
 			}
 		}
 		o, err := s.sxbet.GetOrderByID(ctx, creds.sxbet, oid)
 		if err != nil {
 			return 0, 0, 0, "", err
 		}
-		return o.FillQty, o.FeeUSDT, 0, o.Status, nil
+		shares := sxbetStakeToShares(o.FillQty, rowPx)
+		return shares, o.FeeUSDT, 0, o.Status, nil
 
 	default:
 		return 0, 0, 0, "", errUnavailable(platform)
 	}
+}
+
+func sxbetStakeToShares(stake, price float64) float64 {
+	if stake <= 0 || math.IsNaN(stake) || math.IsInf(stake, 0) {
+		return 0
+	}
+	if price > 0 && price < 1 && !math.IsNaN(price) && !math.IsInf(price, 0) {
+		return stake / price
+	}
+	return stake
 }
 
 func (s *Sync) polyFee(ctx context.Context, acc httpentity.PolymarketAccount, orderID, tokenID string) float64 {
@@ -469,7 +484,7 @@ func statusFromFill(fill, qty float64) string {
 func resolveFillUpdate(prevFill, fill, qty float64, exchangeStatus string) (outFill float64, status string, apply bool) {
 	st := strings.ToUpper(strings.TrimSpace(exchangeStatus))
 	switch st {
-	case "OPEN", "LIVE", "PENDING", "ACCEPTED", "CREATE":
+	case "OPEN", "LIVE", "ACTIVE", "PENDING", "ACCEPTED", "CREATE":
 		if fill > 0 {
 			return fill, statusFromFill(fill, qty), true
 		}

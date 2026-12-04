@@ -1,0 +1,514 @@
+package makerarb
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	polyws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/polymarket"
+	sxws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/sxbet"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"go.uber.org/zap"
+)
+
+// Runner Maker 挂单套利独立运行控制器（完全解耦于 strategy_entry）。
+type Runner struct {
+	markerRepo   persistentrepo.ConfigStrategyMarkerRepo
+	marketRepo   persistentrepo.MarketRepo
+	outcomeRepo  persistentrepo.MarketOutcomeRepo
+	platformRepo persistentrepo.PlatformRepo
+	accountRepo  persistentrepo.AccountRepo
+	orderRepo    persistentrepo.ArbBinaryOrderRepo
+	sxRepo       httprepo.SxbetRepo
+	polyRepo     httprepo.PolymarketRepo
+
+	engine *Engine
+	store  *book.Store
+
+	mu              sync.Mutex
+	polySubSig      string
+	polySubCancel   context.CancelFunc
+	privSubEOA      string
+	privSubCancel   context.CancelFunc
+	simSXSubSig     string
+	simSXSubCancel  context.CancelFunc
+	calibratedFee   float64
+	feeCalibrated   bool
+}
+
+type RunnerDeps struct {
+	MarkerRepo   persistentrepo.ConfigStrategyMarkerRepo
+	MarketRepo   persistentrepo.MarketRepo
+	OutcomeRepo  persistentrepo.MarketOutcomeRepo
+	PlatformRepo persistentrepo.PlatformRepo
+	AccountRepo  persistentrepo.AccountRepo
+	OrderRepo    persistentrepo.ArbBinaryOrderRepo
+	SXRepo       httprepo.SxbetRepo
+	PolyRepo     httprepo.PolymarketRepo
+}
+
+func NewRunner(d RunnerDeps) *Runner {
+	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), NewDBOrderRecorder(d.OrderRepo))
+	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
+	return &Runner{
+		markerRepo:   d.MarkerRepo,
+		marketRepo:   d.MarketRepo,
+		outcomeRepo:  d.OutcomeRepo,
+		platformRepo: d.PlatformRepo,
+		accountRepo:  d.AccountRepo,
+		orderRepo:    d.OrderRepo,
+		sxRepo:       d.SXRepo,
+		polyRepo:     d.PolyRepo,
+		engine:       engine,
+		store:        book.NewStore(),
+	}
+}
+
+// Engine 暴露底层引擎（便于外部读取指标或测试）。
+func (r *Runner) Engine() *Engine {
+	return r.engine
+}
+
+// Run 阻塞运行 Maker 套利主循环，直到 ctx 取消并完成优雅全撤停机。
+func (r *Runner) Run(ctx context.Context) error {
+	logger.InfoZ(ctx, "maker_arb-starting")
+
+	// 首次同步加载配置、账号、场次
+	cfg := r.reconcileOnce(ctx)
+
+	// 1. 启动 500ms Stale Watchdog
+	go r.watchdogLoop(ctx)
+
+	// 2. 启动 SX Bet Heartbeat 续命协程
+	go r.heartbeatLoop(ctx)
+
+	// 3. 定时热刷新配置/账号/监控场次
+	interval := cfg.ReconcileInterval()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			preStat := r.engine.Stat()
+			logger.InfoZ(ctx, "maker_arb-shutting-down", zap.Any("pre_shutdown_stat", preStat))
+			r.stopSubStreams()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			r.engine.Shutdown(shutCtx)
+			cancel()
+			logger.InfoZ(context.Background(), "maker_arb-stopped", zap.Any("stat", r.engine.Stat()))
+			return ctx.Err()
+		case <-ticker.C:
+			newCfg := r.reconcileOnce(ctx)
+			if newIv := newCfg.ReconcileInterval(); newIv != interval {
+				interval = newIv
+				ticker.Reset(interval)
+			}
+		}
+	}
+}
+
+func (r *Runner) reconcileOnce(ctx context.Context) Config {
+	cfg, err := LoadConfig(ctx, r.markerRepo)
+	if err != nil {
+		logger.WarnZ(ctx, "maker_arb-load-config-err", zap.Error(err))
+		cfg = DefaultConfig()
+	}
+
+	creds, err := LoadAccountCreds(ctx, r.accountRepo)
+	if err != nil {
+		logger.WarnZ(ctx, "maker_arb-load-creds-err", zap.Error(err))
+	}
+	r.engine.UpdateCreds(creds)
+
+	// 启动首次实盘凭据就绪时，自动查询 /user/fees-v3 校准 makerPayoutFee（取配置与真实费率的较大值保底）
+	if creds.SXOK && r.sxRepo != nil && !r.feeCalibrated {
+		if fees, ferr := r.sxRepo.GetUserFees(ctx, creds.SX); ferr == nil && fees != nil {
+			realMakerFee := 0.0
+			if fees.MakerPayoutFee != nil && strings.TrimSpace(*fees.MakerPayoutFee) != "" {
+				if v, perr := strconv.ParseFloat(strings.TrimSpace(*fees.MakerPayoutFee), 64); perr == nil && v > 0 {
+					realMakerFee = v
+				}
+			}
+			r.calibratedFee = realMakerFee
+			r.feeCalibrated = true
+			logger.InfoZ(ctx, "maker_arb-sx-fee-calibrated", zap.Float64("maker_payout_fee", realMakerFee))
+		}
+	}
+	if r.feeCalibrated && r.calibratedFee > cfg.SxMakerFeeRate {
+		cfg.SxMakerFeeRate = r.calibratedFee
+	}
+	r.engine.UpdateConfig(ctx, cfg)
+
+	pairs, err := LoadQuotePairsFromDB(ctx, r.marketRepo, r.outcomeRepo, r.platformRepo, cfg, time.Now().UTC())
+	if err != nil {
+		logger.WarnZ(ctx, "maker_arb-load-pairs-err", zap.Error(err))
+		return cfg
+	}
+	r.engine.SetPairs(ctx, pairs)
+	r.ensurePolyStreams(ctx, pairs)
+	r.ensureSXPrivateStream(ctx, cfg, creds)
+	r.ensureSXSimPublicStream(ctx, cfg, pairs)
+
+	// 实盘定时对账：清理孤儿挂单 + 补偿可能漏收 WS 推送的成交对冲
+	if !cfg.SimOrdersEnabled && creds.SXOK && r.sxRepo != nil {
+		if activeOrders, aerr := r.sxRepo.GetActiveOrders(ctx, creds.SX, ""); aerr != nil {
+			logger.WarnZ(ctx, "maker_arb-reconcile-get-active-err", zap.Error(aerr))
+		} else {
+			orphans, missing := r.engine.ReconcileExchangeOrders(ctx, activeOrders, func(c context.Context, q *ActiveQuote) []SXFillEvent {
+				fill, ferr := r.sxRepo.GetFillsByOrderID(c, creds.SX, q.OrderID)
+				if ferr != nil || fill == nil || fill.NetPayoutQty <= 0 {
+					return nil
+				}
+				already := r.engine.hedger.HedgedSharesForOrder(q.OrderID)
+				deltaShares := fill.NetPayoutQty - already
+				if deltaShares <= 0.01 {
+					return nil
+				}
+				avgPx := fill.AvgPrice
+				if !(avgPx > 0 && avgPx < 1) {
+					avgPx = q.Price
+				}
+				return []SXFillEvent{{
+					FillID:              "reconcile:" + q.OrderID + ":" + strconv.FormatInt(time.Now().UnixNano(), 36),
+					OrderID:             q.OrderID,
+					MarketHash:          q.MarketHash,
+					IsBettingOutcomeOne: q.BuyYes,
+					IsMaker:             true,
+					Status:              "MATCHED",
+					StakeUSDC:           deltaShares * avgPx,
+					FillOdds:            avgPx,
+					ReturnUSDC:          deltaShares,
+					NetReturnUSDC:       deltaShares,
+					NetShares:           deltaShares,
+					AvgPrice:            avgPx,
+					CeRefundFeeUSDC:     fill.FeeUSDT,
+					ClientOrderID:       q.ClientOrderID,
+					ReceivedAt:          time.Now().UTC(),
+				}}
+			})
+			if orphans > 0 || missing > 0 {
+				logger.InfoZ(ctx, "maker_arb-reconcile-exchange-done",
+					zap.Int("orphans_cancelled", orphans),
+					zap.Int("missing_reconciled", missing))
+			}
+		}
+	}
+
+	stat := r.engine.Stat()
+	logger.InfoZ(ctx, "maker_arb-reconciled",
+		zap.Bool("enabled", cfg.Enabled),
+		zap.Bool("sim", cfg.SimOrdersEnabled),
+		zap.Int("pairs", len(pairs)),
+		zap.Int("active_quotes", stat.ActiveQuotes),
+		zap.Int64("real_orders", stat.RealOrderCount),
+		zap.Int64("sim_orders", stat.SimOrderCount),
+		zap.Float64("total_exposure", stat.TotalExposureUSDC),
+		zap.Bool("tripped", stat.GlobalTripped))
+	return cfg
+}
+
+func (r *Runner) ensurePolyStreams(ctx context.Context, pairs []QuotePair) {
+	tokenSet := make(map[string]struct{}, len(pairs)*2)
+	for _, p := range pairs {
+		if p.PolyYesTokenID != "" {
+			tokenSet[p.PolyYesTokenID] = struct{}{}
+		}
+		if p.PolyNoTokenID != "" {
+			tokenSet[p.PolyNoTokenID] = struct{}{}
+		}
+	}
+	tokens := make([]string, 0, len(tokenSet))
+	for t := range tokenSet {
+		tokens = append(tokens, t)
+	}
+	sort.Strings(tokens)
+	sig := strings.Join(tokens, ",")
+
+	r.mu.Lock()
+	if sig == r.polySubSig {
+		r.mu.Unlock()
+		return
+	}
+	if r.polySubCancel != nil {
+		r.polySubCancel()
+		r.polySubCancel = nil
+	}
+	r.polySubSig = sig
+	if len(tokens) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	r.polySubCancel = cancel
+	r.mu.Unlock()
+
+	const chunkSize = 50
+	for i := 0; i < len(tokens); i += chunkSize {
+		end := i + chunkSize
+		if end > len(tokens) {
+			end = len(tokens)
+		}
+		chunk := append([]string(nil), tokens[i:end]...)
+		go r.runPolyStreamChunk(subCtx, chunk)
+	}
+}
+
+func (r *Runner) runPolyStreamChunk(ctx context.Context, assets []string) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := polyws.Stream(ctx, "maker_arb", assets, func(msg polyws.Message) error {
+			now := time.Now().UTC()
+			ts := msg.TS
+			if ts.IsZero() {
+				ts = now
+			}
+			switch msg.Kind {
+			case "book":
+				r.store.ApplyPolyBook(msg.ID, msg.Bids, msg.Asks, msg.Tick, msg.MinSize, ts)
+				r.dispatchPolyToken(ctx, msg.ID, now)
+			case "price_change":
+				r.store.ApplyPolyLevels(msg.Changes, ts)
+				seen := make(map[string]struct{}, len(msg.Changes))
+				for _, ch := range msg.Changes {
+					id := strings.TrimSpace(ch.ID)
+					if id == "" {
+						continue
+					}
+					if _, ok := seen[id]; ok {
+						continue
+					}
+					seen[id] = struct{}{}
+					r.dispatchPolyToken(ctx, id, now)
+				}
+			}
+			return nil
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		logger.WarnZ(ctx, "maker_arb-poly-ws-reconnecting", zap.Int("assets", len(assets)), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 10*time.Second {
+				backoff *= 2
+			}
+		}
+	}
+}
+
+func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time.Time) {
+	askPx, askSz, askOK := r.store.Ask(appcommon.PlatformPolymarket, tokenID)
+	bidPx, bidSz, bidOK := r.store.Bid(appcommon.PlatformPolymarket, tokenID)
+	if !askOK && !bidOK {
+		return
+	}
+	r.engine.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID:   tokenID,
+		BestBid:   bidPx,
+		BestBidSz: bidSz,
+		BestAsk:   askPx,
+		BestAskSz: askSz,
+		UpdatedAt: now,
+	}, now)
+}
+
+func (r *Runner) ensureSXPrivateStream(ctx context.Context, cfg Config, creds AccountCreds) {
+	wantEOA := ""
+	if !cfg.SimOrdersEnabled && creds.SXOK && creds.SX.EOAAddress != "" && r.sxRepo != nil {
+		wantEOA = strings.TrimSpace(creds.SX.EOAAddress)
+	}
+	r.mu.Lock()
+	if wantEOA == r.privSubEOA {
+		r.mu.Unlock()
+		return
+	}
+	if r.privSubCancel != nil {
+		r.privSubCancel()
+		r.privSubCancel = nil
+	}
+	r.privSubEOA = wantEOA
+	if wantEOA == "" {
+		r.mu.Unlock()
+		return
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	r.privSubCancel = cancel
+	r.mu.Unlock()
+
+	go func(eoa string) {
+		backoff := time.Second
+		for {
+			if subCtx.Err() != nil {
+				return
+			}
+			err := StreamSXPrivateAccount(subCtx, r.sxRepo, eoa,
+				func(ev SXOrderEvent) {
+					r.engine.OnSXOrderUpdate(subCtx, ev, time.Now().UTC())
+				},
+				func(ev SXFillEvent) {
+					r.engine.OnSXFill(subCtx, ev)
+				},
+			)
+			if subCtx.Err() != nil {
+				return
+			}
+			logger.WarnZ(subCtx, "maker_arb-sx-private-ws-reconnecting", zap.Error(err))
+			select {
+			case <-subCtx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 10*time.Second {
+					backoff *= 2
+				}
+			}
+		}
+	}(wantEOA)
+}
+
+func (r *Runner) watchdogLoop(ctx context.Context) {
+	tk := time.NewTicker(500 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tk.C:
+			r.engine.TickWatchdog(ctx, now.UTC())
+		}
+	}
+}
+
+func (r *Runner) heartbeatLoop(ctx context.Context) {
+	tk := time.NewTicker(5 * time.Second)
+	defer tk.Stop()
+	var lastBeat time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tk.C:
+			r.engine.mu.Lock()
+			cfg := r.engine.cfg
+			creds := r.engine.creds
+			r.engine.mu.Unlock()
+			if cfg.SimOrdersEnabled || !cfg.Enabled || cfg.HeartbeatTimeoutSec <= 0 || !creds.SXOK || r.sxRepo == nil {
+				continue
+			}
+			refreshEvery := time.Duration(cfg.HeartbeatTimeoutSec/3) * time.Second
+			if refreshEvery < 5*time.Second {
+				refreshEvery = 5 * time.Second
+			}
+			if !lastBeat.IsZero() && now.Sub(lastBeat) < refreshEvery {
+				continue
+			}
+			if _, err := r.sxRepo.SendHeartbeat(ctx, creds.SX, cfg.HeartbeatTimeoutSec); err != nil {
+				logger.WarnZ(ctx, "maker_arb-sx-heartbeat-err", zap.Error(err))
+			} else {
+				lastBeat = now
+			}
+		}
+	}
+}
+
+func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs []QuotePair) {
+	hashes := make([]string, 0, len(pairs))
+	if cfg.SimOrdersEnabled && cfg.Enabled && r.sxRepo != nil && strings.TrimSpace(r.sxRepo.APIKey()) != "" {
+		seen := make(map[string]struct{}, len(pairs))
+		for _, p := range pairs {
+			h := strings.TrimSpace(p.SXMarketHash)
+			if h == "" {
+				continue
+			}
+			if _, ok := seen[h]; ok {
+				continue
+			}
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+		sort.Strings(hashes)
+	}
+	sig := strings.Join(hashes, ",")
+
+	r.mu.Lock()
+	if sig == r.simSXSubSig {
+		r.mu.Unlock()
+		return
+	}
+	if r.simSXSubCancel != nil {
+		r.simSXSubCancel()
+		r.simSXSubCancel = nil
+	}
+	r.simSXSubSig = sig
+	if len(hashes) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	r.simSXSubCancel = cancel
+	r.mu.Unlock()
+
+	go func(hs []string) {
+		backoff := time.Second
+		for {
+			if subCtx.Err() != nil {
+				return
+			}
+			err := sxws.Stream(subCtx, r.sxRepo, hs, 1, func(msg sxws.Message) {
+				if msg.Kind != "book" {
+					return
+				}
+				bestYesAsk := 0.0
+				if len(msg.Asks) > 0 {
+					bestYesAsk = msg.Asks[0].Price
+				}
+				bestNoAsk := 0.0
+				if len(msg.NotAsks) > 0 {
+					bestNoAsk = msg.NotAsks[0].Price
+				}
+				r.engine.OnSXPublicBookUpdate(subCtx, msg.ID, bestYesAsk, bestNoAsk, time.Now().UTC())
+			})
+			if subCtx.Err() != nil {
+				return
+			}
+			logger.WarnZ(subCtx, "maker_arb-sx-sim-public-ws-reconnecting", zap.Int("markets", len(hs)), zap.Error(err))
+			select {
+			case <-subCtx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 10*time.Second {
+					backoff *= 2
+				}
+			}
+		}
+	}(hashes)
+}
+
+func (r *Runner) stopSubStreams() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.polySubCancel != nil {
+		r.polySubCancel()
+		r.polySubCancel = nil
+	}
+	if r.privSubCancel != nil {
+		r.privSubCancel()
+		r.privSubCancel = nil
+	}
+	if r.simSXSubCancel != nil {
+		r.simSXSubCancel()
+		r.simSXSubCancel = nil
+	}
+}

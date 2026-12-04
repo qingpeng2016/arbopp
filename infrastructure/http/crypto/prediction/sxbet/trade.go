@@ -31,8 +31,16 @@ const (
 	orderExpiry = 3600 // seconds
 )
 
-// GetMetadataObv3 GET /metadata/obv3。
+// GetMetadataObv3 GET /metadata/obv3（带内存 TTL 缓存，避免每笔下单重复跨网请求）。
 func (c *Client) GetMetadataObv3(ctx context.Context) (*entity.SxbetMetadataObv3, error) {
+	c.metaMu.Lock()
+	if c.cachedMeta != nil && time.Now().Before(c.metaUntil) {
+		cp := *c.cachedMeta
+		c.metaMu.Unlock()
+		return &cp, nil
+	}
+	c.metaMu.Unlock()
+
 	var resp entity.SxbetMetadataResponse
 	if err := c.doGET(ctx, "/metadata/obv3", nil, &resp); err != nil {
 		return nil, err
@@ -40,11 +48,26 @@ func (c *Client) GetMetadataObv3(ctx context.Context) (*entity.SxbetMetadataObv3
 	if strings.EqualFold(resp.Status, "failure") {
 		return nil, fmt.Errorf("sxbet metadata/obv3: status failure")
 	}
-	return &resp.Data, nil
+	cp := resp.Data
+	c.metaMu.Lock()
+	c.cachedMeta = &cp
+	c.metaUntil = time.Now().Add(metadataObv3CacheTTL)
+	c.metaMu.Unlock()
+	out := cp
+	return &out, nil
 }
 
 // PlaceIOCOrder 限价 IOC（≈ FAK）：以 best_ask 为限价，立刻成交能成交的部分。
 func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq) (*repo.SxbetPlaceOrderResult, error) {
+	return c.placeOrder(ctx, acc, req, "IOC", false, 12000)
+}
+
+// PlaceGTCOrder 限价 GTC 挂单（Maker，支持 postOnly=true，0 延迟进簿）。
+func (c *Client) PlaceGTCOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq) (*repo.SxbetPlaceOrderResult, error) {
+	return c.placeOrder(ctx, acc, req, "GTC", req.PostOnly, 3000)
+}
+
+func (c *Client) placeOrder(ctx context.Context, acc entity.SxbetAccount, req entity.SxbetPlaceOrderReq, tif string, postOnly bool, maxWaitMs int) (*repo.SxbetPlaceOrderResult, error) {
 	if c == nil {
 		return nil, fmt.Errorf("sxbet client is nil")
 	}
@@ -52,10 +75,7 @@ func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req
 	if marketHash == "" || !(req.Price > 0 && req.Price < 1) || !(req.Quantity > 0) {
 		return nil, fmt.Errorf("sxbet order: invalid market/price/qty")
 	}
-	apiKey := strings.TrimSpace(acc.APIKey)
-	if apiKey == "" {
-		apiKey = c.apiKey
-	}
+	apiKey := c.resolveAPIKey(acc)
 	if apiKey == "" || strings.TrimSpace(acc.PrivateKey) == "" {
 		return nil, fmt.Errorf("sxbet order: missing api_key or private_key")
 	}
@@ -76,7 +96,11 @@ func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req
 	}
 	totalBet := formatBaseUnits(req.Quantity)
 	pctOdds := formatOdds(req.Price)
-	expiry := time.Now().Unix() + orderExpiry
+	expSec := req.ExpirySec
+	if expSec <= 0 {
+		expSec = orderExpiry
+	}
+	expiry := time.Now().Unix() + expSec
 	item := entity.SxbetCreateOrderItem{
 		MarketHash:               marketHash,
 		Maker:                    addr.Hex(),
@@ -86,7 +110,8 @@ func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req
 		Expiry:                   expiry,
 		BaseToken:                strings.TrimSpace(meta.ActiveAsset.BaseToken),
 		IsMakerBettingOutcomeOne: req.BuyYes,
-		TimeInForce:              "IOC",
+		TimeInForce:              tif,
+		PostOnly:                 postOnly && tif == "GTC",
 		ClientOrderID:            strings.TrimSpace(req.ClientOrderID),
 	}
 	sig, err := signSxbetOrder(meta, item, priv)
@@ -97,7 +122,7 @@ func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req
 	body := entity.SxbetCreateOrdersRequest{
 		Orders:         []entity.SxbetCreateOrderItem{item},
 		WaitForOutcome: true,
-		MaxWaitTime:    12000,
+		MaxWaitTime:    maxWaitMs,
 	}
 	var resp entity.SxbetCreateOrdersResponse
 	if err := c.doPOSTJSON(ctx, apiKey, "/orders-v3", body, &resp); err != nil {
@@ -118,9 +143,123 @@ func (c *Client) PlaceIOCOrder(ctx context.Context, acc entity.SxbetAccount, req
 	}
 	if one.Outcome != nil {
 		out.State = one.Outcome.State
+		if out.RawError == "" && one.Outcome.CancelReason != "" {
+			out.RawError = one.Outcome.CancelReason
+		}
 		out.FillQty = parseBaseUnits(one.Outcome.FillAmount)
 	}
 	return out, nil
+}
+
+// CancelOrdersByID DELETE /orders-v3 按 orderId 批量撤单。
+func (c *Client) CancelOrdersByID(ctx context.Context, acc entity.SxbetAccount, orderIDs []string) (*entity.SxbetCancelOrdersData, error) {
+	if c == nil {
+		return nil, fmt.Errorf("sxbet client is nil")
+	}
+	items := make([]entity.SxbetCancelOrderItem, 0, len(orderIDs))
+	for _, id := range orderIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			items = append(items, entity.SxbetCancelOrderItem{OrderID: id})
+		}
+	}
+	if len(items) == 0 {
+		return &entity.SxbetCancelOrdersData{}, nil
+	}
+	apiKey := c.resolveAPIKey(acc)
+	if apiKey == "" {
+		return nil, fmt.Errorf("sxbet cancel: missing api_key")
+	}
+	var resp entity.SxbetCancelOrdersResponse
+	if err := c.doDELETEJSON(ctx, apiKey, "/orders-v3", entity.SxbetCancelOrdersRequest{Orders: items}, &resp); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(resp.Status, "failure") {
+		return nil, fmt.Errorf("sxbet cancel orders failure")
+	}
+	return &resp.Data, nil
+}
+
+// CancelAllOrders DELETE /orders-v3/all 撤光账号下所有挂单。
+func (c *Client) CancelAllOrders(ctx context.Context, acc entity.SxbetAccount) error {
+	if c == nil {
+		return fmt.Errorf("sxbet client is nil")
+	}
+	apiKey := c.resolveAPIKey(acc)
+	if apiKey == "" {
+		return fmt.Errorf("sxbet cancel all: missing api_key")
+	}
+	return c.doDELETEJSON(ctx, apiKey, "/orders-v3/all", nil, nil)
+}
+
+// SendHeartbeat POST /heartbeat/v3 续期或清除（timeoutSeconds=0）断线全撤定时器。
+func (c *Client) SendHeartbeat(ctx context.Context, acc entity.SxbetAccount, timeoutSeconds int) (*entity.SxbetHeartbeatData, error) {
+	if c == nil {
+		return nil, fmt.Errorf("sxbet client is nil")
+	}
+	if timeoutSeconds < 0 || timeoutSeconds > 3600 {
+		return nil, fmt.Errorf("sxbet heartbeat: timeoutSeconds out of range [0,3600]: %d", timeoutSeconds)
+	}
+	apiKey := c.resolveAPIKey(acc)
+	if apiKey == "" {
+		return nil, fmt.Errorf("sxbet heartbeat: missing api_key")
+	}
+	var resp entity.SxbetHeartbeatResponse
+	if err := c.doPOSTJSON(ctx, apiKey, "/heartbeat/v3", entity.SxbetHeartbeatRequest{TimeoutSeconds: timeoutSeconds}, &resp); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(resp.Status, "failure") {
+		return nil, fmt.Errorf("sxbet heartbeat failure")
+	}
+	return &resp.Data, nil
+}
+
+// GetUserFees GET /user/fees-v3 获取账号级 Maker/Taker 费率。
+func (c *Client) GetUserFees(ctx context.Context, acc entity.SxbetAccount) (*entity.SxbetUserFees, error) {
+	if c == nil {
+		return nil, fmt.Errorf("sxbet client is nil")
+	}
+	apiKey := c.resolveAPIKey(acc)
+	if apiKey == "" {
+		return nil, fmt.Errorf("sxbet user fees: missing api_key")
+	}
+	var resp entity.SxbetUserFeesResponse
+	if err := c.doGETJSON(ctx, apiKey, "/user/fees-v3", nil, &resp); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(resp.Status, "failure") {
+		return nil, fmt.Errorf("sxbet user fees failure")
+	}
+	return &resp.Data, nil
+}
+
+// GetActiveOrders GET /orders-v3 查询当前活跃挂单。
+func (c *Client) GetActiveOrders(ctx context.Context, acc entity.SxbetAccount, marketHash string) ([]entity.SxbetOrderView, error) {
+	if c == nil {
+		return nil, fmt.Errorf("sxbet client is nil")
+	}
+	apiKey := c.resolveAPIKey(acc)
+	if apiKey == "" {
+		return nil, fmt.Errorf("sxbet active orders: missing api_key")
+	}
+	q := url.Values{}
+	if mh := strings.TrimSpace(marketHash); mh != "" {
+		q.Set("marketHash", mh)
+	}
+	var resp entity.SxbetListOrdersResponse
+	if err := c.doGETJSON(ctx, apiKey, "/orders-v3", q, &resp); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(resp.Status, "failure") {
+		return nil, fmt.Errorf("sxbet active orders failure")
+	}
+	return resp.Data.Orders, nil
+}
+
+func (c *Client) resolveAPIKey(acc entity.SxbetAccount) string {
+	if k := strings.TrimSpace(acc.APIKey); k != "" {
+		return k
+	}
+	return strings.TrimSpace(c.apiKey)
 }
 
 // GetOrderByID GET /orders-v3/{orderId}。
@@ -141,7 +280,10 @@ func (c *Client) GetOrderByID(ctx context.Context, acc entity.SxbetAccount, orde
 		return nil, fmt.Errorf("sxbet get order failure")
 	}
 	o := resp.Data
-	fill := parseBaseUnits(o.TotalBetSize) - parseBaseUnits(o.RemainingSize)
+	fill := parseBaseUnits(o.FillAmount)
+	if fill <= 0 {
+		fill = parseBaseUnits(o.TotalBetSize) - parseBaseUnits(o.RemainingSize)
+	}
 	if fill < 0 {
 		fill = 0
 	}
@@ -152,7 +294,7 @@ func (c *Client) GetOrderByID(ctx context.Context, acc entity.SxbetAccount, orde
 	}, nil
 }
 
-// GetFillsByOrderID GET /fills-v3?orderId=；汇总 fillAmount 与 ceRefundFeeAmount。
+// GetFillsByOrderID GET /fills-v3?orderId=；汇总本金(fillAmount)、净兑付份额(netReturnAmount)与费用(ceRefundFeeAmount)。
 func (c *Client) GetFillsByOrderID(ctx context.Context, acc entity.SxbetAccount, orderID string) (*repo.SxbetOrderFill, error) {
 	orderID = strings.TrimSpace(orderID)
 	if orderID == "" {
@@ -174,10 +316,27 @@ func (c *Client) GetFillsByOrderID(ctx context.Context, acc entity.SxbetAccount,
 	}
 	out := &repo.SxbetOrderFill{OrderID: orderID}
 	for _, f := range resp.Data.Fills {
-		out.FillQty += parseBaseUnits(f.FillAmount)
+		stake := parseBaseUnits(f.FillAmount)
+		out.FillQty += stake
 		out.FeeUSDT += parseBaseUnits(f.CeRefundFeeAmount)
+		netShares := parseBaseUnits(f.NetReturnAmount)
+		if netShares <= 0 {
+			netShares = parseBaseUnits(f.ReturnAmount)
+		}
+		if netShares <= 0 && stake > 0 {
+			if odds := parseOdds(f.FillOdds); odds > 0 && odds < 1 {
+				netShares = stake / odds
+			}
+		}
+		out.NetPayoutQty += netShares
 		if st := strings.TrimSpace(f.Status); st != "" {
 			out.Status = st
+		}
+	}
+	if out.FillQty > 0 && out.NetPayoutQty > 0 {
+		avg := out.FillQty / out.NetPayoutQty
+		if !math.IsNaN(avg) && !math.IsInf(avg, 0) && avg > 0 && avg < 1 {
+			out.AvgPrice = avg
 		}
 	}
 	return out, nil
@@ -242,6 +401,47 @@ func (c *Client) doPOSTJSON(ctx context.Context, apiKey, path string, body any, 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("sxbet POST %s: http %d: %s", path, resp.StatusCode, truncateErrBody(b))
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(b, out); err != nil {
+		return fmt.Errorf("sxbet decode %s: %w (body %s)", path, err, truncateErrBody(b))
+	}
+	return nil
+}
+
+func (c *Client) doDELETEJSON(ctx context.Context, apiKey, path string, body any, out any) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.baseURL+path, reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	if k := strings.TrimSpace(apiKey); k != "" {
+		req.Header.Set(apiKeyHeader, k)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("sxbet DELETE %s: http %d: %s", path, resp.StatusCode, truncateErrBody(b))
 	}
 	if out == nil {
 		return nil
@@ -364,19 +564,18 @@ func saltToUint(salt string) string {
 }
 
 func formatOdds(price float64) string {
-	// taker 限价 → 1e20；向下对齐到 0.125% 阶梯（oddsLadderStepSize=125 → step=125e15）
-	const step = 125e15
-	raw := price * oddsScale
-	if raw < step {
-		raw = step
+	// SX OBv3 概率赔率（1e20 标度）：向下对齐到 0.125% 阶梯（oddsLadderStepSize=125 → step=125e15）。
+	// 必须使用 big.Int 整数乘法，避免 float64 在 1e20 数量级出现末尾脏位导致 INVALID_ODDS_LADDER。
+	const stepProb = 0.00125
+	ticks := int64(math.Floor((price + 1e-12) / stepProb))
+	if ticks < 1 {
+		ticks = 1
 	}
-	aligned := math.Floor(raw/step) * step
-	i := new(big.Int)
-	new(big.Float).SetFloat64(aligned).Int(i)
-	if i.Sign() <= 0 {
-		return "0"
+	if ticks > 799 {
+		ticks = 799
 	}
-	return i.String()
+	stepBig := big.NewInt(125_000_000_000_000_000) // 1.25e17 = 0.00125 * 1e20
+	return new(big.Int).Mul(big.NewInt(ticks), stepBig).String()
 }
 
 func formatBaseUnits(qty float64) string {
@@ -411,4 +610,28 @@ func parseBaseUnits(s string) float64 {
 
 func parseFloat(s string) (float64, error) {
 	return strconv.ParseFloat(s, 64)
+}
+
+func parseOdds(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	n := new(big.Int)
+	if _, ok := n.SetString(s, 10); !ok {
+		f, err := parseFloat(s)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0
+		}
+		if f > 1 {
+			return f / oddsScale
+		}
+		return f
+	}
+	f := new(big.Float).SetInt(n)
+	out, _ := new(big.Float).Quo(f, big.NewFloat(oddsScale)).Float64()
+	if math.IsNaN(out) || math.IsInf(out, 0) {
+		return 0
+	}
+	return out
 }

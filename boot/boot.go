@@ -7,6 +7,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/backtest"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
+	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook"
@@ -51,6 +52,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(synthetic.NewSync)
 	_ = c.Provide(backtest.NewReplay)
 	_ = c.Provide(strategyentry.NewEntry)
+	_ = c.Provide(makerarb.NewBotEntry)
 	_ = c.Provide(marketsync.NewMarketSync)
 	_ = c.Provide(marketmap.NewMarketMap)
 	_ = c.Provide(statcollect.NewCollect)
@@ -70,6 +72,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(mysql.NewPlatformImpl)
 	_ = c.Provide(mysql.NewAccountImpl)
 	_ = c.Provide(mysql.NewConfigStrategyThresholdImpl)
+	_ = c.Provide(mysql.NewConfigStrategyMarkerImpl)
 	_ = c.Provide(mysql.NewConfigStrategyFeeImpl)
 	_ = c.Provide(mysql.NewConfigStrategyImpl)
 	_ = c.Provide(mysql.NewStatKVImpl)

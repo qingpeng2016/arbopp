@@ -284,6 +284,7 @@ func SendSxbet(sxbet httprepo.SxbetRepo, cred SxbetCreds, oc *persistententity.M
 	if sxbet == nil || oc == nil || qty <= 0 || !cred.OK {
 		return out, nil
 	}
+	preAPI := time.Now().UnixMilli()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	resp, err := sxbet.PlaceIOCOrder(ctx, cred.Account, httpentity.SxbetPlaceOrderReq{
@@ -293,6 +294,8 @@ func SendSxbet(sxbet httprepo.SxbetRepo, cred SxbetCreds, oc *persistententity.M
 		Quantity:      qty,
 		ClientOrderID: out.ClientOrderID,
 	})
+	known := time.Now().UnixMilli()
+	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 	if err != nil || resp == nil {
 		if err == nil {
 			err = errEmptyOrder

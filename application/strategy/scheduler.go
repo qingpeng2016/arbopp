@@ -10,6 +10,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/backtest"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
 	historysynthetic "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
+	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook"
@@ -44,6 +45,7 @@ type Scheduler struct {
 	syntheticHistorySync *historysynthetic.Sync
 	backtestReplay       *backtest.Replay
 	strategyEntry        *strategyentry.Entry
+	makerArb             *makerarb.BotEntry
 	marketSync      *marketsync.MarketSync
 	marketMap       *marketmap.MarketMap
 	statCollect     *statcollect.Collect
@@ -64,6 +66,7 @@ func NewScheduler(
 	syntheticHistorySync *historysynthetic.Sync,
 	backtestReplay *backtest.Replay,
 	strategyEntry *strategyentry.Entry,
+	makerArb *makerarb.BotEntry,
 	marketSync *marketsync.MarketSync,
 	marketMap *marketmap.MarketMap,
 	statCollect *statcollect.Collect,
@@ -78,6 +81,7 @@ func NewScheduler(
 		syntheticHistorySync: syntheticHistorySync,
 		backtestReplay:       backtestReplay,
 		strategyEntry:        strategyEntry,
+		makerArb:             makerArb,
 		marketSync:      marketSync,
 		marketMap:       marketMap,
 		statCollect:     statCollect,
@@ -128,6 +132,9 @@ func (s *Scheduler) Handle() {
 		if _, exists := want[jobName]; !exists {
 			if jobName == scheduleModule+"-"+strategyentry.TaskName && s.strategyEntry != nil {
 				s.strategyEntry.Stop()
+			}
+			if jobName == scheduleModule+"-"+makerarb.TaskName && s.makerArb != nil {
+				s.makerArb.Stop()
 			}
 			if jobName == scheduleModule+"-orderbook" && s.orderBook != nil {
 				s.orderBook.StopPoll()
@@ -252,6 +259,9 @@ func (s *Scheduler) Stop() error {
 	if s.strategyEntry != nil {
 		s.strategyEntry.Stop()
 	}
+	if s.makerArb != nil {
+		s.makerArb.Stop()
+	}
 	if s.orderBook != nil {
 		s.orderBook.StopPoll()
 	}
@@ -322,6 +332,12 @@ func (s *Scheduler) getHandleFunc(module, taskName string) func() {
 		return func() {
 			if s.strategyEntry != nil {
 				s.strategyEntry.Run(context.Background())
+			}
+		}
+	case makerarb.TaskName:
+		return func() {
+			if s.makerArb != nil {
+				s.makerArb.Run(context.Background())
 			}
 		}
 	case wsbookflush.TaskName:

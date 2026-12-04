@@ -1,0 +1,898 @@
+package makerarb
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	"go.uber.org/zap"
+)
+
+// SXQuoteClient SX Bet 挂/撤/心跳抽象接口（便于单测 mock）。
+type SXQuoteClient interface {
+	PlaceGTCOrder(ctx context.Context, acc httpentity.SxbetAccount, req httpentity.SxbetPlaceOrderReq) (*httprepo.SxbetPlaceOrderResult, error)
+	CancelOrdersByID(ctx context.Context, acc httpentity.SxbetAccount, orderIDs []string) (*httpentity.SxbetCancelOrdersData, error)
+	CancelAllOrders(ctx context.Context, acc httpentity.SxbetAccount) error
+	SendHeartbeat(ctx context.Context, acc httpentity.SxbetAccount, timeoutSeconds int) (*httpentity.SxbetHeartbeatData, error)
+	GetUserFees(ctx context.Context, acc httpentity.SxbetAccount) (*httpentity.SxbetUserFees, error)
+}
+
+type quoteSlotKey struct {
+	MarketHash string
+	BuyYes     bool
+}
+
+// EngineStat 运行态关键指标快照（用于日志、监控与测试断言）。
+type EngineStat struct {
+	ActiveQuotes         int
+	RealOrderCount       int64
+	SimOrderCount        int64
+	TotalExposureUSDC    float64
+	ConsecutiveHedgeFail int
+	GlobalTripped        bool
+	GlobalTripReason     string
+}
+
+// Engine Maker 挂单套利核心状态机（完全独立于 strategy_entry）。
+type Engine struct {
+	sx     SXQuoteClient
+	hedger *Hedger
+
+	mu                   sync.Mutex
+	cfg                  Config
+	creds                AccountCreds
+	pairsByHash          map[string]QuotePair
+	knownPairsByHash     map[string]QuotePair // 历史配对缓存：防止移出监控瞬间收到成交时漏对冲
+	tokenToSlots         map[string][]quoteSlotKey // Poly 对侧 token → 关联的 SX 摊位
+	polyBooks            map[string]PolyBookSnapshot
+	activeQuotes         map[quoteSlotKey]*ActiveQuote
+	orderIDToSlot        map[string]quoteSlotKey
+	inFlightSlots        map[quoteSlotKey]bool      // 单摊位并发网络 I/O 互斥占坑，杜绝重复挂单
+	dirtySlots           map[quoteSlotKey]time.Time // I/O 期间合并的新行情时间戳
+	cancelEpoch          uint64                     // 全局撤单版本号，防 in-flight 落簿变成孤儿单
+	marketExposureUSDC   map[string]float64         // map_key → 累计已成交敞口
+	totalExposureUSDC    float64
+	marketCooldownUntil  map[string]time.Time // map_key → 冷却截止
+	consecutiveHedgeFail int
+	globalTripped        bool
+	globalTripReason     string
+
+	realOrderCount atomic.Int64 // 进程实盘成交对冲次数（对应 max_order_count）
+	simOrderCount  atomic.Int64 // 进程模拟盘成交对冲次数
+	seq            atomic.Int64
+}
+
+func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
+	return &Engine{
+		sx:                  sx,
+		hedger:              hedger,
+		cfg:                 cfg,
+		pairsByHash:         make(map[string]QuotePair),
+		knownPairsByHash:    make(map[string]QuotePair),
+		tokenToSlots:        make(map[string][]quoteSlotKey),
+		polyBooks:           make(map[string]PolyBookSnapshot),
+		activeQuotes:        make(map[quoteSlotKey]*ActiveQuote),
+		orderIDToSlot:       make(map[string]quoteSlotKey),
+		inFlightSlots:       make(map[quoteSlotKey]bool),
+		dirtySlots:          make(map[quoteSlotKey]time.Time),
+		marketExposureUSDC:  make(map[string]float64),
+		marketCooldownUntil: make(map[string]time.Time),
+	}
+}
+
+// UpdateConfig 热更新来自 config_strategy_marker 的配置；若关闭 enabled 或切换模拟/实盘模式则立即撤光全部挂单。
+func (e *Engine) UpdateConfig(ctx context.Context, cfg Config) {
+	e.mu.Lock()
+	old := e.cfg
+	e.cfg = cfg
+	reason := ""
+	switch {
+	case !cfg.Enabled:
+		reason = "config_disabled"
+	case old.SimOrdersEnabled != cfg.SimOrdersEnabled:
+		reason = "sim_mode_switched"
+	case (old.AllowLiveEvent && !cfg.AllowLiveEvent) || (old.AllowPreEvent && !cfg.AllowPreEvent):
+		reason = "event_phase_restricted"
+	}
+	e.mu.Unlock()
+	if reason != "" {
+		e.CancelAllActive(ctx, reason)
+	}
+}
+
+// UpdateCreds 热更新账号凭据。
+func (e *Engine) UpdateCreds(creds AccountCreds) {
+	e.mu.Lock()
+	e.creds = creds
+	e.mu.Unlock()
+}
+
+// SetPairs 刷新当前监控配对表；已移出监控集合的场次自动撤掉对应挂单，但历史配对仍保留以便补对冲。
+func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
+	newByHash := make(map[string]QuotePair, len(pairs))
+	newTokenToSlots := make(map[string][]quoteSlotKey, len(pairs)*2)
+	for _, p := range pairs {
+		newByHash[p.SXMarketHash] = p
+		// 左摊位：SX BuyYes=true ← 盯 Poly NoTokenID
+		if p.PolyNoTokenID != "" {
+			newTokenToSlots[p.PolyNoTokenID] = append(newTokenToSlots[p.PolyNoTokenID], quoteSlotKey{
+				MarketHash: p.SXMarketHash,
+				BuyYes:     true,
+			})
+		}
+		// 右摊位：SX BuyYes=false ← 盯 Poly YesTokenID
+		if p.PolyYesTokenID != "" {
+			newTokenToSlots[p.PolyYesTokenID] = append(newTokenToSlots[p.PolyYesTokenID], quoteSlotKey{
+				MarketHash: p.SXMarketHash,
+				BuyYes:     false,
+			})
+		}
+	}
+
+	e.mu.Lock()
+	for h, p := range newByHash {
+		e.knownPairsByHash[h] = p
+	}
+	var stale []*ActiveQuote
+	for slot, q := range e.activeQuotes {
+		if _, ok := newByHash[slot.MarketHash]; !ok {
+			stale = append(stale, q)
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+		}
+	}
+	e.pairsByHash = newByHash
+	e.tokenToSlots = newTokenToSlots
+	creds := e.creds
+	e.mu.Unlock()
+
+	for _, q := range stale {
+		e.cancelOneQuote(ctx, creds, q, "pair_removed")
+	}
+}
+
+// OnPolyBookUpdate 收到 Polymarket WS 盘口更新 → 立即评估关联的 SX 摊位并执行挂/撤/改。
+func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, now time.Time) {
+	tokenID := strings.TrimSpace(snap.TokenID)
+	if tokenID == "" {
+		return
+	}
+	e.mu.Lock()
+	e.polyBooks[tokenID] = snap
+	slots := append([]quoteSlotKey(nil), e.tokenToSlots[tokenID]...)
+	e.mu.Unlock()
+
+	for _, slot := range slots {
+		e.evaluateSlot(ctx, slot, now)
+	}
+}
+
+// evaluateSlot 对单个 SX 摊位串行化执行健康检查、定价、非对称改价与网络发单（杜绝并发双挂单）。
+func (e *Engine) evaluateSlot(ctx context.Context, slot quoteSlotKey, now time.Time) {
+	e.mu.Lock()
+	if e.inFlightSlots[slot] {
+		e.dirtySlots[slot] = now
+		e.mu.Unlock()
+		return
+	}
+	e.inFlightSlots[slot] = true
+	e.mu.Unlock()
+
+	curNow := now
+	for {
+		e.evaluateSlotOnce(ctx, slot, curNow)
+		e.mu.Lock()
+		nextNow, dirty := e.dirtySlots[slot]
+		if !dirty {
+			delete(e.inFlightSlots, slot)
+			e.mu.Unlock()
+			return
+		}
+		delete(e.dirtySlots, slot)
+		e.mu.Unlock()
+		curNow = nextNow
+	}
+}
+
+func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now time.Time) {
+	e.mu.Lock()
+	cfg := e.cfg
+	creds := e.creds
+	epoch := e.cancelEpoch
+	pair, ok := e.pairsByHash[slot.MarketHash]
+	if !ok {
+		if active := e.activeQuotes[slot]; active != nil {
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, active.OrderID)
+			e.mu.Unlock()
+			e.cancelOneQuote(ctx, creds, active, "pair_removed")
+			return
+		}
+		e.mu.Unlock()
+		return
+	}
+	active := e.activeQuotes[slot]
+	hedgeToken, _ := pair.HedgeTokenForSide(slot.BuyYes)
+	snap := e.polyBooks[hedgeToken]
+
+	// 1. 前置全局/单场风控闸门检查
+	blockReason := e.checkTradeGateLocked(pair, cfg, creds, now)
+	if blockReason != "" {
+		if active != nil {
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, active.OrderID)
+			e.mu.Unlock()
+			e.cancelOneQuote(ctx, creds, active, blockReason)
+			return
+		}
+		e.mu.Unlock()
+		return
+	}
+
+	// 2. 计算剩余可用敞口额度
+	remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
+	isLive := pair.IsLive(now)
+	desired := ComputeDesiredQuote(snap, isLive, remBudget, cfg)
+	health := CheckPolyHealth(snap, desired.Shares, now, cfg)
+	decision := DecideQuoteAction(active, desired, health, now, cfg)
+
+	switch decision.Action {
+	case ActionNoop:
+		e.mu.Unlock()
+		return
+	case ActionCancel:
+		if active != nil {
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, active.OrderID)
+		}
+		e.mu.Unlock()
+		if active != nil {
+			e.cancelOneQuote(ctx, creds, active, decision.Reason)
+		}
+		return
+	case ActionReplace:
+		old := active
+		if old != nil {
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, old.OrderID)
+		}
+		e.mu.Unlock()
+		// 先撤旧单再挂新单（先保命撤走过时价，绝不双单叠加敞口）
+		if old != nil {
+			e.cancelOneQuote(ctx, creds, old, decision.Reason)
+		}
+		e.placeOneQuote(ctx, slot, pair, desired, cfg, creds, epoch, now)
+		return
+	case ActionPlace:
+		e.mu.Unlock()
+		e.placeOneQuote(ctx, slot, pair, desired, cfg, creds, epoch, now)
+		return
+	default:
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) checkTradeGateLocked(pair QuotePair, cfg Config, creds AccountCreds, now time.Time) string {
+	if !cfg.Enabled {
+		return "strategy_disabled"
+	}
+	if e.globalTripped {
+		return "global_circuit_breaker:" + e.globalTripReason
+	}
+	if !cfg.SimOrdersEnabled {
+		if !creds.SXOK || !creds.PolyOK {
+			return "missing_live_credentials"
+		}
+		if cfg.MaxOrderCount > 0 && e.realOrderCount.Load() >= cfg.MaxOrderCount {
+			return "max_order_count_reached"
+		}
+	}
+	isLive := pair.IsLive(now)
+	if isLive && !cfg.AllowLiveEvent {
+		return "live_event_disallowed"
+	}
+	if !isLive && !cfg.AllowPreEvent {
+		return "pre_event_disallowed"
+	}
+	if until, ok := e.marketCooldownUntil[pair.MapKey]; ok && now.Before(until) {
+		return "market_in_cooldown"
+	}
+	return ""
+}
+
+func (e *Engine) remainingBudgetLocked(mapKey string, cfg Config) float64 {
+	remMarket := math.MaxFloat64
+	if cfg.MaxMarketExposureUSDC > 0 {
+		remMarket = cfg.MaxMarketExposureUSDC - e.marketExposureUSDC[mapKey]
+	}
+	remTotal := math.MaxFloat64
+	if cfg.MaxTotalExposureUSDC > 0 {
+		remTotal = cfg.MaxTotalExposureUSDC - e.totalExposureUSDC
+	}
+	rem := math.Min(remMarket, remTotal)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (e *Engine) placeOneQuote(
+	ctx context.Context,
+	slot quoteSlotKey,
+	pair QuotePair,
+	desired DesiredQuote,
+	cfg Config,
+	creds AccountCreds,
+	epoch uint64,
+	now time.Time,
+) {
+	cid := fmt.Sprintf("mk%d_%d", now.Unix(), e.seq.Add(1))
+	if cfg.SimOrdersEnabled {
+		oid := "sim_sx_" + strconv.FormatInt(e.seq.Add(1), 36)
+		q := &ActiveQuote{
+			OrderID:        oid,
+			ClientOrderID:  cid,
+			MarketHash:     slot.MarketHash,
+			BuyYes:         slot.BuyYes,
+			Price:          desired.Price,
+			Shares:         desired.Shares,
+			StakeUSDC:      desired.StakeUSDC,
+			PolyRefAsk:     desired.PolyAsk,
+			PlacedAt:       now,
+			LastRepricedAt: now,
+			SimOrder:       true,
+		}
+		e.mu.Lock()
+		if e.cancelEpoch == epoch && e.cfg.Enabled && e.cfg.SimOrdersEnabled && !e.globalTripped {
+			if _, ok := e.pairsByHash[slot.MarketHash]; ok {
+				if _, exists := e.activeQuotes[slot]; !exists {
+					e.activeQuotes[slot] = q
+					e.orderIDToSlot[oid] = slot
+				}
+			}
+		}
+		e.mu.Unlock()
+		logger.DebugZ(ctx, "maker_arb-sim-quote-placed",
+			zap.String("map_key", pair.MapKey),
+			zap.String("market_hash", slot.MarketHash),
+			zap.Bool("buy_yes", slot.BuyYes),
+			zap.Float64("price", desired.Price),
+			zap.Float64("stake_usdc", desired.StakeUSDC),
+			zap.Float64("shares", desired.Shares),
+			zap.Float64("poly_ask", desired.PolyAsk),
+			zap.Float64("expected_edge", desired.ExpectedEdge))
+		return
+	}
+
+	if e.sx == nil {
+		return
+	}
+	res, err := e.sx.PlaceGTCOrder(ctx, creds.SX, httpentity.SxbetPlaceOrderReq{
+		MarketHash:    slot.MarketHash,
+		BuyYes:        slot.BuyYes,
+		Price:         desired.Price,
+		Quantity:      desired.StakeUSDC,
+		ClientOrderID: cid,
+		PostOnly:      true,
+		ExpirySec:     1800,
+	})
+	if err != nil {
+		logger.WarnZ(ctx, "maker_arb-sx-place-gtc-err",
+			zap.String("map_key", pair.MapKey),
+			zap.Bool("buy_yes", slot.BuyYes),
+			zap.Float64("price", desired.Price),
+			zap.Error(err))
+		return
+	}
+	if res == nil || strings.TrimSpace(res.OrderID) == "" {
+		return
+	}
+	// postOnly 撞盘直接被拒（POST_ONLY_WOULD_CROSS）时不记入活跃挂单
+	if strings.EqualFold(res.RawError, "POST_ONLY_WOULD_CROSS") || strings.EqualFold(res.State, "INACTIVE") || strings.EqualFold(res.State, "CANCELLED") {
+		logger.InfoZ(ctx, "maker_arb-sx-post-only-rejected",
+			zap.String("map_key", pair.MapKey),
+			zap.String("order_id", res.OrderID),
+			zap.String("state", res.State),
+			zap.String("reason", res.RawError))
+		return
+	}
+
+	q := &ActiveQuote{
+		OrderID:        res.OrderID,
+		ClientOrderID:  cid,
+		MarketHash:     slot.MarketHash,
+		BuyYes:         slot.BuyYes,
+		Price:          desired.Price,
+		Shares:         desired.Shares,
+		StakeUSDC:      desired.StakeUSDC,
+		PolyRefAsk:     desired.PolyAsk,
+		PlacedAt:       now,
+		LastRepricedAt: now,
+		SimOrder:       false,
+	}
+	e.mu.Lock()
+	_, pairStillActive := e.pairsByHash[slot.MarketHash]
+	abortReason := ""
+	switch {
+	case e.cancelEpoch != epoch:
+		abortReason = "cancelled_while_inflight"
+	case !e.cfg.Enabled || e.cfg.SimOrdersEnabled || e.globalTripped:
+		abortReason = "gate_closed_while_inflight"
+	case !pairStillActive:
+		abortReason = "pair_removed_while_inflight"
+	}
+	if abortReason != "" {
+		curCreds := e.creds
+		e.mu.Unlock()
+		e.cancelOneQuote(ctx, curCreds, q, abortReason)
+		return
+	}
+	e.activeQuotes[slot] = q
+	e.orderIDToSlot[res.OrderID] = slot
+	e.mu.Unlock()
+	logger.InfoZ(ctx, "maker_arb-sx-quote-placed",
+		zap.String("map_key", pair.MapKey),
+		zap.String("order_id", res.OrderID),
+		zap.Bool("buy_yes", slot.BuyYes),
+		zap.Float64("price", desired.Price),
+		zap.Float64("stake_usdc", desired.StakeUSDC),
+		zap.Float64("poly_ask", desired.PolyAsk))
+}
+
+func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *ActiveQuote, reason string) {
+	if q == nil {
+		return
+	}
+	if q.SimOrder {
+		logger.DebugZ(ctx, "maker_arb-sim-quote-cancelled",
+			zap.String("order_id", q.OrderID),
+			zap.String("market_hash", q.MarketHash),
+			zap.Bool("buy_yes", q.BuyYes),
+			zap.String("reason", reason))
+		return
+	}
+	if e.sx == nil || !creds.SXOK {
+		return
+	}
+	if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID}); err != nil {
+		logger.WarnZ(ctx, "maker_arb-sx-cancel-err",
+			zap.String("order_id", q.OrderID),
+			zap.String("reason", reason),
+			zap.Error(err))
+		return
+	}
+	logger.InfoZ(ctx, "maker_arb-sx-quote-cancelled",
+		zap.String("order_id", q.OrderID),
+		zap.String("market_hash", q.MarketHash),
+		zap.Bool("buy_yes", q.BuyYes),
+		zap.String("reason", reason))
+}
+
+// OnSXOrderUpdate 处理 account:orders_v3_#{address} 私有推送，保持本地挂单表与交易所完全同步。
+func (e *Engine) OnSXOrderUpdate(ctx context.Context, ev SXOrderEvent, now time.Time) {
+	if ev.OrderID == "" {
+		return
+	}
+	if ev.Status == "ACTIVE" {
+		// 部分成交后同步更新本地剩余挂单本金与份额
+		if ev.RemainingUSDC > 0 {
+			e.mu.Lock()
+			if slot, ok := e.orderIDToSlot[ev.OrderID]; ok {
+				if cur := e.activeQuotes[slot]; cur != nil && cur.OrderID == ev.OrderID {
+					cur.StakeUSDC = ev.RemainingUSDC
+					if cur.Price > 0 && cur.Price < 1 {
+						cur.Shares = stakeToExpectedNetShares(ev.RemainingUSDC, cur.Price, e.cfg.SxMakerFeeRate)
+					}
+				}
+			}
+			e.mu.Unlock()
+		}
+		return
+	}
+	if ev.Status != "INACTIVE" {
+		return
+	}
+	e.mu.Lock()
+	slot, ok := e.orderIDToSlot[ev.OrderID]
+	if ok {
+		if cur := e.activeQuotes[slot]; cur != nil && cur.OrderID == ev.OrderID {
+			delete(e.activeQuotes, slot)
+		}
+		delete(e.orderIDToSlot, ev.OrderID)
+	}
+	if ev.InactiveReason == "MARKET_HALTED" {
+		pair, exists := e.pairsByHash[ev.MarketHash]
+		if !exists {
+			pair, exists = e.knownPairsByHash[ev.MarketHash]
+		}
+		if exists {
+			// 封盘短暂冷却 15 秒，等盘口重开稳定后再挂
+			until := now.Add(15 * time.Second)
+			if cur := e.marketCooldownUntil[pair.MapKey]; until.After(cur) {
+				e.marketCooldownUntil[pair.MapKey] = until
+			}
+		}
+	}
+	e.mu.Unlock()
+	logger.InfoZ(ctx, "maker_arb-sx-order-inactive",
+		zap.String("order_id", ev.OrderID),
+		zap.String("market_hash", ev.MarketHash),
+		zap.String("reason", ev.InactiveReason))
+}
+
+// OnSXFill 处理 account:fills_v3_#{address} 私有推送：一旦 Maker 挂单成交，毫秒级去 Polymarket 对冲。
+func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
+	if !ev.IsMaker {
+		return HedgeOutcome{}
+	}
+	if ev.Status != "MATCHED" && ev.Status != "LOCKED" {
+		if ev.Status == "FAILED" {
+			notification.SendErrorLog(ctx, "maker_arb-sx-fill-lock-failed",
+				zap.String("fill_id", ev.FillID),
+				zap.String("order_id", ev.OrderID),
+				zap.String("market_hash", ev.MarketHash))
+		}
+		return HedgeOutcome{}
+	}
+
+	e.mu.Lock()
+	pair, ok := e.pairsByHash[ev.MarketHash]
+	if !ok {
+		// 若该场次刚被移出监控但旧单在撤单途中已被吃掉，仍必须从历史配对缓存取出并立刻对冲！
+		pair, ok = e.knownPairsByHash[ev.MarketHash]
+	}
+	cfg := e.cfg
+	creds := e.creds
+	e.mu.Unlock()
+	if !ok {
+		return HedgeOutcome{FillID: ev.FillID, Failed: true, ErrMsg: "unknown_sx_market_hash"}
+	}
+
+	now := ev.ReceivedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	outcome := e.hedger.HedgeFill(
+		ctx,
+		pair,
+		ev,
+		creds.Poly,
+		creds.PolyOK,
+		func(tokenID string) (PolyBookSnapshot, bool) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			s, exists := e.polyBooks[tokenID]
+			return s, exists
+		},
+		cfg,
+		cfg.SimOrdersEnabled,
+		now,
+	)
+	if outcome.Duplicate {
+		return outcome
+	}
+
+	// 更新计数、敞口与熔断风控状态
+	needCancelAll := false
+	tripReason := ""
+
+	e.mu.Lock()
+	if cfg.SimOrdersEnabled {
+		e.simOrderCount.Add(1)
+	} else {
+		cnt := e.realOrderCount.Add(1)
+		if cfg.MaxOrderCount > 0 && cnt >= cfg.MaxOrderCount {
+			needCancelAll = true
+			tripReason = "max_order_count_reached"
+		}
+	}
+
+	e.marketExposureUSDC[pair.MapKey] += ev.StakeUSDC
+	e.totalExposureUSDC += ev.StakeUSDC
+
+	if outcome.FullyHedged {
+		e.consecutiveHedgeFail = 0
+	} else {
+		e.consecutiveHedgeFail++
+		e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
+		if cfg.MaxConsecutiveHedgeFail > 0 && e.consecutiveHedgeFail >= cfg.MaxConsecutiveHedgeFail {
+			e.globalTripped = true
+			e.globalTripReason = fmt.Sprintf("consecutive_hedge_fail_%d", e.consecutiveHedgeFail)
+			needCancelAll = true
+			tripReason = e.globalTripReason
+		}
+	}
+	e.mu.Unlock()
+
+	if needCancelAll {
+		e.CancelAllActive(ctx, tripReason)
+	}
+
+	logger.InfoZ(ctx, "maker_arb-fill-hedged",
+		zap.String("map_key", pair.MapKey),
+		zap.String("fill_id", ev.FillID),
+		zap.Bool("sim", outcome.SimOrder),
+		zap.Bool("fully_hedged", outcome.FullyHedged),
+		zap.Float64("sx_shares", outcome.SXShares),
+		zap.Float64("sx_avg_px", outcome.SXAvgPrice),
+		zap.Float64("poly_shares", outcome.PolyShares),
+		zap.Float64("poly_avg_px", outcome.PolyAvgPrice),
+		zap.Float64("poly_fee", outcome.PolyFeeUSDC),
+		zap.Float64("locked_pnl", outcome.LockedPnLUSDC),
+		zap.String("err", outcome.ErrMsg))
+	return outcome
+}
+
+// SimulateFill 模拟盘专用：按指定摊位当前虚拟挂单构造 SXFillEvent，完整跑通对冲与落库闭环。
+func (e *Engine) SimulateFill(ctx context.Context, marketHash string, buyYes bool, fillShares float64, now time.Time) (HedgeOutcome, error) {
+	slot := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
+	e.mu.Lock()
+	q := e.activeQuotes[slot]
+	if q == nil {
+		e.mu.Unlock()
+		return HedgeOutcome{}, fmt.Errorf("no active quote for %s buyYes=%v", marketHash, buyYes)
+	}
+	if !q.SimOrder {
+		e.mu.Unlock()
+		return HedgeOutcome{}, fmt.Errorf("quote %s is not a sim order", q.OrderID)
+	}
+	if fillShares <= 0 || fillShares > q.Shares {
+		fillShares = q.Shares
+	}
+	stake := fillShares * q.Price
+	fillID := fmt.Sprintf("sim_fill_%d_%d", now.UnixNano(), e.seq.Add(1))
+	ev := SXFillEvent{
+		FillID:              fillID,
+		OrderID:             q.OrderID,
+		MarketHash:          q.MarketHash,
+		IsBettingOutcomeOne: q.BuyYes,
+		IsMaker:             true,
+		Status:              "MATCHED",
+		StakeUSDC:           stake,
+		FillOdds:            q.Price,
+		ReturnUSDC:          fillShares,
+		NetReturnUSDC:       fillShares,
+		NetShares:           fillShares,
+		AvgPrice:            q.Price,
+		ClientOrderID:       q.ClientOrderID,
+		ReceivedAt:          now,
+	}
+	// 全额模拟成交后移出活跃模拟簿；部分成交扣减剩余
+	if fillShares >= q.Shares*0.999 {
+		delete(e.activeQuotes, slot)
+		delete(e.orderIDToSlot, q.OrderID)
+	} else {
+		q.Shares -= fillShares
+		q.StakeUSDC -= stake
+	}
+	e.mu.Unlock()
+
+	return e.OnSXFill(ctx, ev), nil
+}
+
+// TickWatchdog 定时风控巡检：检测断流超时、开关关闭、达单量上限、赛前/滚球切换，立刻急撤不合规挂单。
+func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
+	e.mu.Lock()
+	cfg := e.cfg
+	creds := e.creds
+	type cancelItem struct {
+		q      *ActiveQuote
+		reason string
+	}
+	var toCancel []cancelItem
+	for slot, q := range e.activeQuotes {
+		pair, ok := e.pairsByHash[slot.MarketHash]
+		if !ok {
+			toCancel = append(toCancel, cancelItem{q: q, reason: "pair_missing"})
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+			continue
+		}
+		if reason := e.checkTradeGateLocked(pair, cfg, creds, now); reason != "" {
+			toCancel = append(toCancel, cancelItem{q: q, reason: reason})
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+			continue
+		}
+		hedgeToken, _ := pair.HedgeTokenForSide(slot.BuyYes)
+		snap := e.polyBooks[hedgeToken]
+		health := CheckPolyHealth(snap, q.Shares, now, cfg)
+		if !health.Healthy {
+			toCancel = append(toCancel, cancelItem{q: q, reason: health.Reason})
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, item := range toCancel {
+		e.cancelOneQuote(ctx, creds, item.q, item.reason)
+	}
+}
+
+// OnSXPublicBookUpdate 模拟盘专用：收到 SX 公共盘口快照时，若对手卖价 <= 我方虚拟 Maker 挂单价，
+// 说明在真实盘口上该虚拟挂单已被吃掉，自动触发 SimulateFill 跑通模拟对冲与写库闭环。
+func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, bestYesAsk, bestNoAsk float64, now time.Time) {
+	marketHash = strings.TrimSpace(marketHash)
+	if marketHash == "" {
+		return
+	}
+	e.mu.Lock()
+	if !e.cfg.SimOrdersEnabled || !e.cfg.Enabled || e.globalTripped {
+		e.mu.Unlock()
+		return
+	}
+	var triggered []bool
+	if bestYesAsk > 0 && bestYesAsk < 1 {
+		if q := e.activeQuotes[quoteSlotKey{MarketHash: marketHash, BuyYes: true}]; q != nil && q.SimOrder && bestYesAsk <= q.Price+1e-9 {
+			triggered = append(triggered, true)
+		}
+	}
+	if bestNoAsk > 0 && bestNoAsk < 1 {
+		if q := e.activeQuotes[quoteSlotKey{MarketHash: marketHash, BuyYes: false}]; q != nil && q.SimOrder && bestNoAsk <= q.Price+1e-9 {
+			triggered = append(triggered, false)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, buyYes := range triggered {
+		_, _ = e.SimulateFill(ctx, marketHash, buyYes, 0, now)
+	}
+}
+
+// ReconcileExchangeOrders 实盘定时对账：
+//  1. 清理交易所存在、但本地不在账上的孤儿挂单（防止网络超时残留）；
+//  2. 对本地存在、但交易所已消失的订单（可能漏收 WS 推送）移出本地，并回调 fetchMissingFills 补查漏对冲成交。
+func (e *Engine) ReconcileExchangeOrders(
+	ctx context.Context,
+	exchangeOrders []httpentity.SxbetOrderView,
+	fetchMissingFills func(ctx context.Context, q *ActiveQuote) []SXFillEvent,
+) (orphanCancelled int, missingReconciled int) {
+	exMap := make(map[string]httpentity.SxbetOrderView, len(exchangeOrders))
+	for _, o := range exchangeOrders {
+		if id := o.EffectiveOrderID(); id != "" {
+			exMap[id] = o
+		}
+	}
+
+	e.mu.Lock()
+	if e.cfg.SimOrdersEnabled {
+		e.mu.Unlock()
+		return 0, 0
+	}
+	creds := e.creds
+	localIDs := make(map[string]*ActiveQuote, len(e.activeQuotes))
+	var missing []*ActiveQuote
+	for slot, q := range e.activeQuotes {
+		if q.SimOrder || e.inFlightSlots[slot] {
+			continue
+		}
+		localIDs[q.OrderID] = q
+		if _, exists := exMap[q.OrderID]; !exists {
+			missing = append(missing, q)
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+		}
+	}
+	// 检查是否有正在 in-flight 的 marketHash，避免误撤刚发出但尚未落入 activeQuotes 的合法挂单
+	inFlightHashes := make(map[string]bool, len(e.inFlightSlots))
+	for slot, busy := range e.inFlightSlots {
+		if busy {
+			inFlightHashes[slot.MarketHash] = true
+		}
+	}
+	var orphanIDs []string
+	for id, o := range exMap {
+		if _, known := localIDs[id]; known {
+			continue
+		}
+		if inFlightHashes[strings.TrimSpace(o.MarketHash)] {
+			continue
+		}
+		orphanIDs = append(orphanIDs, id)
+	}
+	e.mu.Unlock()
+
+	if len(orphanIDs) > 0 && e.sx != nil && creds.SXOK {
+		if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, orphanIDs); err != nil {
+			logger.WarnZ(ctx, "maker_arb-reconcile-cancel-orphans-err",
+				zap.Int("count", len(orphanIDs)),
+				zap.Error(err))
+		} else {
+			orphanCancelled = len(orphanIDs)
+			logger.InfoZ(ctx, "maker_arb-reconcile-orphans-cancelled", zap.Strings("order_ids", orphanIDs))
+		}
+	}
+
+	for _, q := range missing {
+		missingReconciled++
+		if fetchMissingFills != nil {
+			for _, ev := range fetchMissingFills(ctx, q) {
+				e.OnSXFill(ctx, ev)
+			}
+		}
+	}
+	return orphanCancelled, missingReconciled
+}
+
+// CancelAllActive 紧急清空所有挂单（实盘额外调 DELETE /orders-v3/all 兜底）。
+func (e *Engine) CancelAllActive(ctx context.Context, reason string) {
+	e.mu.Lock()
+	e.cancelEpoch++
+	creds := e.creds
+	sim := e.cfg.SimOrdersEnabled
+	hasReal := false
+	for slot, q := range e.activeQuotes {
+		if !q.SimOrder {
+			hasReal = true
+		}
+		delete(e.activeQuotes, slot)
+		delete(e.orderIDToSlot, q.OrderID)
+	}
+	e.mu.Unlock()
+
+	logger.InfoZ(ctx, "maker_arb-cancel-all-active", zap.String("reason", reason), zap.Bool("sim", sim))
+	if (!sim || hasReal) && e.sx != nil && creds.SXOK {
+		if err := e.sx.CancelAllOrders(ctx, creds.SX); err != nil {
+			logger.WarnZ(ctx, "maker_arb-sx-cancel-all-err", zap.String("reason", reason), zap.Error(err))
+		}
+	}
+}
+
+// Shutdown 优雅停机：先撤光所有挂单，再关闭 Heartbeat 定时器。
+func (e *Engine) Shutdown(ctx context.Context) {
+	e.CancelAllActive(ctx, "shutdown")
+	e.mu.Lock()
+	creds := e.creds
+	sim := e.cfg.SimOrdersEnabled
+	e.mu.Unlock()
+	if !sim && e.sx != nil && creds.SXOK {
+		_, _ = e.sx.SendHeartbeat(ctx, creds.SX, 0)
+	}
+}
+
+// ResetCircuitBreaker 手动复位全局熔断（便于运维/测试）。
+func (e *Engine) ResetCircuitBreaker() {
+	e.mu.Lock()
+	e.globalTripped = false
+	e.globalTripReason = ""
+	e.consecutiveHedgeFail = 0
+	e.mu.Unlock()
+}
+
+// Stat 读取当前引擎运行指标快照。
+func (e *Engine) Stat() EngineStat {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return EngineStat{
+		ActiveQuotes:         len(e.activeQuotes),
+		RealOrderCount:       e.realOrderCount.Load(),
+		SimOrderCount:        e.simOrderCount.Load(),
+		TotalExposureUSDC:    e.totalExposureUSDC,
+		ConsecutiveHedgeFail: e.consecutiveHedgeFail,
+		GlobalTripped:        e.globalTripped,
+		GlobalTripReason:     e.globalTripReason,
+	}
+}
+
+// ActiveQuoteFor 查询指定摊位当前挂单副本（供日志/测试检查）。
+func (e *Engine) ActiveQuoteFor(marketHash string, buyYes bool) (*ActiveQuote, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	q, ok := e.activeQuotes[quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}]
+	if !ok || q == nil {
+		return nil, false
+	}
+	cp := *q
+	return &cp, true
+}
