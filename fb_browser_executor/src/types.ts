@@ -1,0 +1,118 @@
+export type FBBetStatus =
+  | "CONFIRMED"
+  | "DRY_RUN_READY"
+  | "REJECTED_PRECHECK"
+  | "REJECTED_EXCHANGE"
+  | "PENDING_CONFIRM"
+  | "UNKNOWN";
+
+export type WorkerState = "BOOTING" | "READY" | "BUSY" | "NEED_AUTH" | "DEGRADED";
+
+export interface FBPlaceBetReq {
+  client_order_id: string;
+  arb_opp_no?: string;
+  map_key?: string;
+  league_id?: number;
+  match_id: number;
+  market_id: number;
+  market_type: number;
+  period: number;
+  selection_type: number; // 1=Home(主), 2=Away(客), 3=Draw(和)
+  stake: number;
+  expected_odds: number;
+  min_odds: number;
+  currency?: string;
+  odds_accept_policy?: "NONE" | "HIGHER_ONLY";
+  deadline_ms?: number;
+  dry_run?: boolean;
+  match_name?: string;
+  outcome_name?: string;
+  league_name?: string;
+}
+
+export interface FBPlaceBetTiming {
+  recv_ms: number;
+  nav_done_ms: number;
+  quote_verified_ms: number;
+  submit_click_ms: number;
+  exchange_ms: number;
+  known_ms: number;
+}
+
+export interface FBLiveQuoteSnap {
+  market_id: number;
+  selection_type: number;
+  sale_status: number;
+  odds: number;
+  min_stake: number;
+  max_stake: number;
+  raw_url: string;
+}
+
+export interface FBBetSlipVerify {
+  match_text: string;
+  league_text: string;
+  market_text: string;
+  option_text: string;
+  odds: number;
+  min_stake: number;
+  max_stake: number;
+  item_count: number;
+}
+
+export interface FBPlaceBetResp {
+  client_order_id: string;
+  status: FBBetStatus;
+  platform_order_id: string;
+  accepted_odds: number;
+  accepted_stake: number;
+  potential_payout: number;
+  reject_code?: string;
+  reject_reason?: string;
+  live_quote?: FBLiveQuoteSnap;
+  betslip_verify?: FBBetSlipVerify;
+  timing: FBPlaceBetTiming;
+  forensics_path?: string;
+  screenshot_path?: string;
+}
+
+export interface FBOrderStatusResp {
+  client_order_id: string;
+  platform_order_id: string;
+  status: FBBetStatus;
+  accepted_odds: number;
+  accepted_stake: number;
+  reject_reason?: string;
+  updated_at_ms: number;
+}
+
+export interface FBPrewarmReq {
+  match_id: number;
+  league_id?: number;
+  match_name?: string;
+}
+
+export interface FBHealthResp {
+  ok: boolean;
+  state: WorkerState;
+  logged_in: boolean;
+  account_name: string;
+  balance_text: string;
+  current_url: string;
+  active_match_id: number;
+  busy: boolean;
+  idempotency_size: number;
+  recent_sniff_count: number;
+  last_error?: string;
+  updated_at_ms: number;
+}
+
+export interface SniffRecord {
+  ts_ms: number;
+  method: string;
+  url: string;
+  status: number;
+  category: "quote" | "bet" | "order_status" | "match_detail" | "balance" | "other";
+  request_body?: unknown;
+  response_body?: unknown;
+}

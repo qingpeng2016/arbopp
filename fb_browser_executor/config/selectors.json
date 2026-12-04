@@ -1,0 +1,98 @@
+{
+  "baseUrl": "https://www.fb.vip/pc/index.html#/",
+  "matchUrlTemplates": [
+    "https://www.fb.vip/pc/index.html#/?type=5&leagueId={leagueId}"
+  ],
+  "apiMatchers": {
+    "quoteCheckPaths": [
+      "/v1/order/batchBetMatchMarketOfJumpLine",
+      "batchBetMatchMarket"
+    ],
+    "betSubmitPaths": [
+      "/v1/order/bet/singlePass",
+      "/v1/order/bet/",
+      "/order/bet"
+    ],
+    "orderStatusPaths": [
+      "/v1/order/getStakeOrderStatus",
+      "/v1/order/new/bet/list",
+      "/order/bet/list"
+    ],
+    "matchDetailPaths": [
+      "/v1/match/getMatchDetail"
+    ],
+    "balancePaths": [
+      "/v1/user/base",
+      "/user/balance",
+      "/account/balance"
+    ]
+  },
+  "selectors": {
+    "loggedInIndicators": [
+      ".menu-user .menu-user-name .value",
+      ".menu-user-amount .value.amount",
+      ".menu-user"
+    ],
+    "loginModalIndicators": [
+      "input[type='password']",
+      "[class*='login-modal']",
+      "[class*='geetest']",
+      "[class*='slide-verify']"
+    ],
+    "balanceText": [
+      ".menu-user-amount .value.amount",
+      ".menu-user-amount"
+    ],
+    "searchTrigger": [
+      ".menu-search-bar"
+    ],
+    "searchInput": [
+      ".search-content-input",
+      "#menu-search-bar",
+      "input[placeholder='搜索']"
+    ],
+    "betSlipContainer": [
+      ".menu-betting-box"
+    ],
+    "betSlipItem": [
+      ".menu-betting-box .straight-bet-item-info",
+      ".menu-betting-box .match-odd-item"
+    ],
+    "betSlipClearAll": [
+      ".menu-betting-box .clear-btn",
+      ".menu-betting-box .delete-btn"
+    ],
+    "singleTab": [
+      "button:has-text('单注')",
+      "[role='tab']:has-text('单注')"
+    ],
+    "stakeInput": [
+      ".menu-betting-box .amount-input-box input.input-value",
+      ".amount-input-box input.input-value",
+      ".menu-betting-box input[type='number']"
+    ],
+    "submitButton": [
+      ".menu-betting-box .submit-btn",
+      ".submit-btn:has-text('确认投注')"
+    ],
+    "acceptOddsConfirmButton": [
+      "button:has-text('接受赔率')",
+      "button:has-text('接受并投注')",
+      "button:has-text('Accept')"
+    ],
+    "market1X2HeadingKeywords": [
+      "独赢",
+      "全场独赢",
+      "胜平负",
+      "1X2"
+    ],
+    "customOddsButtonTemplate": ""
+  },
+  "blockResourcePatterns": [
+    "*live-stream*",
+    "*animation*tracker*",
+    "*sportradar*widget*",
+    "*.mp4",
+    "*.m3u8"
+  ]
+}
