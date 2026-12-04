@@ -823,13 +823,13 @@ func TestEngineSimModePublicBookAutoFillAndPolyHelpers(t *testing.T) {
 	}
 
 	// SX 公共卖一高于我方买价 -> 不触发模拟成交
-	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price+0.02, 0.90, now)
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price+0.02, 50, 0.90, 50, now)
 	if eng.Stat().SimOrderCount != 0 {
 		t.Fatalf("should NOT fill when SX bestAsk > quote price")
 	}
 
 	// SX 公共卖一跌穿我方买价 -> 自动触发模拟成交 + 写库 is_sim=1
-	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price, 0.90, now)
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price, 50, 0.90, 50, now)
 	if eng.Stat().SimOrderCount != 1 || len(rec.rows) != 2 || rec.rows[0].IsSim != 1 {
 		t.Fatalf("expected auto sim fill on cross: stat=%+v rows=%d", eng.Stat(), len(rec.rows))
 	}
@@ -849,6 +849,103 @@ func TestEngineSimModePublicBookAutoFillAndPolyHelpers(t *testing.T) {
 	}
 	if oid := extractPolyOrderIDFromErr(`http 400: {"error":"no match","orderID":"0xpoly_abc123"}`); oid != "0xpoly_abc123" {
 		t.Fatalf("extractPolyOrderIDFromErr = %q, want 0xpoly_abc123", oid)
+	}
+}
+
+// 场景 18B（仅模拟盘增强）：
+// 1. 场景 4：SX 公共盘口对手卖一深度 < 我方模拟挂单量 -> 触发部分成交并保留残余挂单（1s 内防重复切单）；
+// 2. 场景 5：滚球 1s 延迟窗口内 Poly 卖一跳涨穿破滑点上限 -> 首次 FAK 吃空 -> 二次追单高价止损亏损并触发单场冷却；
+// 3. 实盘模式下 OnSXPublicBookUpdate 彻底空操作，绝不影响实盘。
+func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = true
+	cfg.QuoteSizeUSDC = 20
+	cfg.MinQuoteSizeUSDC = 5
+	cfg.LiveTargetMargin = 0.035
+	cfg.HedgeMaxSlippage = 0.03
+	cfg.HedgeFailCooldownSec = 120
+
+	rec := &mockRecorder{}
+	hedger := NewHedger(&mockPolyClient{}, rec)
+	eng := NewEngine(&mockSXClient{}, hedger, cfg)
+
+	pair := samplePair(now, true) // IsLive=true
+	pair.PolyDelaySec = 1         // 足球滚球 1 秒延迟
+	eng.SetPairs(ctx, []QuotePair{pair})
+
+	// 初始 Poly 卖一 0.44，SX 模拟盘自动挂单
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	q0, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatalf("expected active sim quote")
+	}
+	origShares := q0.Shares
+
+	// --- 场景 4：SX 对手卖一深度只有 8 份（< origShares）-> 触发部分成交 ---
+	hedger.SetSimDelayWait(func(context.Context, time.Duration) {}) // 首次正常对冲不跳价
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q0.Price, 8.0, 0.90, 50, now)
+	if eng.Stat().SimOrderCount != 1 {
+		t.Fatalf("expected 1 partial sim fill, got %d", eng.Stat().SimOrderCount)
+	}
+	qAfterPartial, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatalf("remaining sim quote should stay active after partial fill")
+	}
+	if math.Abs(qAfterPartial.Shares-(origShares-8.0)) > 1e-6 {
+		t.Fatalf("expected remaining shares=%.4f, got %.4f", origShares-8.0, qAfterPartial.Shares)
+	}
+	// 1 秒防抖窗口内相同快照不得重复切单
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q0.Price, 8.0, 0.90, 50, now.Add(300*time.Millisecond))
+	if eng.Stat().SimOrderCount != 1 {
+		t.Fatalf("partial fill debounce within 1s failed: count=%d", eng.Stat().SimOrderCount)
+	}
+
+	// --- 场景 5：1.2s 后模拟成交残余份数，但在 1s Poly 滚球延迟期间场上造点球，Poly 卖一暴涨到 0.54 ---
+	delayCalls := 0
+	hedger.SetSimDelayWait(func(_ context.Context, _ time.Duration) {
+		delayCalls++
+		if delayCalls == 1 {
+			// 在首次等待 1s 期间，Poly 价格从 0.44 跳涨到 0.54（穿破 limit1 = 0.44+0.03 = 0.47）
+			eng.mu.Lock()
+			eng.polyBooks["poly_no_bos"] = PolyBookSnapshot{
+				TokenID: "poly_no_bos", BestBid: 0.52, BestBidSz: 200, BestAsk: 0.54, BestAskSz: 200, UpdatedAt: now.Add(2 * time.Second),
+			}
+			eng.mu.Unlock()
+		}
+	})
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q0.Price, 100.0, 0.90, 50, now.Add(1200*time.Millisecond))
+	if delayCalls != 2 {
+		t.Fatalf("expected 2 delay waits (initial FAK slipped + chase retry), got %d", delayCalls)
+	}
+	if eng.Stat().SimOrderCount != 2 {
+		t.Fatalf("expected 2 sim fills total, got %d", eng.Stat().SimOrderCount)
+	}
+	// 最后一条落库模拟单应当真实记录二次追单高价（0.54）以及止损亏损（并触发单场冷却）
+	lastPolyOrder := rec.rows[len(rec.rows)-1]
+	if gotPx := lastPolyOrder.TradePrice.InexactFloat64(); math.Abs(gotPx-0.54) > 1e-6 {
+		t.Fatalf("expected sim chase hedge price 0.54, got %.4f", gotPx)
+	}
+	eng.mu.Lock()
+	cooldownUntil := eng.marketCooldownUntil[pair.MapKey]
+	eng.mu.Unlock()
+	if !cooldownUntil.After(now.Add(time.Minute)) {
+		t.Fatalf("expected market cooldown triggered on sim slippage loss, got %v", cooldownUntil)
+	}
+
+	// --- 验证实盘模式下 OnSXPublicBookUpdate 彻底空操作，绝不影响实盘 ---
+	liveCfg := cfg
+	liveCfg.SimOrdersEnabled = false
+	eng.UpdateConfig(ctx, liveCfg)
+	prevReal := eng.Stat().RealOrderCount
+	prevSim := eng.Stat().SimOrderCount
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", 0.10, 100, 0.10, 100, now.Add(5*time.Second))
+	if eng.Stat().RealOrderCount != prevReal || eng.Stat().SimOrderCount != prevSim {
+		t.Fatalf("OnSXPublicBookUpdate must be a strict no-op in live mode")
 	}
 }
 

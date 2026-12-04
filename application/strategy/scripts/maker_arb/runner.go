@@ -69,6 +69,7 @@ func NewRunner(d RunnerDeps) *Runner {
 	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
 	engine.SetMetrics(metrics)
+	engine.SetSimHedgeAsync(true) // 仅模拟盘生效：滚球延迟模拟对冲异步执行，不阻塞 SX 公共 WS 读协程
 	return &Runner{
 		markerRepo:      d.MarkerRepo,
 		marketRepo:      d.MarketRepo,
@@ -606,15 +607,17 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 						r.wsBookPusher.Enqueue(row, now)
 					}
 				}
-				bestYesAsk := 0.0
+				bestYesAsk, bestYesAskSz := 0.0, 0.0
 				if len(msg.Asks) > 0 {
 					bestYesAsk = msg.Asks[0].Price
+					bestYesAskSz = msg.Asks[0].Size
 				}
-				bestNoAsk := 0.0
+				bestNoAsk, bestNoAskSz := 0.0, 0.0
 				if len(msg.NotAsks) > 0 {
 					bestNoAsk = msg.NotAsks[0].Price
+					bestNoAskSz = msg.NotAsks[0].Size
 				}
-				r.engine.OnSXPublicBookUpdate(subCtx, msg.ID, bestYesAsk, bestNoAsk, now)
+				r.engine.OnSXPublicBookUpdate(subCtx, msg.ID, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz, now)
 			})
 			if subCtx.Err() != nil {
 				return

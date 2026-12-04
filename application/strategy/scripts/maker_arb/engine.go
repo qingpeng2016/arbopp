@@ -70,6 +70,14 @@ type Engine struct {
 	realOrderCount atomic.Int64 // 进程实盘成交对冲次数（对应 max_order_count）
 	simOrderCount  atomic.Int64 // 进程模拟盘成交对冲次数
 	seq            atomic.Int64
+	simHedgeAsync  bool // 仅模拟盘使用：滚球延迟模拟对冲是否异步执行，避免阻塞 SX WS 读协程
+}
+
+// SetSimHedgeAsync 仅模拟盘生效：设为 true 时，有滚球延迟的模拟对冲放到独立协程执行，确保 SX 公共 WS 零阻塞。
+func (e *Engine) SetSimHedgeAsync(async bool) {
+	e.mu.Lock()
+	e.simHedgeAsync = async
+	e.mu.Unlock()
 }
 
 func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
@@ -644,6 +652,10 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 
 	if outcome.FullyHedged {
 		e.consecutiveHedgeFail = 0
+		// 仅模拟盘：若因滚球延迟跳价导致追单止损亏损（LockedPnLUSDC < 0），按场景 5 触发单场冷却
+		if outcome.SimOrder && outcome.LockedPnLUSDC < -1e-6 {
+			e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
+		}
 	} else {
 		e.consecutiveHedgeFail++
 		e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
@@ -675,19 +687,9 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	return outcome
 }
 
-// SimulateFill 模拟盘专用：按指定摊位当前虚拟挂单构造 SXFillEvent，完整跑通对冲与落库闭环。
-func (e *Engine) SimulateFill(ctx context.Context, marketHash string, buyYes bool, fillShares float64, now time.Time) (HedgeOutcome, error) {
-	slot := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
-	e.mu.Lock()
-	q := e.activeQuotes[slot]
-	if q == nil {
-		e.mu.Unlock()
-		return HedgeOutcome{}, fmt.Errorf("no active quote for %s buyYes=%v", marketHash, buyYes)
-	}
-	if !q.SimOrder {
-		e.mu.Unlock()
-		return HedgeOutcome{}, fmt.Errorf("quote %s is not a sim order", q.OrderID)
-	}
+// consumeSimQuoteLocked 仅模拟盘专用：在持锁状态下扣减/摘除虚拟挂单并构造 SXFillEvent。
+// 调用方必须持有 e.mu。
+func (e *Engine) consumeSimQuoteLocked(slot quoteSlotKey, q *ActiveQuote, fillShares float64, now time.Time) SXFillEvent {
 	if fillShares <= 0 || fillShares > q.Shares {
 		fillShares = q.Shares
 	}
@@ -709,14 +711,38 @@ func (e *Engine) SimulateFill(ctx context.Context, marketHash string, buyYes boo
 		ClientOrderID:       q.ClientOrderID,
 		ReceivedAt:          now,
 	}
-	// 全额模拟成交后移出活跃模拟簿；部分成交扣减剩余
-	if fillShares >= q.Shares*0.999 {
+	// 全额模拟成交或残余不足最小门槛时移出模拟簿；否则按部分成交扣减剩余（场景 4）
+	remShares := q.Shares - fillShares
+	remStake := remShares * q.Price
+	minRemStake := e.cfg.MinQuoteSizeUSDC
+	if minRemStake <= 0 {
+		minRemStake = 1.0
+	}
+	if fillShares >= q.Shares*0.999 || remShares < 0.5 || remStake < minRemStake*0.5 {
 		delete(e.activeQuotes, slot)
 		delete(e.orderIDToSlot, q.OrderID)
 	} else {
-		q.Shares -= fillShares
-		q.StakeUSDC -= stake
+		q.Shares = remShares
+		q.StakeUSDC = remStake
+		q.LastSimPartialAt = now
 	}
+	return ev
+}
+
+// SimulateFill 模拟盘专用：按指定摊位当前虚拟挂单构造 SXFillEvent，完整跑通对冲与落库闭环。
+func (e *Engine) SimulateFill(ctx context.Context, marketHash string, buyYes bool, fillShares float64, now time.Time) (HedgeOutcome, error) {
+	slot := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
+	e.mu.Lock()
+	q := e.activeQuotes[slot]
+	if q == nil {
+		e.mu.Unlock()
+		return HedgeOutcome{}, fmt.Errorf("no active quote for %s buyYes=%v", marketHash, buyYes)
+	}
+	if !q.SimOrder {
+		e.mu.Unlock()
+		return HedgeOutcome{}, fmt.Errorf("quote %s is not a sim order", q.OrderID)
+	}
+	ev := e.consumeSimQuoteLocked(slot, q, fillShares, now)
 	e.mu.Unlock()
 
 	return e.OnSXFill(ctx, ev), nil
@@ -762,9 +788,11 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 	}
 }
 
-// OnSXPublicBookUpdate 模拟盘专用：收到 SX 公共盘口快照时，若对手卖价 <= 我方虚拟 Maker 挂单价，
-// 说明在真实盘口上该虚拟挂单已被吃掉，自动触发 SimulateFill 跑通模拟对冲与写库闭环。
-func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, bestYesAsk, bestNoAsk float64, now time.Time) {
+// OnSXPublicBookUpdate 仅模拟盘专用（实盘首行直接返回，零影响）：
+// 收到 SX 公共盘口快照时，若对手卖价 <= 我方虚拟 Maker 挂单价：
+//   - 按对手卖一真实挂单量（askSz）触发全额或部分成交（场景 4）；
+//   - 对滚球盘按 PolyDelaySec 延迟后读取最新 Poly 盘口模拟滑点与追单强平（场景 5）。
+func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz float64, now time.Time) {
 	marketHash = strings.TrimSpace(marketHash)
 	if marketHash == "" {
 		return
@@ -774,21 +802,52 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 		e.mu.Unlock()
 		return
 	}
-	var triggered []bool
-	if bestYesAsk > 0 && bestYesAsk < 1 {
-		if q := e.activeQuotes[quoteSlotKey{MarketHash: marketHash, BuyYes: true}]; q != nil && q.SimOrder && bestYesAsk <= q.Price+1e-9 {
-			triggered = append(triggered, true)
-		}
+	type simTrigger struct {
+		ev         SXFillEvent
+		asyncDelay bool
 	}
-	if bestNoAsk > 0 && bestNoAsk < 1 {
-		if q := e.activeQuotes[quoteSlotKey{MarketHash: marketHash, BuyYes: false}]; q != nil && q.SimOrder && bestNoAsk <= q.Price+1e-9 {
-			triggered = append(triggered, false)
+	pair := e.pairsByHash[marketHash]
+	hasLiveDelay := pair.IsLive(now) && pair.PolyDelaySec > 0
+	var triggers []simTrigger
+
+	checkSide := func(buyYes bool, bestAsk, bestAskSz float64) {
+		if !(bestAsk > 0 && bestAsk < 1) {
+			return
 		}
+		slot := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
+		q := e.activeQuotes[slot]
+		if q == nil || !q.SimOrder || bestAsk > q.Price+1e-9 {
+			return
+		}
+		fillShares := q.Shares
+		if bestAskSz > 0 && bestAskSz < q.Shares {
+			// 场景 4：部分成交防抖，避免同一条盘口快照 1 秒内反复切单
+			if !q.LastSimPartialAt.IsZero() && now.Sub(q.LastSimPartialAt) < time.Second {
+				return
+			}
+			if bestAskSz < 0.5 {
+				return
+			}
+			fillShares = bestAskSz
+		}
+		ev := e.consumeSimQuoteLocked(slot, q, fillShares, now)
+		triggers = append(triggers, simTrigger{
+			ev:         ev,
+			asyncDelay: e.simHedgeAsync && hasLiveDelay,
+		})
 	}
+
+	checkSide(true, bestYesAsk, bestYesAskSz)
+	checkSide(false, bestNoAsk, bestNoAskSz)
 	e.mu.Unlock()
 
-	for _, buyYes := range triggered {
-		_, _ = e.SimulateFill(ctx, marketHash, buyYes, 0, now)
+	for _, tr := range triggers {
+		if tr.asyncDelay {
+			ev := tr.ev
+			go e.OnSXFill(ctx, ev)
+		} else {
+			e.OnSXFill(ctx, tr.ev)
+		}
 	}
 }
 

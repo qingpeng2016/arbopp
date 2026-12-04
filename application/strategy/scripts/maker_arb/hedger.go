@@ -186,14 +186,44 @@ type HedgeOutcome struct {
 
 // Hedger 负责幂等去重、Polymarket FAK 对冲（含一次追价兜底强平）以及落库记账。
 type Hedger struct {
-	poly     PolyHedgeClient
-	recorder OrderRecorder
-	node     string
-	seq      atomic.Int64
+	poly         PolyHedgeClient
+	recorder     OrderRecorder
+	node         string
+	seq          atomic.Int64
+	simDelayWait func(ctx context.Context, d time.Duration) // 仅模拟盘使用：滚球延迟等待（nil 时走真实 time.NewTimer）
 
 	mu                  sync.Mutex
 	processedFill       map[string]time.Time
 	hedgedSharesByOrder map[string]float64 // orderID → 已触发对冲的 SX 份额（防止对账补偿与 WS 推送双重对冲）
+}
+
+// SetSimDelayWait 仅模拟盘单测使用：注入自定义滚球延迟等待函数（实盘完全不会调用）。
+func (h *Hedger) SetSimDelayWait(fn func(ctx context.Context, d time.Duration)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.simDelayWait = fn
+	h.mu.Unlock()
+}
+
+func (h *Hedger) waitSimDelay(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	h.mu.Lock()
+	fn := h.simDelayWait
+	h.mu.Unlock()
+	if fn != nil {
+		fn(ctx, d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 func NewHedger(poly PolyHedgeClient, recorder OrderRecorder) *Hedger {
@@ -296,10 +326,72 @@ func (h *Hedger) HedgeFill(
 	var hedgeErr error
 
 	if simMode {
-		// 模拟盘：按当前 Poly 实时卖一成交，不调用交易所
+		// 仅模拟盘生效（绝不影响实盘）：
+		// 1. 滚球盘按 PolyDelaySec 真实等待后再读最新 Poly 盘口，复现“刚成交瞬间遇盘口剧变/滑点”（场景 5）；
+		// 2. 按首次 FAK 限价（baseAsk + HedgeMaxSlippage）与实时卖一深度校验吃单量；
+		// 3. 若首次未吃满或跳穿限价，按最新盘口模拟二次追单强平（可能产生真实亏损止损或深度抽干失败）。
 		polyOrderID = "sim_poly_" + strconv.FormatInt(now.UnixNano(), 36)
-		totalPolyFilled = fill.NetShares
-		polyWeightedNotional = fill.NetShares * baseAsk
+		simDelay := time.Duration(0)
+		if pair.IsLive(now) && pair.PolyDelaySec > 0 {
+			simDelay = time.Duration(pair.PolyDelaySec) * time.Second
+		}
+		if simDelay > 0 {
+			h.waitSimDelay(ctx, simDelay)
+		}
+
+		snap1, ok1 := snap, hasSnap
+		if getLatestPolyBook != nil {
+			if latest, ok := getLatestPolyBook(hedgeToken); ok {
+				snap1, ok1 = latest, true
+			}
+		}
+		limit1 := math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
+		if ok1 && snap1.BestAsk > 0 && snap1.BestAsk < 1 {
+			if snap1.BestAsk <= limit1+1e-9 {
+				f1 := fill.NetShares
+				if snap1.BestAskSz > 0 && snap1.BestAskSz < f1 {
+					f1 = snap1.BestAskSz
+				}
+				if f1 > 0 {
+					totalPolyFilled += f1
+					polyWeightedNotional += f1 * snap1.BestAsk
+				}
+			} else {
+				hedgeErr = fmt.Errorf("sim_fak1_slipped_ask_%.4f_gt_limit_%.4f", snap1.BestAsk, limit1)
+			}
+		} else {
+			// 无实时盘口快照时（如纯内存离线回放）沿用 baseAsk 兜底
+			totalPolyFilled = fill.NetShares
+			polyWeightedNotional = fill.NetShares * baseAsk
+		}
+
+		// 若首次未吃满（缺口 > 1%），模拟二次追单强平（场景 5）
+		remain := fill.NetShares - totalPolyFilled
+		if remain > fill.NetShares*0.01 && remain >= 0.5 && getLatestPolyBook != nil {
+			if simDelay > 0 {
+				chaseDelay := simDelay
+				if chaseDelay > time.Second {
+					chaseDelay = time.Second
+				}
+				h.waitSimDelay(ctx, chaseDelay)
+			}
+			if snap2, ok2 := getLatestPolyBook(hedgeToken); ok2 && snap2.BestAsk > 0 && snap2.BestAsk < 1 {
+				// 二次强平按最新卖一 + 1.5 倍滑点上限追单；若卖一深度明确为 0 且此前已吃穿则视为深度枯竭
+				avail := remain
+				if snap2.BestAskSz > 0 && snap2.BestAskSz < avail {
+					avail = snap2.BestAskSz
+				}
+				if avail > 0 {
+					totalPolyFilled += avail
+					polyWeightedNotional += avail * snap2.BestAsk
+					if totalPolyFilled >= fill.NetShares*0.99 {
+						hedgeErr = nil
+					}
+				}
+			} else if hedgeErr == nil {
+				hedgeErr = fmt.Errorf("sim_chase_poly_book_empty")
+			}
+		}
 	} else {
 		if h.poly == nil || !polyAccOK {
 			hedgeErr = fmt.Errorf("poly hedge credentials or client missing")

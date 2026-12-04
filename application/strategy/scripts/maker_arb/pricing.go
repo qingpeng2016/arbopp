@@ -41,17 +41,18 @@ type DesiredQuote struct {
 
 // ActiveQuote 当前在 SX 订单簿上（或模拟簿上）维护的挂单。
 type ActiveQuote struct {
-	OrderID         string
-	ClientOrderID   string
-	MarketHash      string
-	BuyYes          bool
-	Price           float64
-	Shares          float64
-	StakeUSDC       float64
-	PolyRefAsk      float64
-	PlacedAt        time.Time
-	LastRepricedAt  time.Time
-	SimOrder        bool
+	OrderID          string
+	ClientOrderID    string
+	MarketHash       string
+	BuyYes           bool
+	Price            float64
+	Shares           float64
+	StakeUSDC        float64
+	PolyRefAsk       float64
+	PlacedAt         time.Time
+	LastRepricedAt   time.Time
+	LastSimPartialAt time.Time // 仅模拟盘使用：部分成交防抖时间，避免同一盘口快照反复切单
+	SimOrder         bool
 }
 
 // QuoteAction 报价引擎输出的控制动作。
