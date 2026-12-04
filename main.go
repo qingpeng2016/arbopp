@@ -27,7 +27,7 @@ func main() {
 	// 设置应用时区为 UTC（与数据库服务器时区一致）
 	// 这样所有 time.Now() 都会返回 UTC 时间，与数据库时间一致
 	// 如果数据库使用其他时区，可以修改为对应的时区，例如：1
-	// time.Local = constants.BjLocation  // 使用北京时间
+	// time.Local = constants.BjLocation  // 使用北京时间11
 	time.Local = constants.UtcLocation // 使用 UTC 时区（与数据库一致）
 
 	container := boot.BuildContainer()
