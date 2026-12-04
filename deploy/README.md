@@ -23,14 +23,14 @@ chmod +x deploy-service.sh deploy-backend.sh
 | `SXBET` | `NODE_SXBET_HOST` | `--node=SXBET` | 同 ALL |
 | 省略节点 | 同 `ALL` | `--node=ALL` | 同 `ALL` |
 
-单机 ALL 示例（`ubuntu@18.176.194.218`，密钥 `/Users/qing/aws/arb-aws-key-jd.pem`）：
+单机 ALL 示例（`ubuntu@54.170.28.253`，密钥 `~/.ssh/id_rsa`）：
 
 ```bash
-# .deploy.env: NODE_ALL_HOST=18.176.194.218 NODE_ALL_SSH_KEY=/Users/qing/aws/arb-aws-key-jd.pem
+# .deploy.env: NODE_ALL_HOST=54.170.28.253 NODE_ALL_SSH_KEY=~/.ssh/id_rsa
 DEPLOY_UPLOAD_CONF=1 ./deploy-service.sh v2 deploy ALL   # 上传本机 conf/test.conf.yaml
 ./deploy-service.sh v2 deploy ALL                        # 仅用 git 里 conf/test.conf.yaml
 # 远端: go run main.go --run_conf=test --run_bot=true --node=ALL
-# 等价 SSH: ssh -i /Users/qing/aws/arb-aws-key-jd.pem ubuntu@18.176.194.218
+# 等价 SSH: ssh -i ~/.ssh/id_rsa ubuntu@54.170.28.253
 ```
 
 - 爱尔兰 Poly + 东京 Predict（**relay 私网**）：`docs/sql/node_route_install_2node_ie_jp_private.sql`
