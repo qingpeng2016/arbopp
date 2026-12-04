@@ -143,32 +143,58 @@ func ComputeDesiredQuote(snap PolyBookSnapshot, isLive bool, remainingBudgetUSDC
 		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "no_positive_margin"}
 	}
 
-	// 计算目标本金：受 quote_size_usdc 和剩余可用敞口约束
-	targetStake := cfg.QuoteSizeUSDC
-	if remainingBudgetUSDC < targetStake {
-		targetStake = remainingBudgetUSDC
+	// 计算单位净份额对应的双边合计总成本：sxUnitNetCost + polyEff（每份赛后固定兑付 $1.00）
+	sxUnitNetCost := price
+	if cfg.SxMakerFeeRate > 0 && cfg.SxMakerFeeRate < 0.5 {
+		sxUnitNetCost = price / (1.0 - cfg.SxMakerFeeRate*(1.0-price))
 	}
-	if targetStake < cfg.MinQuoteSizeUSDC || targetStake <= 0 {
-		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "below_min_quote_size"}
+	unitCombinedCost := sxUnitNetCost + polyEff
+	if !(unitCombinedCost > 0) {
+		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "invalid_unit_cost"}
 	}
 
-	// SX 挂单输入的是本金（stake），净兑付份额 shares = stake / price（若含 maker fee 扣利润）
-	shares := stakeToExpectedNetShares(targetStake, price, cfg.SxMakerFeeRate)
-	if shares <= 0 {
-		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "invalid_shares"}
-	}
-	// 对冲腿在 Poly 买 shares 份所需成本也受剩余资金保护
-	polyNotional := shares * polyEff
-	if polyNotional > remainingBudgetUSDC && remainingBudgetUSDC > 0 {
-		scale := remainingBudgetUSDC / polyNotional
-		targetStake = math.Floor(targetStake*scale*100) / 100
-		if targetStake < cfg.MinQuoteSizeUSDC {
-			return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "budget_too_small_for_hedge"}
+	// 模拟盘不限制 min_quote_shares / max_quote_shares / 敞口上限，
+	// 仅在实盘模式下严格执行份额上下限、敞口折算与交易所单腿 >= $1 保护。
+	var targetShares float64
+	if cfg.SimOrdersEnabled {
+		targetShares = 10.0
+		if cfg.MaxQuoteShares > targetShares {
+			targetShares = cfg.MaxQuoteShares
 		}
-		shares = stakeToExpectedNetShares(targetStake, price, cfg.SxMakerFeeRate)
+	} else {
+		targetShares = cfg.MaxQuoteShares
+		if remainingBudgetUSDC < math.MaxFloat64/2 {
+			budgetShares := remainingBudgetUSDC / unitCombinedCost
+			if budgetShares < targetShares {
+				targetShares = budgetShares
+			}
+		}
+		if targetShares < cfg.MinQuoteShares || targetShares <= 0 {
+			return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "below_min_quote_shares"}
+		}
 	}
 
-	sxUnitNetCost := targetStake / shares
+	// 由目标份数反算 SX 实际下注本金（保留 2 位小数向下取整，防超出份数与敞口上限）
+	targetStake := math.Floor(targetShares*price*100) / 100
+	if !cfg.SimOrdersEnabled && targetStake < 1.0 {
+		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "sx_stake_below_1_usdc"}
+	}
+	if targetStake <= 0 {
+		targetStake = math.Round(targetShares*price*100) / 100
+		if targetStake <= 0 {
+			return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "invalid_stake"}
+		}
+	}
+	// 按取整后的 SX 实际下单本金反推精确净份额
+	shares := stakeToExpectedNetShares(targetStake, price, cfg.SxMakerFeeRate)
+	if shares <= 0 || (!cfg.SimOrdersEnabled && shares*snap.BestAsk < 1.0) {
+		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "poly_notional_below_1_usdc"}
+	}
+	if !cfg.SimOrdersEnabled && shares < cfg.MinQuoteShares*0.98 {
+		return DesiredQuote{Valid: false, PolyAsk: snap.BestAsk, PolyEffCost: polyEff, Reason: "below_min_quote_shares"}
+	}
+
+	sxUnitNetCost = targetStake / shares
 	edge := 1.0 - sxUnitNetCost - (snap.BestAsk + PolyTakerFeePerShare(snap.BestAsk, cfg.PolyTakerFeeCoef))
 	return DesiredQuote{
 		Valid:        true,

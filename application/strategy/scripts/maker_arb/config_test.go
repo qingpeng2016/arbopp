@@ -17,13 +17,13 @@ func TestApplyConfigRowsAndCoreKeys(t *testing.T) {
 		{ConfigKey: KeyWatchCategories, ConfigValue: decimal.Zero, ConfigText: strPtr(`{"Sports":["Basketball","Football"]}`), ValueType: "JSON", Status: 1},
 		{ConfigKey: KeyMaxGroups, ConfigValue: decimal.NewFromInt(12), ValueType: "DECIMAL", Status: 1},
 		{ConfigKey: KeyMaxPolyDelaySec, ConfigValue: decimal.NewFromInt(0), ValueType: "DECIMAL", Status: 1},
-		{ConfigKey: KeyQuoteSizeUSDC, ConfigValue: decimal.NewFromFloat(25.5), ValueType: "DECIMAL", Status: 1},
+		{ConfigKey: KeyMaxQuoteShares, ConfigValue: decimal.NewFromFloat(25.5), ValueType: "DECIMAL", Status: 1},
 		{ConfigKey: KeyPreTargetMargin, ConfigValue: decimal.NewFromFloat(0.02), ValueType: "DECIMAL", Status: 1},
 		{ConfigKey: KeyLiveTargetMargin, ConfigValue: decimal.NewFromFloat(0.04), ValueType: "DECIMAL", Status: 1},
 		{ConfigKey: KeyMaxPolySpread, ConfigValue: decimal.NewFromFloat(0.035), ValueType: "DECIMAL", Status: 1},
 		{ConfigKey: KeyPolyStaleMs, ConfigValue: decimal.NewFromInt(1500), ValueType: "DECIMAL", Status: 1},
 		// status=0 行应被忽略
-		{ConfigKey: KeyQuoteSizeUSDC, ConfigValue: decimal.NewFromFloat(999), ValueType: "DECIMAL", Status: 0},
+		{ConfigKey: KeyMaxQuoteShares, ConfigValue: decimal.NewFromFloat(999), ValueType: "DECIMAL", Status: 0},
 	}
 
 	cfg, err := ApplyConfigRows(DefaultConfig(), rows)
@@ -33,7 +33,7 @@ func TestApplyConfigRowsAndCoreKeys(t *testing.T) {
 	if !cfg.Enabled || cfg.MaxOrderCount != 15 || cfg.SimOrdersEnabled {
 		t.Fatalf("core flags mismatch: %+v", cfg)
 	}
-	if cfg.MaxGroups != 12 || cfg.MaxPolyDelaySec != 0 || cfg.QuoteSizeUSDC != 25.5 {
+	if cfg.MaxGroups != 12 || cfg.MaxPolyDelaySec != 0 || cfg.MaxQuoteShares != 25.5 {
 		t.Fatalf("numeric params mismatch: %+v", cfg)
 	}
 	if cfg.PreTargetMargin != 0.02 || cfg.LiveTargetMargin != 0.04 || cfg.MaxPolySpread != 0.035 || cfg.PolyStaleMs != 1500 {

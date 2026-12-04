@@ -155,7 +155,7 @@ func TestEngineLivePlaceFillHedgeAndIdempotency(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SimOrdersEnabled = false
 	cfg.MaxOrderCount = 10
-	cfg.QuoteSizeUSDC = 10.0
+	cfg.MaxQuoteShares = 10.0
 
 	sx := &mockSXClient{}
 	poly := &mockPolyClient{
@@ -862,8 +862,8 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.SimOrdersEnabled = true
-	cfg.QuoteSizeUSDC = 20
-	cfg.MinQuoteSizeUSDC = 5
+	cfg.MaxQuoteShares = 20
+	cfg.MinQuoteShares = 5
 	cfg.LiveTargetMargin = 0.035
 	cfg.HedgeMaxSlippage = 0.03
 	cfg.HedgeFailCooldownSec = 120
@@ -946,6 +946,38 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", 0.10, 100, 0.10, 100, now.Add(5*time.Second))
 	if eng.Stat().RealOrderCount != prevReal || eng.Stat().SimOrderCount != prevSim {
 		t.Fatalf("OnSXPublicBookUpdate must be a strict no-op in live mode")
+	}
+
+	// 验证：实盘 5 项限制（min/max_quote_shares、max_market/total_exposure_usdc、max_order_count）对模拟盘均不限制！
+	cfgSimUnbounded := DefaultConfig()
+	cfgSimUnbounded.SimOrdersEnabled = true
+	cfgSimUnbounded.MinQuoteShares = 5
+	cfgSimUnbounded.MaxQuoteShares = 1.2
+	cfgSimUnbounded.MaxMarketExposureUSDC = 1.0
+	cfgSimUnbounded.MaxTotalExposureUSDC = 1.0
+	cfgSimUnbounded.MaxOrderCount = 1
+	engSim := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfgSimUnbounded)
+	engSim.SetPairs(ctx, []QuotePair{samplePair(now, false)})
+	for i := 0; i < 3; i++ {
+		tNow := now.Add(time.Duration(i) * 5 * time.Second)
+		engSim.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+			TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: tNow,
+		}, tNow)
+		if _, ok := engSim.ActiveQuoteFor("0xsx_lal", true); !ok {
+			t.Fatalf("round %d: sim mode must NOT be blocked by live 5 limits", i)
+		}
+		if _, err := engSim.SimulateFill(ctx, "0xsx_lal", true, 0, tNow); err != nil {
+			t.Fatalf("round %d: SimulateFill err: %v", i, err)
+		}
+	}
+	if st := engSim.Stat(); st.SimOrderCount != 3 || st.RealOrderCount != 0 || st.TotalExposureUSDC != 0 {
+		t.Fatalf("sim mode must run unbounded without consuming live exposure: %+v", st)
+	}
+	// 同样的极限配置（max_quote_size=1.2）切到实盘则必须被严格拦截！
+	cfgLiveStrict := cfgSimUnbounded
+	cfgLiveStrict.SimOrdersEnabled = false
+	if q := ComputeDesiredQuote(PolyBookSnapshot{BestBid: 0.43, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now}, false, 1.2, cfgLiveStrict); q.Valid {
+		t.Fatalf("live mode MUST still enforce strict limits, got valid quote: %+v", q)
 	}
 }
 

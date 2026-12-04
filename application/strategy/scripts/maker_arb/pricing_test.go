@@ -60,6 +60,29 @@ func TestComputeSafeMakerBidWithAndWithoutMakerFee(t *testing.T) {
 	if _, _, ok := ComputeSafeMakerBid(0.97, 0.05, 0, 0.025, 0.005, 0.0025); ok {
 		t.Fatalf("expected ok=false when polyAsk=0.97")
 	}
+
+	// 验证 min_quote_shares=5 / max_quote_shares=10 为份额口径：
+	// 低价 SX 挂单（0.2325 vs Poly 0.71）精确按 <= 10 份计算，绝不放大 Poly 腿打爆余额！
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	cfg.MaxQuoteShares = 10.0
+	cfg.MinQuoteShares = 5.0
+	cfg.PreTargetMargin = 0.04
+	q := ComputeDesiredQuote(PolyBookSnapshot{BestBid: 0.70, BestAsk: 0.71, BestAskSz: 500, UpdatedAt: time.Now()}, false, 100.0, cfg)
+	if !q.Valid {
+		t.Fatalf("expected valid desired quote, got %+v", q)
+	}
+	if q.Shares > cfg.MaxQuoteShares+1e-4 || q.Shares < cfg.MinQuoteShares {
+		t.Fatalf("shares (%.4f) must be within [%.1f, %.1f]: %+v", q.Shares, cfg.MinQuoteShares, cfg.MaxQuoteShares, q)
+	}
+	combinedCost := q.StakeUSDC + q.Shares*q.PolyEffCost
+	if combinedCost > cfg.MaxQuoteShares {
+		t.Fatalf("combined SX+Poly cost (%.2f) must be < MaxQuoteShares (%.2f): %+v", combinedCost, cfg.MaxQuoteShares, q)
+	}
+	// 剩余实盘敞口仅够 3 份（< min_quote_shares=5）时，实盘不挂单
+	if qSmall := ComputeDesiredQuote(PolyBookSnapshot{BestBid: 0.70, BestAsk: 0.71, BestAskSz: 500, UpdatedAt: time.Now()}, false, 2.8, cfg); qSmall.Valid {
+		t.Fatalf("expected invalid quote when remaining budget only affords < min_quote_shares, got %+v", qSmall)
+	}
 }
 
 func TestCheckPolyHealthAllConditions(t *testing.T) {

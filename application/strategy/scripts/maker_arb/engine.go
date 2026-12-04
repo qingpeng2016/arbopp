@@ -344,6 +344,10 @@ func (e *Engine) checkTradeGateLocked(pair QuotePair, cfg Config, creds AccountC
 }
 
 func (e *Engine) remainingBudgetLocked(mapKey string, cfg Config) float64 {
+	// 模拟盘不受 max_market_exposure_usdc / max_total_exposure_usdc 限制，仅限制实盘
+	if cfg.SimOrdersEnabled {
+		return math.MaxFloat64
+	}
 	remMarket := math.MaxFloat64
 	if cfg.MaxMarketExposureUSDC > 0 {
 		remMarket = cfg.MaxMarketExposureUSDC - e.marketExposureUSDC[mapKey]
@@ -641,14 +645,18 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 		e.simOrderCount.Add(1)
 	} else {
 		cnt := e.realOrderCount.Add(1)
+		// 仅实盘累计单场与全局敞口（防止模拟盘跑单占满实盘限额）
+		combinedCost := ev.StakeUSDC + outcome.PolyShares*outcome.PolyAvgPrice
+		if combinedCost <= 0 {
+			combinedCost = ev.StakeUSDC
+		}
+		e.marketExposureUSDC[pair.MapKey] += combinedCost
+		e.totalExposureUSDC += combinedCost
 		if cfg.MaxOrderCount > 0 && cnt >= cfg.MaxOrderCount {
 			needCancelAll = true
 			tripReason = "max_order_count_reached"
 		}
 	}
-
-	e.marketExposureUSDC[pair.MapKey] += ev.StakeUSDC
-	e.totalExposureUSDC += ev.StakeUSDC
 
 	if outcome.FullyHedged {
 		e.consecutiveHedgeFail = 0
@@ -714,11 +722,7 @@ func (e *Engine) consumeSimQuoteLocked(slot quoteSlotKey, q *ActiveQuote, fillSh
 	// 全额模拟成交或残余不足最小门槛时移出模拟簿；否则按部分成交扣减剩余（场景 4）
 	remShares := q.Shares - fillShares
 	remStake := remShares * q.Price
-	minRemStake := e.cfg.MinQuoteSizeUSDC
-	if minRemStake <= 0 {
-		minRemStake = 1.0
-	}
-	if fillShares >= q.Shares*0.999 || remShares < 0.5 || remStake < minRemStake*0.5 {
+	if fillShares >= q.Shares*0.999 || remShares < 1.0 || remStake < 1.0 {
 		delete(e.activeQuotes, slot)
 		delete(e.orderIDToSlot, q.OrderID)
 	} else {

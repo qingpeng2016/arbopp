@@ -32,8 +32,11 @@ const (
 	KeyAllowPreEvent           = "allow_pre_event"
 	KeyAllowLiveEvent          = "allow_live_event"
 	KeyMaxPolyDelaySec         = "max_poly_delay_sec"
-	KeyQuoteSizeUSDC           = "quote_size_usdc"
-	KeyMinQuoteSizeUSDC        = "min_quote_size_usdc"
+	KeyMaxQuoteShares          = "max_quote_shares"
+	KeyMinQuoteShares          = "min_quote_shares"
+	KeyMaxQuoteSizeUSDC        = "max_quote_size_usdc" // 兼容旧键名
+	KeyQuoteSizeUSDC           = "quote_size_usdc"     // 兼容旧键名
+	KeyMinQuoteSizeUSDC        = "min_quote_size_usdc" // 兼容旧键名
 	KeyMaxMarketExposureUSDC   = "max_market_exposure_usdc"
 	KeyMaxTotalExposureUSDC    = "max_total_exposure_usdc"
 	KeyPreTargetMargin         = "pre_target_margin"
@@ -111,8 +114,8 @@ type Config struct {
 	AllowPreEvent           bool
 	AllowLiveEvent          bool
 	MaxPolyDelaySec         int // <0 不限制；0=仅0秒盘；1=允许<=1秒盘
-	QuoteSizeUSDC           float64
-	MinQuoteSizeUSDC        float64
+	MaxQuoteShares          float64 // 单笔允许最大下单份额（份，仅实盘生效，赛后每份兑付$1）
+	MinQuoteShares          float64 // 单笔允许最小下单份额（份，仅实盘生效，低于不挂单）
 	MaxMarketExposureUSDC   float64
 	MaxTotalExposureUSDC    float64
 	PreTargetMargin         float64
@@ -146,8 +149,8 @@ func DefaultConfig() Config {
 		AllowPreEvent:           true,
 		AllowLiveEvent:          true,
 		MaxPolyDelaySec:         1,
-		QuoteSizeUSDC:           10.0,
-		MinQuoteSizeUSDC:        5.0,
+		MaxQuoteShares:          10.0,
+		MinQuoteShares:          5.0,
 		MaxMarketExposureUSDC:   50.0,
 		MaxTotalExposureUSDC:    200.0,
 		PreTargetMargin:         0.025,
@@ -219,6 +222,22 @@ func ApplyConfigRows(base Config, rows []persistententity.ConfigStrategyMarker) 
 	cfg := base
 	half := decimal.NewFromFloat(0.5)
 
+	hasMaxSharesKey, hasMinSharesKey, hasMaxQuoteKey := false, false, false
+	for _, row := range rows {
+		if row.Status != 1 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(row.ConfigKey))
+		if k == KeyMaxQuoteShares && row.ConfigValue.InexactFloat64() > 0 {
+			hasMaxSharesKey = true
+		}
+		if k == KeyMinQuoteShares && row.ConfigValue.InexactFloat64() >= 0 {
+			hasMinSharesKey = true
+		}
+		if k == KeyMaxQuoteSizeUSDC && row.ConfigValue.InexactFloat64() > 0 {
+			hasMaxQuoteKey = true
+		}
+	}
 	for _, row := range rows {
 		if row.Status != 1 {
 			continue
@@ -267,13 +286,25 @@ func ApplyConfigRows(base Config, rows []persistententity.ConfigStrategyMarker) 
 			cfg.AllowLiveEvent = row.ConfigValue.GreaterThanOrEqual(half)
 		case KeyMaxPolyDelaySec:
 			cfg.MaxPolyDelaySec = int(row.ConfigValue.IntPart())
-		case KeyQuoteSizeUSDC:
+		case KeyMaxQuoteShares:
 			if val > 0 {
-				cfg.QuoteSizeUSDC = val
+				cfg.MaxQuoteShares = val
+			}
+		case KeyMinQuoteShares:
+			if val >= 0 {
+				cfg.MinQuoteShares = val
+			}
+		case KeyMaxQuoteSizeUSDC:
+			if !hasMaxSharesKey && val > 0 {
+				cfg.MaxQuoteShares = val
+			}
+		case KeyQuoteSizeUSDC:
+			if !hasMaxSharesKey && !hasMaxQuoteKey && val > 0 {
+				cfg.MaxQuoteShares = val
 			}
 		case KeyMinQuoteSizeUSDC:
-			if val >= 0 {
-				cfg.MinQuoteSizeUSDC = val
+			if !hasMinSharesKey && val >= 0 {
+				cfg.MinQuoteShares = val
 			}
 		case KeyMaxMarketExposureUSDC:
 			if val >= 0 {
