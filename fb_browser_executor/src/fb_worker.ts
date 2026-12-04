@@ -112,15 +112,23 @@ export class FBBrowserWorker {
     this.state = "BOOTING";
     fs.mkdirSync(this.cfg.profileDir, { recursive: true });
 
+    const launchArgs = [
+      "--disable-blink-features=AutomationControlled",
+      "--no-first-run",
+      "--no-default-browser-check",
+    ];
+    if (process.platform === "linux") {
+      launchArgs.push("--disable-dev-shm-usage");
+      if (process.getuid?.() === 0 || process.env.FB_NO_SANDBOX === "true") {
+        launchArgs.push("--no-sandbox", "--disable-setuid-sandbox");
+      }
+    }
+
     const launchOptions: Parameters<typeof chromium.launchPersistentContext>[1] = {
       headless: this.cfg.headless,
       viewport: { width: 1440, height: 900 },
       locale: "zh-CN",
-      args: [
-        "--disable-blink-features=AutomationControlled",
-        "--no-first-run",
-        "--no-default-browser-check",
-      ],
+      args: launchArgs,
     };
 
     if (this.cfg.chromeExecutablePath) {
