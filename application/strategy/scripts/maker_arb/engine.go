@@ -44,8 +44,9 @@ type EngineStat struct {
 
 // Engine Maker 挂单套利核心状态机（完全独立于 strategy_entry）。
 type Engine struct {
-	sx     SXQuoteClient
-	hedger *Hedger
+	sx      SXQuoteClient
+	hedger  *Hedger
+	metrics *MetricsRecorder
 
 	mu                   sync.Mutex
 	cfg                  Config
@@ -87,6 +88,13 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		marketExposureUSDC:  make(map[string]float64),
 		marketCooldownUntil: make(map[string]time.Time),
 	}
+}
+
+// SetMetrics 注入非阻塞耗时与事件统计器（nil 安全）。
+func (e *Engine) SetMetrics(m *MetricsRecorder) {
+	e.mu.Lock()
+	e.metrics = m
+	e.mu.Unlock()
 }
 
 // UpdateConfig 热更新来自 config_strategy_marker 的配置；若关闭 enabled 或切换模拟/实盘模式则立即撤光全部挂单。
@@ -204,10 +212,12 @@ func (e *Engine) evaluateSlot(ctx context.Context, slot quoteSlotKey, now time.T
 }
 
 func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now time.Time) {
+	evalStart := time.Now()
 	e.mu.Lock()
 	cfg := e.cfg
 	creds := e.creds
 	epoch := e.cancelEpoch
+	metrics := e.metrics
 	pair, ok := e.pairsByHash[slot.MarketHash]
 	if !ok {
 		if active := e.activeQuotes[slot]; active != nil {
@@ -231,10 +241,12 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
 			e.mu.Unlock()
+			metrics.RecordEval(time.Since(evalStart))
 			e.cancelOneQuote(ctx, creds, active, blockReason)
 			return
 		}
 		e.mu.Unlock()
+		metrics.RecordEval(time.Since(evalStart))
 		return
 	}
 
@@ -244,10 +256,12 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 	desired := ComputeDesiredQuote(snap, isLive, remBudget, cfg)
 	health := CheckPolyHealth(snap, desired.Shares, now, cfg)
 	decision := DecideQuoteAction(active, desired, health, now, cfg)
+	evalDur := time.Since(evalStart)
 
 	switch decision.Action {
 	case ActionNoop:
 		e.mu.Unlock()
+		metrics.RecordEval(evalDur)
 		return
 	case ActionCancel:
 		if active != nil {
@@ -255,6 +269,10 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			delete(e.orderIDToSlot, active.OrderID)
 		}
 		e.mu.Unlock()
+		metrics.RecordEval(evalDur)
+		if decision.Urgent {
+			metrics.RecordUrgentCancel()
+		}
 		if active != nil {
 			e.cancelOneQuote(ctx, creds, active, decision.Reason)
 		}
@@ -266,6 +284,12 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			delete(e.orderIDToSlot, old.OrderID)
 		}
 		e.mu.Unlock()
+		metrics.RecordEval(evalDur)
+		if decision.Urgent {
+			metrics.RecordUrgentCancel()
+		} else {
+			metrics.RecordSafeReprice()
+		}
 		// 先撤旧单再挂新单（先保命撤走过时价，绝不双单叠加敞口）
 		if old != nil {
 			e.cancelOneQuote(ctx, creds, old, decision.Reason)
@@ -274,10 +298,12 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		return
 	case ActionPlace:
 		e.mu.Unlock()
+		metrics.RecordEval(evalDur)
 		e.placeOneQuote(ctx, slot, pair, desired, cfg, creds, epoch, now)
 		return
 	default:
 		e.mu.Unlock()
+		metrics.RecordEval(evalDur)
 	}
 }
 
@@ -376,6 +402,7 @@ func (e *Engine) placeOneQuote(
 	if e.sx == nil {
 		return
 	}
+	placeStart := time.Now()
 	res, err := e.sx.PlaceGTCOrder(ctx, creds.SX, httpentity.SxbetPlaceOrderReq{
 		MarketHash:    slot.MarketHash,
 		BuyYes:        slot.BuyYes,
@@ -385,6 +412,10 @@ func (e *Engine) placeOneQuote(
 		PostOnly:      true,
 		ExpirySec:     1800,
 	})
+	e.mu.Lock()
+	m := e.metrics
+	e.mu.Unlock()
+	m.RecordSXPlace(time.Since(placeStart))
 	if err != nil {
 		logger.WarnZ(ctx, "maker_arb-sx-place-gtc-err",
 			zap.String("map_key", pair.MapKey),
@@ -463,7 +494,13 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 	if e.sx == nil || !creds.SXOK {
 		return
 	}
-	if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID}); err != nil {
+	cancelStart := time.Now()
+	_, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID})
+	e.mu.Lock()
+	m := e.metrics
+	e.mu.Unlock()
+	m.RecordSXCancel(time.Since(cancelStart))
+	if err != nil {
 		logger.WarnZ(ctx, "maker_arb-sx-cancel-err",
 			zap.String("order_id", q.OrderID),
 			zap.String("reason", reason),
@@ -562,6 +599,7 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 		now = time.Now().UTC()
 	}
 
+	hedgeStart := time.Now()
 	outcome := e.hedger.HedgeFill(
 		ctx,
 		pair,
@@ -581,6 +619,10 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	if outcome.Duplicate {
 		return outcome
 	}
+	e.mu.Lock()
+	hm := e.metrics
+	e.mu.Unlock()
+	hm.RecordHedge(time.Since(hedgeStart))
 
 	// 更新计数、敞口与熔断风控状态
 	needCancelAll := false

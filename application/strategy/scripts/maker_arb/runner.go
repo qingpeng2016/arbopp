@@ -29,8 +29,12 @@ type Runner struct {
 	sxRepo       httprepo.SxbetRepo
 	polyRepo     httprepo.PolymarketRepo
 
-	engine *Engine
-	store  *book.Store
+	engine        *Engine
+	store         *book.Store
+	asyncRecorder *AsyncOrderRecorder
+	metrics       *MetricsRecorder
+	polyUpdateCh  chan PolyBookSnapshot
+	sxFillCh      chan SXFillEvent
 
 	mu              sync.Mutex
 	polySubSig      string
@@ -55,19 +59,26 @@ type RunnerDeps struct {
 }
 
 func NewRunner(d RunnerDeps) *Runner {
-	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), NewDBOrderRecorder(d.OrderRepo))
+	asyncRec := StartAsyncOrderRecorder(d.OrderRepo, 256)
+	metrics := StartMetricsRecorder(2048)
+	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
+	engine.SetMetrics(metrics)
 	return &Runner{
-		markerRepo:   d.MarkerRepo,
-		marketRepo:   d.MarketRepo,
-		outcomeRepo:  d.OutcomeRepo,
-		platformRepo: d.PlatformRepo,
-		accountRepo:  d.AccountRepo,
-		orderRepo:    d.OrderRepo,
-		sxRepo:       d.SXRepo,
-		polyRepo:     d.PolyRepo,
-		engine:       engine,
-		store:        book.NewStore(),
+		markerRepo:    d.MarkerRepo,
+		marketRepo:    d.MarketRepo,
+		outcomeRepo:   d.OutcomeRepo,
+		platformRepo:  d.PlatformRepo,
+		accountRepo:   d.AccountRepo,
+		orderRepo:     d.OrderRepo,
+		sxRepo:        d.SXRepo,
+		polyRepo:      d.PolyRepo,
+		engine:        engine,
+		store:         book.NewStore(),
+		asyncRecorder: asyncRec,
+		metrics:       metrics,
+		polyUpdateCh:  make(chan PolyBookSnapshot, 1024),
+		sxFillCh:      make(chan SXFillEvent, 256),
 	}
 }
 
@@ -76,9 +87,22 @@ func (r *Runner) Engine() *Engine {
 	return r.engine
 }
 
+// Metrics 暴露当前非阻塞耗时统计快照。
+func (r *Runner) Metrics() MetricsSnapshot {
+	return r.metrics.Snapshot()
+}
+
 // Run 阻塞运行 Maker 套利主循环，直到 ctx 取消并完成优雅全撤停机。
 func (r *Runner) Run(ctx context.Context) error {
 	logger.InfoZ(ctx, "maker_arb-starting")
+
+	// 0. 启动非阻塞热路径 worker 池（使 WS 读协程微秒级返回，不因网络下单阻塞行情流）
+	for i := 0; i < 8; i++ {
+		go r.polyWorkerLoop(ctx)
+	}
+	for i := 0; i < 4; i++ {
+		go r.sxFillWorkerLoop(ctx)
+	}
 
 	// 首次同步加载配置、账号、场次
 	cfg := r.reconcileOnce(ctx)
@@ -98,12 +122,17 @@ func (r *Runner) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			preStat := r.engine.Stat()
-			logger.InfoZ(ctx, "maker_arb-shutting-down", zap.Any("pre_shutdown_stat", preStat))
+			logger.InfoZ(ctx, "maker_arb-shutting-down",
+				zap.Any("pre_shutdown_stat", preStat),
+				zap.Any("metrics", r.metrics.Snapshot()))
 			r.stopSubStreams()
 			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			r.engine.Shutdown(shutCtx)
 			cancel()
-			logger.InfoZ(context.Background(), "maker_arb-stopped", zap.Any("stat", r.engine.Stat()))
+			logger.InfoZ(context.Background(), "maker_arb-stopped",
+				zap.Any("stat", r.engine.Stat()),
+				zap.Int64("orders_written", r.asyncRecorder.Written()),
+				zap.Int64("orders_dropped", r.asyncRecorder.Dropped()))
 			return ctx.Err()
 		case <-ticker.C:
 			newCfg := r.reconcileOnce(ctx)
@@ -111,6 +140,28 @@ func (r *Runner) Run(ctx context.Context) error {
 				interval = newIv
 				ticker.Reset(interval)
 			}
+		}
+	}
+}
+
+func (r *Runner) polyWorkerLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case snap := <-r.polyUpdateCh:
+			r.engine.OnPolyBookUpdate(ctx, snap, snap.UpdatedAt)
+		}
+	}
+}
+
+func (r *Runner) sxFillWorkerLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-r.sxFillCh:
+			r.engine.OnSXFill(ctx, ev)
 		}
 	}
 }
@@ -203,6 +254,7 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 	}
 
 	stat := r.engine.Stat()
+	ms := r.metrics.Snapshot()
 	logger.InfoZ(ctx, "maker_arb-reconciled",
 		zap.Bool("enabled", cfg.Enabled),
 		zap.Bool("sim", cfg.SimOrdersEnabled),
@@ -211,7 +263,18 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 		zap.Int64("real_orders", stat.RealOrderCount),
 		zap.Int64("sim_orders", stat.SimOrderCount),
 		zap.Float64("total_exposure", stat.TotalExposureUSDC),
-		zap.Bool("tripped", stat.GlobalTripped))
+		zap.Bool("tripped", stat.GlobalTripped),
+		zap.Float64("eval_avg_us", ms.EvalAvgUs),
+		zap.Float64("eval_max_us", ms.EvalMaxUs),
+		zap.Float64("sx_place_avg_ms", ms.SXPlaceAvgMs),
+		zap.Float64("sx_cancel_avg_ms", ms.SXCancelAvgMs),
+		zap.Float64("hedge_avg_ms", ms.HedgeAvgMs),
+		zap.Int64("urgent_cancels", ms.UrgentCancelCount),
+		zap.Int64("safe_reprices", ms.SafeRepriceCount),
+		zap.Int64("poly_recv", ms.PolyUpdatesReceived),
+		zap.Int64("poly_drop", ms.PolyUpdatesDropped),
+		zap.Int64("orders_written", r.asyncRecorder.Written()),
+		zap.Int64("orders_drop", r.asyncRecorder.Dropped()))
 	return cfg
 }
 
@@ -315,14 +378,21 @@ func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time
 	if !askOK && !bidOK {
 		return
 	}
-	r.engine.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+	r.metrics.IncPolyRecv()
+	snap := PolyBookSnapshot{
 		TokenID:   tokenID,
 		BestBid:   bidPx,
 		BestBidSz: bidSz,
 		BestAsk:   askPx,
 		BestAskSz: askSz,
 		UpdatedAt: now,
-	}, now)
+	}
+	// 非阻塞 select/case 投递给 worker 池，确保 Polymarket WS 读协程微秒级返回不阻塞
+	select {
+	case r.polyUpdateCh <- snap:
+	default:
+		r.metrics.IncPolyDrop()
+	}
 }
 
 func (r *Runner) ensureSXPrivateStream(ctx context.Context, cfg Config, creds AccountCreds) {
@@ -359,7 +429,12 @@ func (r *Runner) ensureSXPrivateStream(ctx context.Context, cfg Config, creds Ac
 					r.engine.OnSXOrderUpdate(subCtx, ev, time.Now().UTC())
 				},
 				func(ev SXFillEvent) {
-					r.engine.OnSXFill(subCtx, ev)
+					// 成交对冲永不丢弃：优先走非阻塞 worker 通道，极端拥堵时起独立协程兜底不卡 WS 读流
+					select {
+					case r.sxFillCh <- ev:
+					default:
+						go r.engine.OnSXFill(subCtx, ev)
+					}
 				},
 			)
 			if subCtx.Err() != nil {
