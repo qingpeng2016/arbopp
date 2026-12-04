@@ -46,8 +46,17 @@ type Runner struct {
 	simSXSubCancel  context.CancelFunc
 	pairByPolyToken map[string]QuotePair
 	pairBySXHash    map[string]QuotePair
+	lastPairHashes  map[string]struct{} // 上一轮监控配对（用于场次增减 Lark）
+	lastPairsN      int
+	lastMapKeysN    int
+	lastSimMode     bool
 	calibratedFee   float64
 	feeCalibrated   bool
+
+	// WS 旁路健康：热路径只 atomic.Store；Lark 在独立协程/定时器发出，不进下单热路径。
+	polyWSHealth     wsLinkHealth
+	sxPublicWSHealth wsLinkHealth
+	sxPrivateWSHealth wsLinkHealth
 }
 
 type RunnerDeps struct {
@@ -88,6 +97,7 @@ func NewRunner(d RunnerDeps) *Runner {
 		sxFillCh:        make(chan SXFillEvent, 256),
 		pairByPolyToken: make(map[string]QuotePair),
 		pairBySXHash:    make(map[string]QuotePair),
+		lastPairHashes:  make(map[string]struct{}),
 	}
 }
 
@@ -122,7 +132,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	// 2. 启动 SX Bet Heartbeat 续命协程
 	go r.heartbeatLoop(ctx)
 
-	// 3. 定时热刷新配置/账号/监控场次
+	// 3. 旁路 WS 监听数量 Lark（与 strategy_entry 同：独立 2min ticker，异步发消息，不进热路径）
+	go r.wsNotifyHeartbeatLoop(ctx)
+
+	// 4. 定时热刷新配置/账号/监控场次
 	interval := cfg.ReconcileInterval()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -217,6 +230,7 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 	r.ensurePolyStreams(ctx, pairs)
 	r.ensureSXPrivateStream(ctx, cfg, creds)
 	r.ensureSXSimPublicStream(ctx, cfg, pairs)
+	r.notifyPairWatchSummary(ctx, pairs, cfg.SimOrdersEnabled)
 
 	// 实盘定时对账：清理孤儿挂单 + 补偿可能漏收 WS 推送的成交对冲
 	if !cfg.SimOrdersEnabled && creds.SXOK && r.sxRepo != nil {
@@ -342,8 +356,10 @@ func (r *Runner) runPolyStreamChunk(ctx context.Context, assets []string) {
 		if ctx.Err() != nil {
 			return
 		}
+		r.polyWSHealth.markConn(time.Now().UTC())
 		err := polyws.Stream(ctx, "maker_arb", assets, func(msg polyws.Message) error {
 			now := time.Now().UTC()
+			r.polyWSHealth.touch(now) // atomic only
 			ts := msg.TS
 			if ts.IsZero() {
 				ts = now
@@ -467,11 +483,15 @@ func (r *Runner) ensureSXPrivateStream(ctx context.Context, cfg Config, creds Ac
 			if subCtx.Err() != nil {
 				return
 			}
+			r.sxPrivateWSHealth.markConn(time.Now().UTC())
 			err := StreamSXPrivateAccount(subCtx, r.sxRepo, eoa,
 				func(ev SXOrderEvent) {
-					r.engine.OnSXOrderUpdate(subCtx, ev, time.Now().UTC())
+					now := time.Now().UTC()
+					r.sxPrivateWSHealth.touch(now) // atomic only
+					r.engine.OnSXOrderUpdate(subCtx, ev, now)
 				},
 				func(ev SXFillEvent) {
+					r.sxPrivateWSHealth.touch(time.Now().UTC()) // atomic only
 					// 成交对冲永不丢弃：优先走非阻塞 worker 通道，极端拥堵时起独立协程兜底不卡 WS 读流
 					select {
 					case r.sxFillCh <- ev:
@@ -585,11 +605,13 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 			if subCtx.Err() != nil {
 				return
 			}
+			r.sxPublicWSHealth.markConn(time.Now().UTC())
 			err := sxws.Stream(subCtx, r.sxRepo, hs, 1, func(msg sxws.Message) {
 				if msg.Kind != "book" {
 					return
 				}
 				now := time.Now().UTC()
+				r.sxPublicWSHealth.touch(now) // atomic only
 				ts := msg.TS
 				if ts.IsZero() {
 					ts = now
@@ -633,6 +655,69 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 			}
 		}
 	}(hashes)
+}
+
+// notifyPairWatchSummary 对比上一轮配对增减，异步 Lark（与 strategy_entry.notifyWatchSummary 同口径）。
+func (r *Runner) notifyPairWatchSummary(ctx context.Context, pairs []QuotePair, simMode bool) {
+	next := pairHashSet(pairs)
+	r.mu.Lock()
+	prev := r.lastPairHashes
+	removed, added := diffPairSets(prev, next)
+	r.lastPairHashes = next
+	r.lastPairsN = len(pairs)
+	r.lastMapKeysN = countUniqueMapKeys(pairs)
+	r.lastSimMode = simMode
+	running := len(next)
+	r.mu.Unlock()
+	notifyWatchSummaryAsync(ctx, removed, added, running)
+}
+
+func (r *Runner) wsNotifyHeartbeatLoop(ctx context.Context) {
+	tk := time.NewTicker(wsHeartbeatEvery)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			r.notifyWSHeartbeat(ctx)
+		}
+	}
+}
+
+func (r *Runner) notifyWSHeartbeat(ctx context.Context) {
+	now := time.Now().UTC()
+	r.mu.Lock()
+	snap := wsHeartbeatSnapshot{
+		Pairs:            r.lastPairsN,
+		MapKeys:          r.lastMapKeysN,
+		PolyTokens:       countCSVItems(r.polySubSig),
+		PolySubActive:    r.polySubSig != "" && r.polySubCancel != nil,
+		PolyHealthy:      r.polyWSHealth.healthy(now),
+		SXMarkets:        countCSVItems(r.simSXSubSig),
+		SXPublicActive:   r.simSXSubSig != "" && r.simSXSubCancel != nil,
+		SXPublicHealthy:  r.sxPublicWSHealth.healthy(now),
+		SXPrivateWant:    r.privSubEOA != "",
+		SXPrivateActive:  r.privSubEOA != "" && r.privSubCancel != nil,
+		SXPrivateHealthy: r.sxPrivateWSHealth.healthy(now),
+		SimMode:          r.lastSimMode,
+	}
+	r.mu.Unlock()
+	notifyWSHeartbeatAsync(ctx, snap)
+}
+
+func countCSVItems(sig string) int {
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return 0
+	}
+	n := 1
+	for i := 0; i < len(sig); i++ {
+		if sig[i] == ',' {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *Runner) stopSubStreams() {
