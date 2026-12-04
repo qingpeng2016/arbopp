@@ -262,6 +262,22 @@ func CheckPolyHealth(snap PolyBookSnapshot, quoteShares float64, now time.Time, 
 	return HealthCheckResult{Healthy: true, Reason: "ok"}
 }
 
+// ApplyPostOnlyGuard Maker/PostOnly 交叉保护：买价必须严格低于 SX 对手卖一，
+// 否则交易所会拒单（would cross）。无 SX 盘口时先放行，待盘口到达后再拦截。
+func ApplyPostOnlyGuard(desired DesiredQuote, sxBestAsk float64) DesiredQuote {
+	if !desired.Valid {
+		return desired
+	}
+	if !(sxBestAsk > 0 && sxBestAsk < 1) {
+		return desired
+	}
+	if desired.Price >= sxBestAsk-1e-12 {
+		desired.Valid = false
+		desired.Reason = "post_only_would_cross"
+	}
+	return desired
+}
+
 // DecideQuoteAction 核心非对称挂/撤/改决策器：
 //   - 盘口不健康 / 目标无效：有活跃挂单立刻 URGENT CANCEL；无挂单则 NOOP。
 //   - 危险方向（desired.Price < active.Price，说明 Poly 涨价压缩利润）：0 延迟 URGENT REPLACE。

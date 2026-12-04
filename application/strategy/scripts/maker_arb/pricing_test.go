@@ -140,6 +140,26 @@ func TestCheckPolyHealthAllConditions(t *testing.T) {
 	}
 }
 
+func TestApplyPostOnlyGuard(t *testing.T) {
+	d := DesiredQuote{Valid: true, Price: 0.755, Shares: 10, StakeUSDC: 7.55, PolyAsk: 0.19}
+	if g := ApplyPostOnlyGuard(d, 0); !g.Valid {
+		t.Fatalf("no SX ask should pass through: %+v", g)
+	}
+	if g := ApplyPostOnlyGuard(d, 0.80); !g.Valid || g.Price != 0.755 {
+		t.Fatalf("bid below ask should pass: %+v", g)
+	}
+	if g := ApplyPostOnlyGuard(d, 0.755); g.Valid || g.Reason != "post_only_would_cross" {
+		t.Fatalf("bid == ask must block: %+v", g)
+	}
+	if g := ApplyPostOnlyGuard(d, 0.693); g.Valid || g.Reason != "post_only_would_cross" {
+		t.Fatalf("bid > ask must block: %+v", g)
+	}
+	invalid := DesiredQuote{Valid: false, Reason: "no_positive_margin"}
+	if g := ApplyPostOnlyGuard(invalid, 0.50); g.Valid || g.Reason != "no_positive_margin" {
+		t.Fatalf("invalid desired must keep original reason: %+v", g)
+	}
+}
+
 func TestDecideQuoteActionAsymmetricRepricing(t *testing.T) {
 	now := time.Now().UTC()
 	cfg := DefaultConfig()

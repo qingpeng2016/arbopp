@@ -937,7 +937,7 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 		t.Fatalf("expected market cooldown triggered on sim slippage loss, got %v", cooldownUntil)
 	}
 
-	// --- 验证实盘模式下 OnSXPublicBookUpdate 彻底空操作，绝不影响实盘 ---
+	// --- 验证实盘模式下 OnSXPublicBookUpdate 不触发成交（仍可写入盘口供 PostOnly 校验）---
 	liveCfg := cfg
 	liveCfg.SimOrdersEnabled = false
 	eng.UpdateConfig(ctx, liveCfg)
@@ -945,7 +945,13 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 	prevSim := eng.Stat().SimOrderCount
 	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", 0.10, 100, 0.10, 100, now.Add(5*time.Second))
 	if eng.Stat().RealOrderCount != prevReal || eng.Stat().SimOrderCount != prevSim {
-		t.Fatalf("OnSXPublicBookUpdate must be a strict no-op in live mode")
+		t.Fatalf("live mode must not sim-fill on SX public book update")
+	}
+	eng.mu.Lock()
+	liveAsk := eng.sxBooks["0xsx_lal"].BestYesAsk
+	eng.mu.Unlock()
+	if math.Abs(liveAsk-0.10) > 1e-9 {
+		t.Fatalf("live mode should still cache SX top for PostOnly, got %.4f", liveAsk)
 	}
 
 	// 验证：实盘 5 项限制（min/max_quote_shares、max_market/total_exposure_usdc、max_order_count）对模拟盘均不限制！
@@ -1015,3 +1021,66 @@ func TestBotEntryRunIdempotentAndStop(t *testing.T) {
 		t.Fatalf("expected RunsOnNode(POLY/PRED)=false for [\"ALL\"]")
 	}
 }
+
+// 场景 20：PostOnly 交叉拦截 + 模拟残余深度防同档连打
+func TestEnginePostOnlyGuardAndSimDepthResidual(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = true
+	cfg.LiveTargetMargin = 0.035
+	cfg.PreTargetMargin = 0.025
+
+	rec := &mockRecorder{}
+	eng := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, rec), cfg)
+	eng.SetPairs(ctx, []QuotePair{samplePair(now, false)})
+
+	polySnap := PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}
+
+	// 1) 先有 SX 卖一 0.50：按 Poly 算出的 Maker 买价约 0.5075，会交叉 → 不得挂单
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", 0.50, 100, 0.90, 50, now)
+	eng.OnPolyBookUpdate(ctx, polySnap, now)
+	if _, ok := eng.ActiveQuoteFor("0xsx_lal", true); ok {
+		t.Fatalf("PostOnly must block place when desired bid >= SX best ask")
+	}
+
+	// 2) 卖一抬到 0.55：买价低于卖一 → 允许挂单
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", 0.55, 100, 0.90, 50, now.Add(time.Second))
+	eng.OnPolyBookUpdate(ctx, polySnap, now.Add(time.Second))
+	q, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatalf("expected quote when bid is safely below ask")
+	}
+	if q.Price >= 0.55-1e-12 {
+		t.Fatalf("placed price %.4f must stay below ask 0.55", q.Price)
+	}
+
+	// 3) 卖一跌穿挂单价且深度 12：吃掉 10 份后残余深度=2
+	fillAt := now.Add(2 * time.Second)
+	placedShares := q.Shares
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price, 12, 0.90, 50, fillAt)
+	if eng.Stat().SimOrderCount != 1 {
+		t.Fatalf("expected 1 sim fill, got %d", eng.Stat().SimOrderCount)
+	}
+	eng.mu.Lock()
+	residual := eng.sxBooks["0xsx_lal"].ResidualYes
+	eng.mu.Unlock()
+	wantResidual := math.Max(0, 12-placedShares)
+	if math.Abs(residual-wantResidual) > 1e-6 {
+		t.Fatalf("residual=%.4f want %.4f (askSz=12 shares=%.4f)", residual, wantResidual, placedShares)
+	}
+
+	// 4) 同价位重复快照不得灌回深度；PostOnly 也会挡住 bid>=ask 的重挂 → 不得连打第 2 笔
+	eng.OnPolyBookUpdate(ctx, polySnap, fillAt.Add(50*time.Millisecond))
+	eng.OnSXPublicBookUpdate(ctx, "0xsx_lal", q.Price, 12, 0.90, 50, fillAt.Add(100*time.Millisecond))
+	if eng.Stat().SimOrderCount != 1 {
+		t.Fatalf("must prevent burst re-fill on same ask level, got count=%d", eng.Stat().SimOrderCount)
+	}
+	if _, ok := eng.ActiveQuoteFor("0xsx_lal", true); ok {
+		t.Fatalf("must not re-place crossing quote on same ask")
+	}
+}
+

@@ -42,6 +42,18 @@ type EngineStat struct {
 	GlobalTripReason     string
 }
 
+// sxTopBook SX 公共盘口顶层（实盘用于 PostOnly 交叉校验；模拟盘另含残余深度防连打）。
+type sxTopBook struct {
+	BestYesAsk   float64
+	BestYesAskSz float64
+	BestNoAsk    float64
+	BestNoAskSz  float64
+	// 模拟盘专用：同价位上已被虚拟吃掉后的残余深度；价位变化或深度增加时刷新。
+	ResidualYes float64
+	ResidualNo  float64
+	UpdatedAt   time.Time
+}
+
 // Engine Maker 挂单套利核心状态机（完全独立于 strategy_entry）。
 type Engine struct {
 	sx      SXQuoteClient
@@ -55,6 +67,7 @@ type Engine struct {
 	knownPairsByHash     map[string]QuotePair // 历史配对缓存：防止移出监控瞬间收到成交时漏对冲
 	tokenToSlots         map[string][]quoteSlotKey // Poly 对侧 token → 关联的 SX 摊位
 	polyBooks            map[string]PolyBookSnapshot
+	sxBooks              map[string]sxTopBook // SX 公共盘口顶层（按 marketHash）
 	activeQuotes         map[quoteSlotKey]*ActiveQuote
 	orderIDToSlot        map[string]quoteSlotKey
 	inFlightSlots        map[quoteSlotKey]bool      // 单摊位并发网络 I/O 互斥占坑，杜绝重复挂单
@@ -89,6 +102,7 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		knownPairsByHash:    make(map[string]QuotePair),
 		tokenToSlots:        make(map[string][]quoteSlotKey),
 		polyBooks:           make(map[string]PolyBookSnapshot),
+		sxBooks:             make(map[string]sxTopBook),
 		activeQuotes:        make(map[quoteSlotKey]*ActiveQuote),
 		orderIDToSlot:       make(map[string]quoteSlotKey),
 		inFlightSlots:       make(map[quoteSlotKey]bool),
@@ -258,10 +272,11 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		return
 	}
 
-	// 2. 计算剩余可用敞口额度
+	// 2. 计算剩余可用敞口额度 + PostOnly 交叉保护（有 SX 卖一时买价不得 >= 卖一）
 	remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
 	isLive := pair.IsLive(now)
 	desired := ComputeDesiredQuote(snap, isLive, remBudget, cfg)
+	desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
 	health := CheckPolyHealth(snap, desired.Shares, now, cfg)
 	decision := DecideQuoteAction(active, desired, health, now, cfg)
 	evalDur := time.Since(evalStart)
@@ -373,6 +388,22 @@ func (e *Engine) placeOneQuote(
 	epoch uint64,
 	now time.Time,
 ) {
+	if !desired.Valid || !(desired.Price > 0 && desired.Price < 1) {
+		return
+	}
+	// 落单前再次 PostOnly 校验（evaluate → place 之间盘口可能已变）
+	e.mu.Lock()
+	desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
+	e.mu.Unlock()
+	if !desired.Valid {
+		logger.DebugZ(ctx, "maker_arb-place-aborted-post-only",
+			zap.String("map_key", pair.MapKey),
+			zap.String("market_hash", slot.MarketHash),
+			zap.Bool("buy_yes", slot.BuyYes),
+			zap.String("reason", desired.Reason))
+		return
+	}
+
 	cid := fmt.Sprintf("mk%d_%d", now.Unix(), e.seq.Add(1))
 	if cfg.SimOrdersEnabled {
 		oid := "sim_sx_" + strconv.FormatInt(e.seq.Add(1), 36)
@@ -792,16 +823,16 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 	}
 }
 
-// OnSXPublicBookUpdate 仅模拟盘专用（实盘首行直接返回，零影响）：
-// 收到 SX 公共盘口快照时，若对手卖价 <= 我方虚拟 Maker 挂单价：
-//   - 按对手卖一真实挂单量（askSz）触发全额或部分成交（场景 4）；
-//   - 对滚球盘按 PolyDelaySec 延迟后读取最新 Poly 盘口模拟滑点与追单强平（场景 5）。
+// OnSXPublicBookUpdate 更新 SX 公共盘口顶层（实盘/模拟均写入，供 PostOnly 交叉校验）。
+// 仅模拟盘额外：若对手卖价 <= 我方虚拟 Maker 挂单价，按残余深度触发全额/部分成交（场景 4），
+// 滚球盘按 PolyDelaySec 延迟后重读 Poly 模拟滑点与追单强平（场景 5）。
 func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz float64, now time.Time) {
 	marketHash = strings.TrimSpace(marketHash)
 	if marketHash == "" {
 		return
 	}
 	e.mu.Lock()
+	e.updateSXTopLocked(marketHash, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz, now)
 	if !e.cfg.SimOrdersEnabled || !e.cfg.Enabled || e.globalTripped {
 		e.mu.Unlock()
 		return
@@ -814,7 +845,7 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 	hasLiveDelay := pair.IsLive(now) && pair.PolyDelaySec > 0
 	var triggers []simTrigger
 
-	checkSide := func(buyYes bool, bestAsk, bestAskSz float64) {
+	checkSide := func(buyYes bool, bestAsk float64) {
 		if !(bestAsk > 0 && bestAsk < 1) {
 			return
 		}
@@ -823,26 +854,39 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 		if q == nil || !q.SimOrder || bestAsk > q.Price+1e-9 {
 			return
 		}
+		top := e.sxBooks[marketHash]
+		avail := top.ResidualYes
+		if !buyYes {
+			avail = top.ResidualNo
+		}
+		if avail < 0.5 {
+			return // 同价位残余深度已耗尽，等新流动性再成交
+		}
 		fillShares := q.Shares
-		if bestAskSz > 0 && bestAskSz < q.Shares {
+		if avail < fillShares {
 			// 场景 4：部分成交防抖，避免同一条盘口快照 1 秒内反复切单
 			if !q.LastSimPartialAt.IsZero() && now.Sub(q.LastSimPartialAt) < time.Second {
 				return
 			}
-			if bestAskSz < 0.5 {
-				return
-			}
-			fillShares = bestAskSz
+			fillShares = avail
 		}
 		ev := e.consumeSimQuoteLocked(slot, q, fillShares, now)
+		// 消耗虚拟对手深度，防止同秒重挂后对同一档位连打
+		top = e.sxBooks[marketHash]
+		if buyYes {
+			top.ResidualYes = math.Max(0, top.ResidualYes-fillShares)
+		} else {
+			top.ResidualNo = math.Max(0, top.ResidualNo-fillShares)
+		}
+		e.sxBooks[marketHash] = top
 		triggers = append(triggers, simTrigger{
 			ev:         ev,
 			asyncDelay: e.simHedgeAsync && hasLiveDelay,
 		})
 	}
 
-	checkSide(true, bestYesAsk, bestYesAskSz)
-	checkSide(false, bestNoAsk, bestNoAskSz)
+	checkSide(true, bestYesAsk)
+	checkSide(false, bestNoAsk)
 	e.mu.Unlock()
 
 	for _, tr := range triggers {
@@ -853,6 +897,57 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 			e.OnSXFill(ctx, tr.ev)
 		}
 	}
+}
+
+func (e *Engine) sxBestAskLocked(marketHash string, buyYes bool) float64 {
+	top, ok := e.sxBooks[marketHash]
+	if !ok {
+		return 0
+	}
+	if buyYes {
+		return top.BestYesAsk
+	}
+	return top.BestNoAsk
+}
+
+// updateSXTopLocked 刷新 SX 顶层盘口；模拟残余深度仅在价位变化或深度增加时回补，避免重复快照把已吃深度灌回。
+func (e *Engine) updateSXTopLocked(marketHash string, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz float64, now time.Time) {
+	prev, had := e.sxBooks[marketHash]
+	next := sxTopBook{
+		BestYesAsk:   bestYesAsk,
+		BestYesAskSz: bestYesAskSz,
+		BestNoAsk:    bestNoAsk,
+		BestNoAskSz:  bestNoAskSz,
+		ResidualYes:  bestYesAskSz,
+		ResidualNo:   bestNoAskSz,
+		UpdatedAt:    now,
+	}
+	if had {
+		next.ResidualYes = refreshSimResidual(prev.BestYesAsk, prev.BestYesAskSz, prev.ResidualYes, bestYesAsk, bestYesAskSz)
+		next.ResidualNo = refreshSimResidual(prev.BestNoAsk, prev.BestNoAskSz, prev.ResidualNo, bestNoAsk, bestNoAskSz)
+	}
+	e.sxBooks[marketHash] = next
+}
+
+func refreshSimResidual(prevAsk, prevAskSz, prevResidual, ask, askSz float64) float64 {
+	if !(ask > 0 && ask < 1) {
+		return 0
+	}
+	if !(prevAsk > 0) || math.Abs(ask-prevAsk) > 1e-9 {
+		return math.Max(0, askSz) // 新价位：用交易所深度重置
+	}
+	residual := prevResidual
+	if askSz > prevAskSz+1e-9 {
+		// 同价位新增挂单：只回补增量
+		residual += askSz - prevAskSz
+	}
+	if askSz >= 0 && residual > askSz {
+		residual = askSz // 不超过当前可见深度
+	}
+	if residual < 0 {
+		return 0
+	}
+	return residual
 }
 
 // ReconcileExchangeOrders 实盘定时对账：
