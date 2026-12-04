@@ -32,6 +32,7 @@ type Runner struct {
 	engine        *Engine
 	store         *book.Store
 	asyncRecorder *AsyncOrderRecorder
+	wsBookPusher  *AsyncWSBookPusher
 	metrics       *MetricsRecorder
 	polyUpdateCh  chan PolyBookSnapshot
 	sxFillCh      chan SXFillEvent
@@ -43,6 +44,8 @@ type Runner struct {
 	privSubCancel   context.CancelFunc
 	simSXSubSig     string
 	simSXSubCancel  context.CancelFunc
+	pairByPolyToken map[string]QuotePair
+	pairBySXHash    map[string]QuotePair
 	calibratedFee   float64
 	feeCalibrated   bool
 }
@@ -54,6 +57,7 @@ type RunnerDeps struct {
 	PlatformRepo persistentrepo.PlatformRepo
 	AccountRepo  persistentrepo.AccountRepo
 	OrderRepo    persistentrepo.ArbBinaryOrderRepo
+	WSBookQueue  WSBookQueuePusher
 	SXRepo       httprepo.SxbetRepo
 	PolyRepo     httprepo.PolymarketRepo
 }
@@ -61,24 +65,28 @@ type RunnerDeps struct {
 func NewRunner(d RunnerDeps) *Runner {
 	asyncRec := StartAsyncOrderRecorder(d.OrderRepo, 256)
 	metrics := StartMetricsRecorder(2048)
+	wsPusher := StartAsyncWSBookPusher(d.WSBookQueue, 1024, defaultWSBookMinInterval)
 	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
 	engine.SetMetrics(metrics)
 	return &Runner{
-		markerRepo:    d.MarkerRepo,
-		marketRepo:    d.MarketRepo,
-		outcomeRepo:   d.OutcomeRepo,
-		platformRepo:  d.PlatformRepo,
-		accountRepo:   d.AccountRepo,
-		orderRepo:     d.OrderRepo,
-		sxRepo:        d.SXRepo,
-		polyRepo:      d.PolyRepo,
-		engine:        engine,
-		store:         book.NewStore(),
-		asyncRecorder: asyncRec,
-		metrics:       metrics,
-		polyUpdateCh:  make(chan PolyBookSnapshot, 1024),
-		sxFillCh:      make(chan SXFillEvent, 256),
+		markerRepo:      d.MarkerRepo,
+		marketRepo:      d.MarketRepo,
+		outcomeRepo:     d.OutcomeRepo,
+		platformRepo:    d.PlatformRepo,
+		accountRepo:     d.AccountRepo,
+		orderRepo:       d.OrderRepo,
+		sxRepo:          d.SXRepo,
+		polyRepo:        d.PolyRepo,
+		engine:          engine,
+		store:           book.NewStore(),
+		asyncRecorder:   asyncRec,
+		wsBookPusher:    wsPusher,
+		metrics:         metrics,
+		polyUpdateCh:    make(chan PolyBookSnapshot, 1024),
+		sxFillCh:        make(chan SXFillEvent, 256),
+		pairByPolyToken: make(map[string]QuotePair),
+		pairBySXHash:    make(map[string]QuotePair),
 	}
 }
 
@@ -204,6 +212,7 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 		return cfg
 	}
 	r.engine.SetPairs(ctx, pairs)
+	r.updatePairIndexes(pairs)
 	r.ensurePolyStreams(ctx, pairs)
 	r.ensureSXPrivateStream(ctx, cfg, creds)
 	r.ensureSXSimPublicStream(ctx, cfg, pairs)
@@ -273,6 +282,8 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 		zap.Int64("safe_reprices", ms.SafeRepriceCount),
 		zap.Int64("poly_recv", ms.PolyUpdatesReceived),
 		zap.Int64("poly_drop", ms.PolyUpdatesDropped),
+		zap.Int64("ws_book_pushed", r.wsBookPusher.Pushed()),
+		zap.Int64("ws_book_drop", r.wsBookPusher.Dropped()),
 		zap.Int64("orders_written", r.asyncRecorder.Written()),
 		zap.Int64("orders_drop", r.asyncRecorder.Dropped()))
 	return cfg
@@ -393,6 +404,37 @@ func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time
 	default:
 		r.metrics.IncPolyDrop()
 	}
+	// 非阻塞异步推送 Redis ob:ws:mysql_queue（限速 1s/token，由 ws_book_flush 批量落库）
+	if r.wsBookPusher != nil {
+		r.mu.Lock()
+		p, ok := r.pairByPolyToken[tokenID]
+		r.mu.Unlock()
+		var pairPtr *QuotePair
+		if ok {
+			pairPtr = &p
+		}
+		r.wsBookPusher.Enqueue(buildPolyOrderBookWS(pairPtr, snap), now)
+	}
+}
+
+func (r *Runner) updatePairIndexes(pairs []QuotePair) {
+	byPoly := make(map[string]QuotePair, len(pairs)*2)
+	bySX := make(map[string]QuotePair, len(pairs))
+	for _, p := range pairs {
+		if p.PolyYesTokenID != "" {
+			byPoly[p.PolyYesTokenID] = p
+		}
+		if p.PolyNoTokenID != "" {
+			byPoly[p.PolyNoTokenID] = p
+		}
+		if p.SXMarketHash != "" {
+			bySX[p.SXMarketHash] = p
+		}
+	}
+	r.mu.Lock()
+	r.pairByPolyToken = byPoly
+	r.pairBySXHash = bySX
+	r.mu.Unlock()
 }
 
 func (r *Runner) ensureSXPrivateStream(ctx context.Context, cfg Config, creds AccountCreds) {
@@ -500,7 +542,8 @@ func (r *Runner) heartbeatLoop(ctx context.Context) {
 
 func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs []QuotePair) {
 	hashes := make([]string, 0, len(pairs))
-	if cfg.SimOrdersEnabled && cfg.Enabled && r.sxRepo != nil && strings.TrimSpace(r.sxRepo.APIKey()) != "" {
+	// 模拟盘用于自动撮合；开启 wsBookPusher 时实盘也同步把 SX 公共盘口推入 Redis ob:ws:mysql_queue 供复盘
+	if cfg.Enabled && (cfg.SimOrdersEnabled || r.wsBookPusher != nil) && r.sxRepo != nil && strings.TrimSpace(r.sxRepo.APIKey()) != "" {
 		seen := make(map[string]struct{}, len(pairs))
 		for _, p := range pairs {
 			h := strings.TrimSpace(p.SXMarketHash)
@@ -545,6 +588,24 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 				if msg.Kind != "book" {
 					return
 				}
+				now := time.Now().UTC()
+				ts := msg.TS
+				if ts.IsZero() {
+					ts = now
+				}
+				// 非阻塞推送 SX 公共盘口（YES + NO）到 Redis ob:ws:mysql_queue
+				if r.wsBookPusher != nil {
+					r.mu.Lock()
+					p, ok := r.pairBySXHash[msg.ID]
+					r.mu.Unlock()
+					var pairPtr *QuotePair
+					if ok {
+						pairPtr = &p
+					}
+					for _, row := range buildSXOrderBookWSRows(pairPtr, msg.ID, msg.Bids, msg.Asks, msg.NotAsks, ts) {
+						r.wsBookPusher.Enqueue(row, now)
+					}
+				}
 				bestYesAsk := 0.0
 				if len(msg.Asks) > 0 {
 					bestYesAsk = msg.Asks[0].Price
@@ -553,7 +614,7 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 				if len(msg.NotAsks) > 0 {
 					bestNoAsk = msg.NotAsks[0].Price
 				}
-				r.engine.OnSXPublicBookUpdate(subCtx, msg.ID, bestYesAsk, bestNoAsk, time.Now().UTC())
+				r.engine.OnSXPublicBookUpdate(subCtx, msg.ID, bestYesAsk, bestNoAsk, now)
 			})
 			if subCtx.Err() != nil {
 				return

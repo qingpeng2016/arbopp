@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -31,9 +32,14 @@ func NewBotEntry(
 	platformRepo persistentrepo.PlatformRepo,
 	accountRepo persistentrepo.AccountRepo,
 	orderRepo persistentrepo.ArbBinaryOrderRepo,
+	wsBookQueue *wsbookqueue.Queue,
 	sxRepo httprepo.SxbetRepo,
 	polyRepo httprepo.PolymarketRepo,
 ) *BotEntry {
+	var pusher WSBookQueuePusher
+	if wsBookQueue != nil {
+		pusher = wsBookQueue
+	}
 	return &BotEntry{
 		runner: NewRunner(RunnerDeps{
 			MarkerRepo:   markerRepo,
@@ -42,6 +48,7 @@ func NewBotEntry(
 			PlatformRepo: platformRepo,
 			AccountRepo:  accountRepo,
 			OrderRepo:    orderRepo,
+			WSBookQueue:  pusher,
 			SXRepo:       sxRepo,
 			PolyRepo:     polyRepo,
 		}),

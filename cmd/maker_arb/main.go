@@ -10,9 +10,11 @@ import (
 	"time"
 
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/boot"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/constants"
 	log2 "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	redisclient "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/redis"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	apphttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
@@ -60,6 +62,12 @@ func main() {
 	polyRepo := boot.NewPolymarketRepoFromPlatform(catalog, httpClient)
 	sxRepo := boot.NewSxbetRepoFromPlatform(catalog, accountRepo)
 
+	var wsQueue makerarb.WSBookQueuePusher
+	if conf.GlobalConf != nil && conf.GlobalConf.RedisConf != nil && conf.GlobalConf.RedisConf.Host != "" {
+		rdb := redisclient.NewRedisClient(conf.GlobalConf.RedisConf)
+		wsQueue = wsbookqueue.New(rdb)
+	}
+
 	runner := makerarb.NewRunner(makerarb.RunnerDeps{
 		MarkerRepo:   markerRepo,
 		MarketRepo:   marketRepo,
@@ -67,6 +75,7 @@ func main() {
 		PlatformRepo: platformRepo,
 		AccountRepo:  accountRepo,
 		OrderRepo:    orderRepo,
+		WSBookQueue:  wsQueue,
 		SXRepo:       sxRepo,
 		PolyRepo:     polyRepo,
 	})

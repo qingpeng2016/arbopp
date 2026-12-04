@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"gorm.io/gorm"
@@ -112,5 +113,78 @@ func BenchmarkHotPathEvaluateMemoryOnly(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		eng.OnPolyBookUpdate(ctx, snap, now)
+	}
+}
+
+type mockWSBookQueue struct {
+	mu   sync.Mutex
+	rows []*persistententity.OrderBookWS
+}
+
+func (m *mockWSBookQueue) Push(_ context.Context, row *persistententity.OrderBookWS) error {
+	m.mu.Lock()
+	m.rows = append(m.rows, row)
+	m.mu.Unlock()
+	return nil
+}
+
+func TestAsyncWSBookPusherRateLimitAndFormat(t *testing.T) {
+	q := &mockWSBookQueue{}
+	pusher := StartAsyncWSBookPusher(q, 64, time.Second)
+
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	pair := &QuotePair{
+		MapKey:          "v1|NBA|nba-lal-bos-2026-12-04",
+		Category:        "Sports",
+		SubCategory:     "Basketball",
+		SXMarketHash:    "0xsx_lal",
+		SXMarketRowID:   10,
+		PolyConditionID: "0xpoly_cond",
+		PolyMarketRowID: 20,
+		MarketName:      "Lakers vs Celtics",
+		OutcomeName:     "Lakers",
+	}
+
+	// 1. Poly 盘口：同 token 1s 内第 2 次必须被限速过滤，1s 后放行
+	polyRow := buildPolyOrderBookWS(pair, PolyBookSnapshot{
+		TokenID: "tok_no", BestBid: 0.43, BestBidSz: 100, BestAsk: 0.44, BestAskSz: 200, UpdatedAt: now,
+	})
+	if !pusher.Enqueue(polyRow, now) {
+		t.Fatalf("first poly enqueue should succeed")
+	}
+	if pusher.Enqueue(polyRow, now.Add(200*time.Millisecond)) {
+		t.Fatalf("second poly enqueue within 1s must be rate-limited")
+	}
+	if !pusher.Enqueue(polyRow, now.Add(1100*time.Millisecond)) {
+		t.Fatalf("poly enqueue after 1s should succeed")
+	}
+
+	// 2. SX 盘口：同时生成 YES（hash）与 NO（hash:no）两条，档位 JSON 与 strategy_entry 一致
+	sxRows := buildSXOrderBookWSRows(pair, "0xsx_lal",
+		[]book.Level{{Price: 0.5, Size: 20}},
+		[]book.Level{{Price: 0.52, Size: 30}},
+		[]book.Level{{Price: 0.49, Size: 40}},
+		now,
+	)
+	if len(sxRows) != 2 || sxRows[0].TokenID != "0xsx_lal" || sxRows[1].TokenID != "0xsx_lal:no" {
+		t.Fatalf("unexpected sx ws rows: %+v", sxRows)
+	}
+	if sxRows[1].OrderBookAsks != `[["0.49","40"]]` {
+		t.Fatalf("sx NO asks JSON mismatch: got %s", sxRows[1].OrderBookAsks)
+	}
+	for _, r := range sxRows {
+		if !pusher.Enqueue(r, now) {
+			t.Fatalf("sx enqueue failed for %s", r.TokenID)
+		}
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	pusher.Stop()
+
+	if pusher.Pushed() != 4 || pusher.Dropped() != 0 {
+		t.Fatalf("expected 4 pushed & 0 dropped, got pushed=%d dropped=%d", pusher.Pushed(), pusher.Dropped())
+	}
+	if polyRow.OrderBookAsks != `[["0.44","200"]]` || polyRow.OrderBookBids != `[["0.43","100"]]` {
+		t.Fatalf("poly book JSON mismatch: bids=%s asks=%s", polyRow.OrderBookBids, polyRow.OrderBookAsks)
 	}
 }

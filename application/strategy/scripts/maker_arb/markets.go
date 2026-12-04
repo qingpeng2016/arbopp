@@ -28,15 +28,19 @@ type QuotePair struct {
 	Volume         float64
 	GroupKey       string
 
-	SXMarketHash string
-	SXOutcomeID  uint
+	SXMarketHash  string
+	SXOutcomeID   uint
+	SXMarketRowID uint
 
 	PolyConditionID string
 	PolyOutcomeID   uint
+	PolyMarketRowID uint
 	PolyYesTokenID  string
 	PolyNoTokenID   string
 	PolyNegRisk     bool
 	PolyDelaySec    int // 0=无滚球延迟（如NBA），1=1秒，3=3秒
+	MarketName      string
+	OutcomeName     string
 }
 
 // IsLive 判断给定时刻该比赛是否已进入滚球阶段。
@@ -331,12 +335,16 @@ func BuildQuotePairs(
 			GroupKey:        b.gkey,
 			SXMarketHash:    strings.TrimSpace(b.sx.PlatformMarketOutcomeID),
 			SXOutcomeID:     b.sx.ID,
+			SXMarketRowID:   b.sx.MarketRowID,
 			PolyConditionID: strings.TrimSpace(b.poly.PlatformMarketOutcomeID),
 			PolyOutcomeID:   b.poly.ID,
+			PolyMarketRowID: b.poly.MarketRowID,
 			PolyYesTokenID:  strings.TrimSpace(b.poly.YesTokenID),
 			PolyNoTokenID:   strings.TrimSpace(b.poly.NoTokenID),
 			PolyNegRisk:     negRisk,
 			PolyDelaySec:    delaySec,
+			MarketName:      derefStr(b.poly.MarketName),
+			OutcomeName:     derefStr(b.poly.OutcomeName),
 		})
 	}
 	sort.Slice(pairs, func(i, j int) bool {
