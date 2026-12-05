@@ -325,6 +325,7 @@ func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders [
 		theoShares = 0
 		unit = 0
 	}
+	row.TheoMaxShares = dec(theoShares)
 	row.TheoMaxProfitUSDC = dec(theoShares * unit)
 	applySettlement(row, st, sxPx, polyPx, settle)
 	row.SnapshotJSON = overlaySnapshot(row.SnapshotJSON, st, sxPx, polyPx, sxNotional, polyFee, unit, theoShares)

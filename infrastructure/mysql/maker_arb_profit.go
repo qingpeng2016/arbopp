@@ -46,20 +46,26 @@ func (r *MakerArbProfitImpl) UpdateSettlement(ctx context.Context, row *entity.M
 	if r == nil || r.db == nil || row == nil || row.ArbOppNo == "" {
 		return nil
 	}
+	values := map[string]any{
+		"hedge_status": row.HedgeStatus, "sx_shares": row.SXShares, "poly_shares": row.PolyShares,
+		"matched_shares": row.MatchedShares, "sx_price": row.SXPrice, "poly_price": row.PolyPrice,
+		"cost_usdc": row.CostUSDC, "fee_usdc": row.FeeUSDC, "payout_usdc": row.PayoutUSDC, "profit_usdc": row.ProfitUSDC,
+		"min_profit_usdc": row.MinProfitUSDC, "max_profit_usdc": row.MaxProfitUSDC, "avg_profit_usdc": row.AvgProfitUSDC,
+		"min_annualized_rate": row.MinAnnualized, "max_annualized_rate": row.MaxAnnualized, "avg_annualized_rate": row.AvgAnnualized,
+		"settle_at": row.SettleAt, "hold_seconds": row.HoldSeconds, "err_msg": row.ErrMsg,
+		"theo_max_shares": row.TheoMaxShares, "theo_max_profit_usdc": row.TheoMaxProfitUSDC,
+		"snapshot_json": row.SnapshotJSON, "filled_at": row.FilledAt,
+	}
+	var n int64
+	if err := r.db.WithContext(ctx).Model(&entity.MakerArbProfit{}).Where("arb_opp_no = ?", row.ArbOppNo).Count(&n).Error; err != nil {
+		return err
+	}
+	if n > 0 {
+		return r.db.WithContext(ctx).Model(&entity.MakerArbProfit{}).Where("arb_opp_no = ?", row.ArbOppNo).Updates(values).Error
+	}
 	cp := *row
 	cp.ID = 0
-	row = &cp
-	cols := []string{
-		"hedge_status", "sx_shares", "poly_shares", "matched_shares", "sx_price", "poly_price",
-		"cost_usdc", "fee_usdc", "payout_usdc", "profit_usdc",
-		"min_profit_usdc", "max_profit_usdc", "avg_profit_usdc",
-		"min_annualized_rate", "max_annualized_rate", "avg_annualized_rate",
-		"settle_at", "hold_seconds", "err_msg", "theo_max_profit_usdc", "snapshot_json", "filled_at",
-	}
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "arb_opp_no"}},
-		DoUpdates: clause.AssignmentColumns(cols),
-	}).Create(row).Error
+	return r.db.WithContext(ctx).Create(&cp).Error
 }
 
 func (r *MakerArbProfitImpl) EventEndTimes(ctx context.Context, mapKey string) ([]string, error) {
