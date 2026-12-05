@@ -51,6 +51,7 @@ func main() {
 	marketRepo := mysql.NewMarketImpl(db)
 	outcomeRepo := mysql.NewMarketOutcomeImpl(db)
 	orderRepo := mysql.NewArbBinaryOrderImpl(db)
+	profitRepo := mysql.NewMakerArbProfitImpl(db)
 	markerRepo := mysql.NewConfigStrategyMarkerImpl(db)
 
 	catalog, err := boot.NewPlatformCatalog(platformRepo)
@@ -75,6 +76,7 @@ func main() {
 		PlatformRepo: platformRepo,
 		AccountRepo:  accountRepo,
 		OrderRepo:    orderRepo,
+		ProfitRepo:   profitRepo,
 		WSBookQueue:  wsQueue,
 		SXRepo:       sxRepo,
 		PolyRepo:     polyRepo,

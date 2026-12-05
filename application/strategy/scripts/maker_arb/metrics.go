@@ -14,13 +14,15 @@ import (
 
 // AsyncOrderRecorder 非阻塞异步订单落库器（select/case 投递，绝不阻塞对冲热路径，停机自动 drain）。
 type AsyncOrderRecorder struct {
-	repo    persistentrepo.ArbBinaryOrderRepo
-	ch      chan []*persistententity.ArbBinaryOrder
-	stop    chan struct{}
-	done    chan struct{}
-	dropped atomic.Int64
-	written atomic.Int64
-	once    sync.Once
+	repo       persistentrepo.ArbBinaryOrderRepo
+	profitRepo persistentrepo.MakerArbProfitRepo
+	ch         chan []*persistententity.ArbBinaryOrder
+	profitCh   chan *persistententity.MakerArbProfit
+	stop       chan struct{}
+	done       chan struct{}
+	dropped    atomic.Int64
+	written    atomic.Int64
+	once       sync.Once
 }
 
 func StartAsyncOrderRecorder(repo persistentrepo.ArbBinaryOrderRepo, bufSize int) *AsyncOrderRecorder {
@@ -28,10 +30,11 @@ func StartAsyncOrderRecorder(repo persistentrepo.ArbBinaryOrderRepo, bufSize int
 		bufSize = 256
 	}
 	r := &AsyncOrderRecorder{
-		repo: repo,
-		ch:   make(chan []*persistententity.ArbBinaryOrder, bufSize),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		repo:     repo,
+		ch:       make(chan []*persistententity.ArbBinaryOrder, bufSize),
+		profitCh: make(chan *persistententity.MakerArbProfit, bufSize),
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go r.loop()
 	return r
@@ -52,6 +55,26 @@ func (r *AsyncOrderRecorder) RecordOrders(_ context.Context, rows []*persistente
 	return nil
 }
 
+func (r *AsyncOrderRecorder) SetProfitRepo(repo persistentrepo.MakerArbProfitRepo) {
+	if r == nil {
+		return
+	}
+	r.profitRepo = repo
+}
+
+func (r *AsyncOrderRecorder) RecordProfit(_ context.Context, row *persistententity.MakerArbProfit) error {
+	if r == nil || row == nil {
+		return nil
+	}
+	select {
+	case r.profitCh <- row:
+	default:
+		r.dropped.Add(1)
+		logger.WarnZ(context.Background(), "maker_arb-async-profit-dropped", zap.String("opp", row.ArbOppNo))
+	}
+	return nil
+}
+
 func (r *AsyncOrderRecorder) loop() {
 	defer close(r.done)
 	for {
@@ -61,6 +84,8 @@ func (r *AsyncOrderRecorder) loop() {
 			return
 		case rows := <-r.ch:
 			r.writeBatch(rows)
+		case row := <-r.profitCh:
+			r.writeProfit(row)
 		}
 	}
 }
@@ -70,9 +95,22 @@ func (r *AsyncOrderRecorder) drain() {
 		select {
 		case rows := <-r.ch:
 			r.writeBatch(rows)
+		case row := <-r.profitCh:
+			r.writeProfit(row)
 		default:
 			return
 		}
+	}
+}
+
+func (r *AsyncOrderRecorder) writeProfit(row *persistententity.MakerArbProfit) {
+	if r.profitRepo == nil || row == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.profitRepo.Create(ctx, nil, row); err != nil {
+		logger.WarnZ(ctx, "maker_arb-async-profit-write-err", zap.String("opp", row.ArbOppNo), zap.Error(err))
 	}
 }
 

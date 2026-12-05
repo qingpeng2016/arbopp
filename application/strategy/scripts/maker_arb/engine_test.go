@@ -989,7 +989,7 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 
 // 场景 19：BotEntry 调度器适配（Run 幂等不重复启 + Stop 优雅停机 + run_platform=["ALL"] 节点过滤）
 func TestBotEntryRunIdempotentAndStop(t *testing.T) {
-	entry := NewBotEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	entry := NewBotEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	entry.Run(context.Background())
 	entry.Run(context.Background()) // 第二次必须幂等不重启
 	time.Sleep(30 * time.Millisecond)

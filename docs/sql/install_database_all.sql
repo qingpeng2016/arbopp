@@ -373,6 +373,40 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_orders_node` (`node`,`sent_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='strategy_entry 下单（实盘）';
 
+CREATE TABLE IF NOT EXISTS `maker_arb_profit` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'orders.arb_opp_no',
+  `strategy_type` varchar(32) NOT NULL DEFAULT 'maker_arb',
+  `map_key` varchar(192) NOT NULL DEFAULT '',
+  `is_sim` tinyint(1) NOT NULL DEFAULT 0,
+  `node` varchar(16) NOT NULL DEFAULT '',
+  `hedge_status` varchar(16) NOT NULL DEFAULT '' COMMENT 'FULL|PARTIAL|FAILED',
+  `sx_shares` decimal(20,8) NOT NULL DEFAULT 0,
+  `poly_shares` decimal(20,8) NOT NULL DEFAULT 0,
+  `matched_shares` decimal(20,8) NOT NULL DEFAULT 0 COMMENT 'min(sx,poly) 可兑付份额',
+  `sx_price` decimal(20,8) NOT NULL DEFAULT 0,
+  `poly_price` decimal(20,8) NOT NULL DEFAULT 0,
+  `cost_usdc` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '双边成交额+手续费',
+  `fee_usdc` decimal(20,8) NOT NULL DEFAULT 0,
+  `payout_usdc` decimal(20,8) NOT NULL DEFAULT 0 COMMENT 'matched_shares * $1',
+  `profit_usdc` decimal(20,8) NOT NULL DEFAULT 0 COMMENT 'payout-cost，可为负',
+  `min_quote_shares` decimal(20,8) NOT NULL DEFAULT 0,
+  `max_quote_shares` decimal(20,8) NOT NULL DEFAULT 0,
+  `quote_shares` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '实际下单份额（受上下限约束）',
+  `theo_max_shares` decimal(20,8) NOT NULL DEFAULT 0 COMMENT '忽略份额上下限，受盘口深度限制的理论最大份数',
+  `theo_max_profit_usdc` decimal(20,8) NOT NULL DEFAULT 0 COMMENT 'theo_max_shares * 每份利润',
+  `limit_reason` varchar(64) NOT NULL DEFAULT '' COMMENT 'poly_ask_depth|sx_ask_depth|no_book_snapshot',
+  `snapshot_json` json DEFAULT NULL COMMENT '成交瞬间盘口与限额，解释理论最大',
+  `err_msg` varchar(1024) NOT NULL DEFAULT '',
+  `filled_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_maker_arb_profit_opp` (`arb_opp_no`),
+  KEY `idx_maker_arb_profit_filled` (`filled_at`),
+  KEY `idx_maker_arb_profit_sim` (`is_sim`,`filled_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='maker_arb 套利利润（含亏损与理论最大）';
+
 CREATE TABLE IF NOT EXISTS `stat_kv` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `group_name` varchar(64) NOT NULL,

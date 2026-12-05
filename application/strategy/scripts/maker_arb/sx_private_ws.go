@@ -55,6 +55,13 @@ type SXFillEvent struct {
 	CeRefundFeeUSDC     float64
 	ClientOrderID       string
 	ReceivedAt          time.Time
+	// 成交瞬间盘口（仅内存，供利润表理论深度；不来自交易所推送）
+	SnapSXAsk    float64
+	SnapSXAskSz  float64
+	SnapPolyAsk  float64
+	SnapPolyAskSz float64
+	SnapPolyBid  float64
+	SnapPolyBidSz float64
 }
 
 // ParseSXOrderEvent 解析 account:orders_v3_#{address} 推送。

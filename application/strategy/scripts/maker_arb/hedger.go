@@ -144,6 +144,11 @@ type OrderRecorder interface {
 	RecordOrders(ctx context.Context, rows []*persistententity.ArbBinaryOrder) error
 }
 
+// ProfitRecorder 可选：同一笔套利再写一行利润（含亏损与理论最大）。
+type ProfitRecorder interface {
+	RecordProfit(ctx context.Context, row *persistententity.MakerArbProfit) error
+}
+
 type dbOrderRecorder struct {
 	repo persistentrepo.ArbBinaryOrderRepo
 }
@@ -462,8 +467,12 @@ func (h *Hedger) HedgeFill(
 		}
 	}
 
+	bookAsk, bookAskSz := fill.SnapPolyAsk, fill.SnapPolyAskSz
+	if hasSnap && snap.BestAsk > 0 {
+		bookAsk, bookAskSz = snap.BestAsk, snap.BestAskSz
+	}
 	// 落库两条腿（与 orders 表字段兼容，strategy_type='maker_arb'）
-	h.persistPairOrders(ctx, pair, fill, out, polySide, simMode, now)
+	h.persistPairOrders(ctx, pair, fill, out, polySide, simMode, cfg, bookAsk, bookAskSz, now)
 	return out
 }
 
@@ -474,6 +483,8 @@ func (h *Hedger) persistPairOrders(
 	out HedgeOutcome,
 	polySide string,
 	simMode bool,
+	cfg Config,
+	polyAsk, polyAskSz float64,
 	now time.Time,
 ) {
 	if h.recorder == nil {
@@ -546,4 +557,32 @@ func (h *Hedger) persistPairOrders(
 		SentAt:                  now,
 	}
 	_ = h.recorder.RecordOrders(ctx, []*persistententity.ArbBinaryOrder{sxRow, polyRow})
+	if pr, ok := h.recorder.(ProfitRecorder); ok {
+		_ = pr.RecordProfit(ctx, BuildMakerArbProfit(ProfitInput{
+			ArbOppNo:       oppNo,
+			MapKey:         pair.MapKey,
+			IsSim:          simMode,
+			Node:           h.node,
+			SXShares:       fill.NetShares,
+			SXPrice:        fill.AvgPrice,
+			SXStake:        fill.StakeUSDC,
+			SXFee:          fill.CeRefundFeeUSDC,
+			PolyShares:     out.PolyShares,
+			PolyPrice:      out.PolyAvgPrice,
+			PolyFee:        out.PolyFeeUSDC,
+			FullyHedged:    out.FullyHedged,
+			Partial:        out.PartiallyHedged,
+			Failed:         out.Failed,
+			ErrMsg:         out.ErrMsg,
+			PolyAsk:        polyAsk,
+			PolyAskSz:      polyAskSz,
+			PolyBid:        fill.SnapPolyBid,
+			PolyBidSz:      fill.SnapPolyBidSz,
+			SXAsk:          fill.SnapSXAsk,
+			SXAskSz:        fill.SnapSXAskSz,
+			MinQuoteShares: cfg.MinQuoteShares,
+			MaxQuoteShares: cfg.MaxQuoteShares,
+			FilledAt:       now,
+		}))
+	}
 }

@@ -26,6 +26,7 @@ type Runner struct {
 	platformRepo persistentrepo.PlatformRepo
 	accountRepo  persistentrepo.AccountRepo
 	orderRepo    persistentrepo.ArbBinaryOrderRepo
+	profitRepo   persistentrepo.MakerArbProfitRepo
 	sxRepo       httprepo.SxbetRepo
 	polyRepo     httprepo.PolymarketRepo
 
@@ -66,6 +67,7 @@ type RunnerDeps struct {
 	PlatformRepo persistentrepo.PlatformRepo
 	AccountRepo  persistentrepo.AccountRepo
 	OrderRepo    persistentrepo.ArbBinaryOrderRepo
+	ProfitRepo   persistentrepo.MakerArbProfitRepo
 	WSBookQueue  WSBookQueuePusher
 	SXRepo       httprepo.SxbetRepo
 	PolyRepo     httprepo.PolymarketRepo
@@ -73,6 +75,7 @@ type RunnerDeps struct {
 
 func NewRunner(d RunnerDeps) *Runner {
 	asyncRec := StartAsyncOrderRecorder(d.OrderRepo, 256)
+	asyncRec.SetProfitRepo(d.ProfitRepo)
 	metrics := StartMetricsRecorder(2048)
 	wsPusher := StartAsyncWSBookPusher(d.WSBookQueue, 1024, defaultWSBookMinInterval)
 	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
@@ -86,6 +89,7 @@ func NewRunner(d RunnerDeps) *Runner {
 		platformRepo:    d.PlatformRepo,
 		accountRepo:     d.AccountRepo,
 		orderRepo:       d.OrderRepo,
+		profitRepo:      d.ProfitRepo,
 		sxRepo:          d.SXRepo,
 		polyRepo:        d.PolyRepo,
 		engine:          engine,
@@ -114,6 +118,18 @@ func (r *Runner) Metrics() MetricsSnapshot {
 // Run 阻塞运行 Maker 套利主循环，直到 ctx 取消并完成优雅全撤停机。
 func (r *Runner) Run(ctx context.Context) error {
 	logger.InfoZ(ctx, "maker_arb-starting")
+	if r.profitRepo != nil {
+		go func() {
+			n, err := r.profitRepo.BackfillFromOrders(context.Background())
+			if err != nil {
+				logger.WarnZ(context.Background(), "maker_arb-profit-backfill-err", zap.Error(err))
+				return
+			}
+			if n > 0 {
+				logger.InfoZ(context.Background(), "maker_arb-profit-backfill", zap.Int64("rows", n))
+			}
+		}()
+	}
 
 	// 0. 启动非阻塞热路径 worker 池（使 WS 读协程微秒级返回，不因网络下单阻塞行情流）
 	for i := 0; i < 8; i++ {

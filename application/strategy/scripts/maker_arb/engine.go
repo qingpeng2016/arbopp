@@ -632,6 +632,29 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	}
 	cfg := e.cfg
 	creds := e.creds
+	if top, okTop := e.sxBooks[ev.MarketHash]; okTop {
+		if ev.IsBettingOutcomeOne {
+			ev.SnapSXAsk = top.BestYesAsk
+			ev.SnapSXAskSz = top.BestYesAskSz
+			if top.ResidualYes > 0 {
+				ev.SnapSXAskSz = top.ResidualYes
+			}
+		} else {
+			ev.SnapSXAsk = top.BestNoAsk
+			ev.SnapSXAskSz = top.BestNoAskSz
+			if top.ResidualNo > 0 {
+				ev.SnapSXAskSz = top.ResidualNo
+			}
+		}
+	}
+	if tok, _ := pair.HedgeTokenForSide(ev.IsBettingOutcomeOne); tok != "" {
+		if s, okPoly := e.polyBooks[tok]; okPoly {
+			ev.SnapPolyAsk = s.BestAsk
+			ev.SnapPolyAskSz = s.BestAskSz
+			ev.SnapPolyBid = s.BestBid
+			ev.SnapPolyBidSz = s.BestBidSz
+		}
+	}
 	e.mu.Unlock()
 	if !ok {
 		return HedgeOutcome{FillID: ev.FillID, Failed: true, ErrMsg: "unknown_sx_market_hash"}
