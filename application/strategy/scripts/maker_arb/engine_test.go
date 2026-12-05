@@ -28,15 +28,17 @@ func TestMain(m *testing.M) {
 // --- Mocks ---
 
 type mockSXClient struct {
-	mu              sync.Mutex
-	placed          []httpentity.SxbetPlaceOrderReq
-	cancelledIDs    []string
-	cancelAllCalls  int
-	heartbeats      []int
-	nextOrderSeq    int
-	forcePostReject bool
-	forceCancelErr  error
-	onPlaceHook     func(req httpentity.SxbetPlaceOrderReq)
+	mu                   sync.Mutex
+	placed               []httpentity.SxbetPlaceOrderReq
+	cancelledIDs         []string
+	cancelAllCalls       int
+	heartbeats           []int
+	nextOrderSeq         int
+	forcePostReject      bool
+	forceCancelErr       error
+	rejectCancel         bool
+	activeAfterCancelAll []httpentity.SxbetOrderView
+	onPlaceHook          func(req httpentity.SxbetPlaceOrderReq)
 }
 
 func (m *mockSXClient) PlaceGTCOrder(_ context.Context, _ httpentity.SxbetAccount, req httpentity.SxbetPlaceOrderReq) (*httprepo.SxbetPlaceOrderResult, error) {
@@ -64,7 +66,21 @@ func (m *mockSXClient) CancelOrdersByID(_ context.Context, _ httpentity.SxbetAcc
 		return nil, m.forceCancelErr
 	}
 	m.cancelledIDs = append(m.cancelledIDs, orderIDs...)
-	return &httpentity.SxbetCancelOrdersData{}, nil
+	out := &httpentity.SxbetCancelOrdersData{}
+	for _, id := range orderIDs {
+		if m.rejectCancel {
+			out.NotCancelled = append(out.NotCancelled, struct {
+				OrderID string `json:"orderId"`
+				Reason  string `json:"reason"`
+			}{OrderID: id, Reason: "still_active"})
+			continue
+		}
+		out.Cancelled = append(out.Cancelled, struct {
+			OrderID   string `json:"orderId"`
+			CommandID string `json:"commandId"`
+		}{OrderID: id, CommandID: "cmd"})
+	}
+	return out, nil
 }
 
 func (m *mockSXClient) CancelAllOrders(_ context.Context, _ httpentity.SxbetAccount) error {
@@ -72,6 +88,12 @@ func (m *mockSXClient) CancelAllOrders(_ context.Context, _ httpentity.SxbetAcco
 	defer m.mu.Unlock()
 	m.cancelAllCalls++
 	return nil
+}
+
+func (m *mockSXClient) GetActiveOrders(_ context.Context, _ httpentity.SxbetAccount, _ string) ([]httpentity.SxbetOrderView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]httpentity.SxbetOrderView(nil), m.activeAfterCancelAll...), nil
 }
 
 func (m *mockSXClient) SendHeartbeat(_ context.Context, _ httpentity.SxbetAccount, timeoutSeconds int) (*httpentity.SxbetHeartbeatData, error) {
@@ -378,6 +400,14 @@ func TestEngineMaxOrderCountStopsLiveQuoting(t *testing.T) {
 	sx := &mockSXClient{}
 	poly := &mockPolyClient{
 		handler: func(idx int, tokenID string, limitPrice, shares float64) (string, float64, float64, error) {
+			if idx >= 1 {
+				sx.mu.Lock()
+				cancelled := sx.cancelAllCalls
+				sx.mu.Unlock()
+				if cancelled == 0 {
+					t.Errorf("cap must cancel SX quotes before the hedge that reaches max_order_count")
+				}
+			}
 			return fmt.Sprintf("p_%d", idx), shares, 0.44, nil
 		},
 	}
@@ -396,8 +426,9 @@ func TestEngineMaxOrderCountStopsLiveQuoting(t *testing.T) {
 			StakeUSDC: 5, NetShares: 10, AvgPrice: 0.5, ReceivedAt: now,
 		})
 	}
-	if sx.cancelAllCalls == 0 || eng.Stat().ActiveQuotes != 0 {
-		t.Fatalf("reaching max_order_count must cancel all active quotes: cancelAll=%d stat=%+v", sx.cancelAllCalls, eng.Stat())
+	st := eng.Stat()
+	if sx.cancelAllCalls == 0 || st.ActiveQuotes != 0 || !st.GlobalTripped || st.GlobalTripReason != "max_order_count_reached" {
+		t.Fatalf("reaching max_order_count must pause and cancel all active quotes: cancelAll=%d stat=%+v", sx.cancelAllCalls, st)
 	}
 
 	// 达限后再来健康盘口也不应发实盘挂单
@@ -1193,3 +1224,142 @@ func TestEnginePostOnlyGuardAndSimDepthResidual(t *testing.T) {
 	}
 }
 
+func TestFlippedPairWatchesHedgeToken(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	eng := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	eng.UpdateCreds(sampleLiveCreds())
+	pair := samplePair(now, true)
+	pair.PolyFlipped = true
+	eng.SetPairs(ctx, []QuotePair{pair})
+
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	if _, ok := eng.ActiveQuoteFor("0xsx_lal", true); ok {
+		t.Fatal("flipped market must not quote BuyYes off the NO token")
+	}
+
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_yes_lal", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	if _, ok := eng.ActiveQuoteFor("0xsx_lal", true); !ok {
+		t.Fatal("flipped market must quote BuyYes off the YES token")
+	}
+}
+
+func TestCancelRejectKeepsQuote(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	sx := &mockSXClient{}
+	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	eng.UpdateCreds(sampleLiveCreds())
+	eng.SetPairs(ctx, []QuotePair{samplePair(now, true)})
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	q, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatal("expected quote")
+	}
+	sx.mu.Lock()
+	sx.rejectCancel = true
+	placed := len(sx.placed)
+	sx.mu.Unlock()
+
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 1, BestAsk: 0.44, BestAskSz: 1, UpdatedAt: now.Add(time.Second),
+	}, now.Add(time.Second))
+	kept, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok || kept.OrderID != q.OrderID {
+		t.Fatal("unconfirmed cancel must keep the same quote")
+	}
+	sx.mu.Lock()
+	defer sx.mu.Unlock()
+	if len(sx.placed) != placed {
+		t.Fatalf("must not place another order, placed=%d", len(sx.placed))
+	}
+}
+
+func TestCancelAllKeepsOrderStillOnBook(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	sx := &mockSXClient{}
+	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	eng.UpdateCreds(sampleLiveCreds())
+	eng.SetPairs(ctx, []QuotePair{samplePair(now, true)})
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	q, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatal("expected quote")
+	}
+	sx.mu.Lock()
+	sx.rejectCancel = true
+	sx.activeAfterCancelAll = []httpentity.SxbetOrderView{{ID: q.OrderID, Status: "ACTIVE"}}
+	sx.mu.Unlock()
+
+	eng.CancelAllActive(ctx, "test")
+	kept, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok || kept.OrderID != q.OrderID {
+		t.Fatal("order still on the book must stay tracked after cancel-all")
+	}
+}
+
+func TestHedgeDoesNotChaseDelayedOrder(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	poly := &mockPolyClient{
+		handler: func(int, string, float64, float64) (string, float64, float64, error) {
+			return "0xdelayed", 0, 0.42, errPolyFAKUnconfirmed
+		},
+	}
+	h := NewHedger(poly, &mockRecorder{})
+	out := h.HedgeFill(ctx, samplePair(now, true), SXFillEvent{
+		FillID: "f-delayed", OrderID: "sx1", MarketHash: "0xsx_lal",
+		IsBettingOutcomeOne: true, IsMaker: true, Status: "MATCHED",
+		StakeUSDC: 3, NetShares: 6, AvgPrice: 0.52, ReceivedAt: now,
+	}, sampleLiveCreds().Poly, true, func(string) (PolyBookSnapshot, bool) {
+		return PolyBookSnapshot{BestAsk: 0.42, BestAskSz: 100}, true
+	}, DefaultConfig(), false, now)
+	if len(poly.calls) != 1 {
+		t.Fatalf("delayed order must not send a second FAK, calls=%d", len(poly.calls))
+	}
+	if !out.Failed || out.PolyOrderID != "0xdelayed" {
+		t.Fatalf("outcome=%+v", out)
+	}
+}
+
+func TestHedgeChasesConfirmedZeroFill(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	poly := &mockPolyClient{
+		handler: func(idx int, _ string, limitPrice, shares float64) (string, float64, float64, error) {
+			if idx == 0 {
+				return "0xmiss", 0, limitPrice, nil
+			}
+			return "0xchase", shares, limitPrice, nil
+		},
+	}
+	h := NewHedger(poly, &mockRecorder{})
+	out := h.HedgeFill(ctx, samplePair(now, true), SXFillEvent{
+		FillID: "f-miss", OrderID: "sx1", MarketHash: "0xsx_lal",
+		IsBettingOutcomeOne: true, IsMaker: true, Status: "MATCHED",
+		StakeUSDC: 3, NetShares: 6, AvgPrice: 0.52, ReceivedAt: now,
+	}, sampleLiveCreds().Poly, true, func(string) (PolyBookSnapshot, bool) {
+		return PolyBookSnapshot{BestAsk: 0.42, BestAskSz: 100}, true
+	}, DefaultConfig(), false, now)
+	if len(poly.calls) != 2 {
+		t.Fatalf("confirmed zero fill may chase once, calls=%d", len(poly.calls))
+	}
+	if !out.FullyHedged || out.PolyOrderID != "0xchase" {
+		t.Fatalf("chase should hedge on the filled order, outcome=%+v", out)
+	}
+}

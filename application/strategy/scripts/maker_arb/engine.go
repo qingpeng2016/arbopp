@@ -22,6 +22,7 @@ type SXQuoteClient interface {
 	PlaceGTCOrder(ctx context.Context, acc httpentity.SxbetAccount, req httpentity.SxbetPlaceOrderReq) (*httprepo.SxbetPlaceOrderResult, error)
 	CancelOrdersByID(ctx context.Context, acc httpentity.SxbetAccount, orderIDs []string) (*httpentity.SxbetCancelOrdersData, error)
 	CancelAllOrders(ctx context.Context, acc httpentity.SxbetAccount) error
+	GetActiveOrders(ctx context.Context, acc httpentity.SxbetAccount, marketHash string) ([]httpentity.SxbetOrderView, error)
 	SendHeartbeat(ctx context.Context, acc httpentity.SxbetAccount, timeoutSeconds int) (*httpentity.SxbetHeartbeatData, error)
 	GetUserFees(ctx context.Context, acc httpentity.SxbetAccount) (*httpentity.SxbetUserFees, error)
 }
@@ -64,7 +65,7 @@ type Engine struct {
 	cfg                  Config
 	creds                AccountCreds
 	pairsByHash          map[string]QuotePair
-	knownPairsByHash     map[string]QuotePair // 历史配对缓存：防止移出监控瞬间收到成交时漏对冲
+	knownPairsByHash     map[string]QuotePair      // 历史配对缓存：防止移出监控瞬间收到成交时漏对冲
 	tokenToSlots         map[string][]quoteSlotKey // Poly 对侧 token → 关联的 SX 摊位
 	polyBooks            map[string]PolyBookSnapshot
 	polyFeedAlive        map[string]time.Time // token → 该订阅连接最近一次消息（book / price_change / PONG）
@@ -155,7 +156,7 @@ func (e *Engine) noteLiveQuote(q *ActiveQuote, pair QuotePair) {
 }
 
 func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
-	return &Engine{
+	e := &Engine{
 		sx:                  sx,
 		hedger:              hedger,
 		cfg:                 cfg,
@@ -171,6 +172,25 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		dirtySlots:          make(map[quoteSlotKey]time.Time),
 		marketExposureUSDC:  make(map[string]float64),
 		marketCooldownUntil: make(map[string]time.Time),
+	}
+	if hedger != nil {
+		hedger.SetLiveFillHook(e.onLiveFillCounted)
+	}
+	return e
+}
+
+// onLiveFillCounted 每笔实盘 SX 成交对冲开始前加 1。达到 max_order_count 立刻锁死策略并撤掉全部 SX 挂单。
+func (e *Engine) onLiveFillCounted(ctx context.Context) {
+	cnt := e.realOrderCount.Add(1)
+	e.mu.Lock()
+	cfg := e.cfg
+	if cfg.MaxOrderCount > 0 && cnt >= cfg.MaxOrderCount {
+		e.globalTripped = true
+		e.globalTripReason = "max_order_count_reached"
+	}
+	e.mu.Unlock()
+	if cfg.MaxOrderCount > 0 && cnt >= cfg.MaxOrderCount {
+		e.CancelAllActive(ctx, "max_order_count_reached")
 	}
 }
 
@@ -214,16 +234,15 @@ func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
 	newTokenToSlots := make(map[string][]quoteSlotKey, len(pairs)*2)
 	for _, p := range pairs {
 		newByHash[p.SXMarketHash] = p
-		// 左摊位：SX BuyYes=true ← 盯 Poly NoTokenID
-		if p.PolyNoTokenID != "" {
-			newTokenToSlots[p.PolyNoTokenID] = append(newTokenToSlots[p.PolyNoTokenID], quoteSlotKey{
+		// 每个 SX 方向盯的是对冲那边的 Poly token。PolyFlipped 时主客对调，不能写死 NO→买 YES。
+		if tok, _ := p.HedgeTokenForSide(true); tok != "" {
+			newTokenToSlots[tok] = append(newTokenToSlots[tok], quoteSlotKey{
 				MarketHash: p.SXMarketHash,
 				BuyYes:     true,
 			})
 		}
-		// 右摊位：SX BuyYes=false ← 盯 Poly YesTokenID
-		if p.PolyYesTokenID != "" {
-			newTokenToSlots[p.PolyYesTokenID] = append(newTokenToSlots[p.PolyYesTokenID], quoteSlotKey{
+		if tok, _ := p.HedgeTokenForSide(false); tok != "" {
+			newTokenToSlots[tok] = append(newTokenToSlots[tok], quoteSlotKey{
 				MarketHash: p.SXMarketHash,
 				BuyYes:     false,
 			})
@@ -248,7 +267,7 @@ func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
 	e.mu.Unlock()
 
 	for _, q := range stale {
-		e.cancelOneQuote(ctx, creds, q, "pair_removed")
+		e.cancelTracked(ctx, creds, q, "pair_removed")
 	}
 }
 
@@ -309,7 +328,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
 			e.mu.Unlock()
-			e.cancelOneQuote(ctx, creds, active, "pair_removed")
+			e.cancelTracked(ctx, creds, active, "pair_removed")
 			return
 		}
 		e.mu.Unlock()
@@ -327,7 +346,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			delete(e.orderIDToSlot, active.OrderID)
 			e.mu.Unlock()
 			metrics.RecordEval(time.Since(evalStart))
-			e.cancelOneQuote(ctx, creds, active, blockReason)
+			e.cancelTracked(ctx, creds, active, blockReason)
 			return
 		}
 		e.mu.Unlock()
@@ -360,7 +379,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 			metrics.RecordUrgentCancel()
 		}
 		if active != nil {
-			e.cancelOneQuote(ctx, creds, active, decision.Reason)
+			e.cancelTracked(ctx, creds, active, decision.Reason)
 		}
 		return
 	case ActionReplace:
@@ -379,12 +398,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		// 先撤旧单再挂新单（先保命撤走过时价，绝不双单叠加敞口）
 		if old != nil {
 			if err := e.cancelOneQuote(ctx, creds, old, decision.Reason); err != nil {
-				e.mu.Lock()
-				if _, exists := e.activeQuotes[slot]; !exists {
-					e.activeQuotes[slot] = old
-					e.orderIDToSlot[old.OrderID] = slot
-				}
-				e.mu.Unlock()
+				e.restoreQuoteIfAbsent(old)
 				return
 			}
 		}
@@ -585,7 +599,7 @@ func (e *Engine) placeOneQuote(
 	if abortReason != "" {
 		curCreds := e.creds
 		e.mu.Unlock()
-		e.cancelOneQuote(ctx, curCreds, q, abortReason)
+		e.cancelTracked(ctx, curCreds, q, abortReason)
 		return
 	}
 	e.activeQuotes[slot] = q
@@ -617,7 +631,7 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 		return fmt.Errorf("sx cancel unavailable")
 	}
 	cancelStart := time.Now()
-	_, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID})
+	data, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID})
 	e.mu.Lock()
 	m := e.metrics
 	e.mu.Unlock()
@@ -629,12 +643,74 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 			zap.Error(err))
 		return err
 	}
+	if !cancelGone(data, q.OrderID) {
+		err = fmt.Errorf("sx cancel not confirmed for %s", q.OrderID)
+		logger.WarnZ(ctx, "maker_arb-sx-cancel-unconfirmed",
+			zap.String("order_id", q.OrderID),
+			zap.String("reason", reason),
+			zap.Error(err))
+		return err
+	}
 	logger.InfoZ(ctx, "maker_arb-sx-quote-cancelled",
 		zap.String("order_id", q.OrderID),
 		zap.String("market_hash", q.MarketHash),
 		zap.Bool("buy_yes", q.BuyYes),
 		zap.String("reason", reason))
 	return nil
+}
+
+// cancelTracked 撤一张已经从本地表拿掉的单。交易所没确认撤掉时把本地记录放回去，避免旧单还挂着、程序再挂一张。
+func (e *Engine) cancelTracked(ctx context.Context, creds AccountCreds, q *ActiveQuote, reason string) {
+	if err := e.cancelOneQuote(ctx, creds, q, reason); err != nil {
+		e.restoreQuoteIfAbsent(q)
+	}
+}
+
+func (e *Engine) restoreQuoteIfAbsent(q *ActiveQuote) {
+	if e == nil || q == nil || strings.TrimSpace(q.OrderID) == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	slot := quoteSlotKey{MarketHash: q.MarketHash, BuyYes: q.BuyYes}
+	if cur := e.activeQuotes[slot]; cur != nil {
+		return
+	}
+	e.activeQuotes[slot] = q
+	e.orderIDToSlot[q.OrderID] = slot
+}
+
+// cancelGone 只有回执明确把这张单放进 cancelled，或 notCancelled 的原因说明单子已经不在盘上，才算撤掉。
+// HTTP 成功但落在 notCancelled / unconfirmed / 空回执里时，单还在，不能从本地忘掉。
+func cancelGone(data *httpentity.SxbetCancelOrdersData, orderID string) bool {
+	id := strings.TrimSpace(orderID)
+	if data == nil || id == "" {
+		return false
+	}
+	for _, c := range data.Cancelled {
+		if strings.EqualFold(strings.TrimSpace(c.OrderID), id) {
+			return true
+		}
+	}
+	for _, n := range data.NotCancelled {
+		if strings.EqualFold(strings.TrimSpace(n.OrderID), id) {
+			return cancelReasonMeansGone(n.Reason)
+		}
+	}
+	return false
+}
+
+func cancelReasonMeansGone(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return false
+	}
+	for _, s := range []string{"not found", "unknown", "filled", "matched", "inactive", "no longer", "does not exist", "doesn't exist"} {
+		if strings.Contains(r, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // OnSXOrderUpdate 处理 account:orders_v3_#{address} 私有推送，保持本地挂单表与交易所完全同步。
@@ -779,18 +855,13 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	if simMode {
 		e.simOrderCount.Add(1)
 	} else {
-		cnt := e.realOrderCount.Add(1)
-		// 仅实盘累计单场与全局敞口（防止模拟盘跑单占满实盘限额）
+		// realOrderCount 已在对冲开始前加过。这里只累计敞口。
 		combinedCost := ev.StakeUSDC + outcome.PolyShares*outcome.PolyAvgPrice
 		if combinedCost <= 0 {
 			combinedCost = ev.StakeUSDC
 		}
 		e.marketExposureUSDC[pair.MapKey] += combinedCost
 		e.totalExposureUSDC += combinedCost
-		if cfg.MaxOrderCount > 0 && cnt >= cfg.MaxOrderCount {
-			needCancelAll = true
-			tripReason = "max_order_count_reached"
-		}
 	}
 
 	if outcome.FullyHedged {
@@ -803,10 +874,14 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 		e.consecutiveHedgeFail++
 		e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
 		if cfg.MaxConsecutiveHedgeFail > 0 && e.consecutiveHedgeFail >= cfg.MaxConsecutiveHedgeFail {
-			e.globalTripped = true
-			e.globalTripReason = fmt.Sprintf("consecutive_hedge_fail_%d", e.consecutiveHedgeFail)
 			needCancelAll = true
-			tripReason = e.globalTripReason
+			if !e.globalTripped {
+				e.globalTripped = true
+				e.globalTripReason = fmt.Sprintf("consecutive_hedge_fail_%d", e.consecutiveHedgeFail)
+			}
+			if tripReason == "" {
+				tripReason = e.globalTripReason
+			}
 		}
 	}
 	e.mu.Unlock()
@@ -959,7 +1034,7 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 	e.mu.Unlock()
 
 	for _, item := range toCancel {
-		e.cancelOneQuote(ctx, creds, item.q, item.reason)
+		e.cancelTracked(ctx, creds, item.q, item.reason)
 	}
 }
 
@@ -1148,26 +1223,47 @@ func (e *Engine) ReconcileExchangeOrders(
 	cancelIDs := make([]string, 0, len(orphanIDs)+len(missingIDs))
 	cancelIDs = append(cancelIDs, orphanIDs...)
 	cancelIDs = append(cancelIDs, missingIDs...)
+	var cancelData *httpentity.SxbetCancelOrdersData
 	cancelOK := true
 	if len(cancelIDs) > 0 && (e.sx == nil || !creds.SXOK) {
 		cancelOK = false
 	}
 	if len(cancelIDs) > 0 && e.sx != nil && creds.SXOK {
-		if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, cancelIDs); err != nil {
+		data, err := e.sx.CancelOrdersByID(ctx, creds.SX, cancelIDs)
+		if err != nil {
 			cancelOK = false
 			logger.WarnZ(ctx, "maker_arb-reconcile-cancel-orphans-err",
 				zap.Int("count", len(cancelIDs)),
 				zap.Error(err))
-		} else if len(orphanIDs) > 0 {
-			orphanCancelled = len(orphanIDs)
-			logger.InfoZ(ctx, "maker_arb-reconcile-orphans-cancelled", zap.Strings("order_ids", orphanIDs))
+		} else {
+			cancelData = data
 		}
 	}
 	if !cancelOK {
-		return orphanCancelled, 0
+		return 0, 0
+	}
+	var goneMissing []*ActiveQuote
+	var goneOrphans []string
+	for _, id := range orphanIDs {
+		if cancelGone(cancelData, id) {
+			goneOrphans = append(goneOrphans, id)
+		} else {
+			logger.WarnZ(ctx, "maker_arb-reconcile-orphan-still-live", zap.String("order_id", id))
+		}
+	}
+	for _, q := range missing {
+		if cancelGone(cancelData, q.OrderID) {
+			goneMissing = append(goneMissing, q)
+			continue
+		}
+		logger.WarnZ(ctx, "maker_arb-reconcile-missing-still-live", zap.String("order_id", q.OrderID))
+	}
+	if len(goneOrphans) > 0 {
+		orphanCancelled = len(goneOrphans)
+		logger.InfoZ(ctx, "maker_arb-reconcile-orphans-cancelled", zap.Strings("order_ids", goneOrphans))
 	}
 	e.mu.Lock()
-	for _, q := range missing {
+	for _, q := range goneMissing {
 		slot := quoteSlotKey{MarketHash: q.MarketHash, BuyYes: q.BuyYes}
 		if cur := e.activeQuotes[slot]; cur != nil && cur.OrderID == q.OrderID {
 			delete(e.activeQuotes, slot)
@@ -1176,7 +1272,7 @@ func (e *Engine) ReconcileExchangeOrders(
 	}
 	e.mu.Unlock()
 
-	for _, q := range missing {
+	for _, q := range goneMissing {
 		missingReconciled++
 		if fetchMissingFills != nil {
 			for _, ev := range fetchMissingFills(ctx, q) {
@@ -1188,26 +1284,85 @@ func (e *Engine) ReconcileExchangeOrders(
 }
 
 // CancelAllActive 紧急清空所有挂单（实盘额外调 DELETE /orders-v3/all 兜底）。
+// 全撤接口返回成功后仍可能有单留在盘上，所以再按活跃列表核对，没确认撤掉的继续留在本地。
 func (e *Engine) CancelAllActive(ctx context.Context, reason string) {
 	e.mu.Lock()
 	e.cancelEpoch++
 	creds := e.creds
 	sim := e.cfg.SimOrdersEnabled
+	snapshot := make([]*ActiveQuote, 0, len(e.activeQuotes))
 	hasReal := false
-	for slot, q := range e.activeQuotes {
+	for _, q := range e.activeQuotes {
+		snapshot = append(snapshot, q)
 		if !q.SimOrder {
 			hasReal = true
+		}
+	}
+	e.mu.Unlock()
+
+	logger.InfoZ(ctx, "maker_arb-cancel-all-active", zap.String("reason", reason), zap.Bool("sim", sim))
+	stillLive := map[string]bool{}
+	if (!sim || hasReal) && e.sx != nil && creds.SXOK {
+		if err := e.sx.CancelAllOrders(ctx, creds.SX); err != nil {
+			logger.WarnZ(ctx, "maker_arb-sx-cancel-all-err", zap.String("reason", reason), zap.Error(err))
+			for _, q := range snapshot {
+				if !q.SimOrder {
+					stillLive[q.OrderID] = true
+				}
+			}
+		} else if leftover, err := e.sx.GetActiveOrders(ctx, creds.SX, ""); err != nil {
+			logger.WarnZ(ctx, "maker_arb-sx-cancel-all-verify-err", zap.String("reason", reason), zap.Error(err))
+			for _, q := range snapshot {
+				if !q.SimOrder {
+					stillLive[q.OrderID] = true
+				}
+			}
+		} else {
+			want := make(map[string]bool, len(snapshot))
+			for _, q := range snapshot {
+				if !q.SimOrder && q.OrderID != "" {
+					want[q.OrderID] = true
+				}
+			}
+			var remainIDs []string
+			for _, o := range leftover {
+				id := o.EffectiveOrderID()
+				if want[id] {
+					remainIDs = append(remainIDs, id)
+				}
+			}
+			if len(remainIDs) > 0 {
+				data, cerr := e.sx.CancelOrdersByID(ctx, creds.SX, remainIDs)
+				if cerr != nil {
+					logger.WarnZ(ctx, "maker_arb-sx-cancel-all-retry-err", zap.Strings("order_ids", remainIDs), zap.Error(cerr))
+					for _, id := range remainIDs {
+						stillLive[id] = true
+					}
+				} else {
+					for _, id := range remainIDs {
+						if !cancelGone(data, id) {
+							stillLive[id] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	e.mu.Lock()
+	for slot, q := range e.activeQuotes {
+		if stillLive[q.OrderID] {
+			continue
 		}
 		delete(e.activeQuotes, slot)
 		delete(e.orderIDToSlot, q.OrderID)
 	}
 	e.mu.Unlock()
-
-	logger.InfoZ(ctx, "maker_arb-cancel-all-active", zap.String("reason", reason), zap.Bool("sim", sim))
-	if (!sim || hasReal) && e.sx != nil && creds.SXOK {
-		if err := e.sx.CancelAllOrders(ctx, creds.SX); err != nil {
-			logger.WarnZ(ctx, "maker_arb-sx-cancel-all-err", zap.String("reason", reason), zap.Error(err))
+	if len(stillLive) > 0 {
+		ids := make([]string, 0, len(stillLive))
+		for id := range stillLive {
+			ids = append(ids, id)
 		}
+		logger.WarnZ(ctx, "maker_arb-sx-cancel-all-still-live", zap.String("reason", reason), zap.Strings("order_ids", ids))
 	}
 }
 

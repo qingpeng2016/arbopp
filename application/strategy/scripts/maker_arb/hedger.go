@@ -3,6 +3,7 @@ package makerarb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -122,21 +123,78 @@ func (c *realPolyHedgeClient) PlaceBuyFAK(
 	oid := strings.TrimSpace(resp.OrderID)
 	filled := 0.0
 	avgPx := alignedPx
-	switch strings.ToLower(strings.TrimSpace(string(resp.Status))) {
+	status := strings.ToLower(strings.TrimSpace(string(resp.Status)))
+	switch status {
 	case "filled", "matched":
 		filled = alignedSz
 	}
 	if oid != "" {
-		if detail, err2 := c.repo.GetOrderById(callCtx, httpentity.GetOrderReq{OrderID: oid}, acc); err2 == nil && detail != nil {
-			if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m > 0 {
-				filled = m
-			}
-			if px, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr == nil && px > 0 && px < 1 {
-				avgPx = px
-			}
-		}
+		filled, avgPx, status = c.readPolyFill(callCtx, acc, oid, filled, avgPx, status)
+	}
+	if filled <= 0 && oid != "" && !polyStatusTerminalZero(status) {
+		filled, avgPx, status = c.pollPolyFAKFill(callCtx, acc, oid, avgPx, status)
+	}
+	if oid != "" && !polyStatusTerminalZero(status) && status != "filled" && status != "matched" {
+		// 滚球 FAK 会先回 delayed，马上查单是空的。这时再下一张全额单，两张都会成交。
+		return oid, filled, avgPx, errPolyFAKUnconfirmed
 	}
 	return oid, filled, avgPx, nil
+}
+
+// errPolyFAKUnconfirmed 第一张单还在 delayed，成交未知。调用方不能再发第二张全额单。
+var errPolyFAKUnconfirmed = errors.New("poly_fak_delayed_unconfirmed")
+
+const polyFAKConfirmWait = 4 * time.Second
+
+func polyStatusTerminalZero(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "unmatched", "canceled", "cancelled", "expired", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *realPolyHedgeClient) readPolyFill(ctx context.Context, acc httpentity.PolymarketAccount, oid string, filled, avgPx float64, status string) (float64, float64, string) {
+	detail, err := c.repo.GetOrderById(ctx, httpentity.GetOrderReq{OrderID: oid}, acc)
+	if err != nil || detail == nil {
+		return filled, avgPx, status
+	}
+	if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m > filled {
+		filled = m
+	}
+	if px, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr == nil && px > 0 && px < 1 {
+		avgPx = px
+	}
+	if st := strings.ToLower(strings.TrimSpace(string(detail.Order.Status))); st != "" {
+		status = st
+	}
+	return filled, avgPx, status
+}
+
+func (c *realPolyHedgeClient) pollPolyFAKFill(ctx context.Context, acc httpentity.PolymarketAccount, oid string, avgPx float64, status string) (float64, float64, string) {
+	filled := 0.0
+	deadline := time.Now().Add(polyFAKConfirmWait)
+	if dl, ok := ctx.Deadline(); ok && dl.Add(-200*time.Millisecond).Before(deadline) {
+		deadline = dl.Add(-200 * time.Millisecond)
+	}
+	for time.Now().Before(deadline) {
+		timer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return filled, avgPx, status
+		case <-timer.C:
+		}
+		filled, avgPx, status = c.readPolyFill(ctx, acc, oid, filled, avgPx, status)
+		if filled > 0 && (status == "filled" || status == "matched" || polyStatusTerminalZero(status)) {
+			return filled, avgPx, status
+		}
+		if polyStatusTerminalZero(status) {
+			return filled, avgPx, status
+		}
+	}
+	return filled, avgPx, status
 }
 
 // OrderRecorder 落库 orders 表抽象接口（便于单测校验写入字段）。
@@ -200,6 +258,7 @@ type Hedger struct {
 	mu                  sync.Mutex
 	processedFill       map[string]time.Time
 	hedgedSharesByOrder map[string]float64 // orderID → 已触发对冲的 SX 份额（防止对账补偿与 WS 推送双重对冲）
+	onLiveFill          func(ctx context.Context)
 }
 
 // SetSimDelayWait 仅模拟盘单测使用：注入自定义滚球延迟等待函数（实盘完全不会调用）。
@@ -242,6 +301,26 @@ func NewHedger(poly PolyHedgeClient, recorder OrderRecorder) *Hedger {
 		node:                node,
 		processedFill:       make(map[string]time.Time),
 		hedgedSharesByOrder: make(map[string]float64),
+	}
+}
+
+// SetLiveFillHook 在实盘去重通过后、发出 Polymarket 对冲之前调用一次。
+// 用来立刻累加 max_order_count，达限就停策略并撤掉其余 SX 挂单，而不是等对冲 HTTP 结束。
+func (h *Hedger) SetLiveFillHook(fn func(ctx context.Context)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onLiveFill = fn
+	h.mu.Unlock()
+}
+
+func (h *Hedger) notifyLiveFill(ctx context.Context) {
+	h.mu.Lock()
+	fn := h.onLiveFill
+	h.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
 	}
 }
 
@@ -300,6 +379,9 @@ func (h *Hedger) HedgeFill(
 		h.hedgedSharesByOrder[oid] += fill.NetShares
 	}
 	h.mu.Unlock()
+	if !simMode {
+		h.notifyLiveFill(ctx)
+	}
 
 	if fill.NetShares <= 0 {
 		out.Failed = true
@@ -411,9 +493,9 @@ func (h *Hedger) HedgeFill(
 			}
 			hedgeErr = err1
 
-			// 若未吃满（缺口 > 1%），立即刷最新盘口再追一次兜底强平（绝不留裸单赌球）
+			// delayed 还没确认成交时不能再发一张全额单，否则两张都会吃到。
 			remain := fill.NetShares - totalPolyFilled
-			if remain > fill.NetShares*0.01 && remain >= 0.5 {
+			if !errors.Is(err1, errPolyFAKUnconfirmed) && remain > fill.NetShares*0.01 && remain >= 0.5 {
 				retryAsk := baseAsk
 				if getLatestPolyBook != nil {
 					if snap2, ok2 := getLatestPolyBook(hedgeToken); ok2 && snap2.BestAsk > 0 && snap2.BestAsk < 1 {
@@ -422,7 +504,9 @@ func (h *Hedger) HedgeFill(
 				}
 				limit2 := math.Min(0.99, retryAsk+cfg.HedgeMaxSlippage*1.5)
 				oid2, f2, px2, err2 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit2, remain, pair.PolyNegRisk)
-				if polyOrderID == "" {
+				if f2 > 0 && f1 <= 0 && oid2 != "" {
+					polyOrderID = oid2
+				} else if polyOrderID == "" {
 					polyOrderID = oid2
 				}
 				if f2 > 0 {

@@ -38,6 +38,7 @@ type Runner struct {
 	metrics       *MetricsRecorder
 	polyUpdateCh  chan PolyBookSnapshot
 	sxFillCh      chan SXFillEvent
+	coalescedPoly map[string]PolyBookSnapshot
 
 	mu              sync.Mutex
 	polySubSig      string
@@ -203,6 +204,7 @@ func (r *Runner) polyWorkerLoop(ctx context.Context) {
 			return
 		case snap := <-r.polyUpdateCh:
 			r.engine.OnPolyBookUpdate(ctx, snap, snap.UpdatedAt)
+			r.drainCoalescedPoly(ctx)
 		}
 	}
 }
@@ -450,6 +452,25 @@ func (r *Runner) runPolyStreamChunk(ctx context.Context, assets []string) {
 	}
 }
 
+func (r *Runner) drainCoalescedPoly(ctx context.Context) {
+	for {
+		r.mu.Lock()
+		var snap PolyBookSnapshot
+		found := false
+		for id, s := range r.coalescedPoly {
+			snap = s
+			delete(r.coalescedPoly, id)
+			found = true
+			break
+		}
+		r.mu.Unlock()
+		if !found {
+			return
+		}
+		r.engine.OnPolyBookUpdate(ctx, snap, snap.UpdatedAt)
+	}
+}
+
 func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time.Time) {
 	askPx, askSz, askOK := r.store.Ask(appcommon.PlatformPolymarket, tokenID)
 	bidPx, bidSz, bidOK := r.store.Bid(appcommon.PlatformPolymarket, tokenID)
@@ -469,7 +490,14 @@ func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time
 	select {
 	case r.polyUpdateCh <- snap:
 	default:
+		// 通道满了就只留这个 token 的最新一笔，工人处理完队列后补上。丢掉的是重复推送，不是最后的价格。
 		r.metrics.IncPolyDrop()
+		r.mu.Lock()
+		if r.coalescedPoly == nil {
+			r.coalescedPoly = make(map[string]PolyBookSnapshot)
+		}
+		r.coalescedPoly[tokenID] = snap
+		r.mu.Unlock()
 	}
 	// 非阻塞异步推送 Redis ob:ws:mysql_queue（限速 1s/token，由 ws_book_flush 批量落库）
 	if r.wsBookPusher != nil {
