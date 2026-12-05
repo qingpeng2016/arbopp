@@ -42,3 +42,15 @@ conf/dev.conf-test.yaml
 /data_analysis/ws_arb_scan/data/*.txt
 /data/*.jsonl
 /data/*.csv
+
+# aiagent local secrets & runtime state
+aiagent/.env
+aiagent/state/*
+!aiagent/state/.gitkeep
+!aiagent/state/notes.md
+
+# aiagent local secrets & runtime state
+aiagent/.env
+aiagent/state/*
+!aiagent/state/.gitkeep
+!aiagent/state/notes.md
