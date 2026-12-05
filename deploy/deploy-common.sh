@@ -47,6 +47,43 @@ deploy_apply_node_host() {
   echo ">>> 部署节点: ${RUN_NODE} → SSH ${SSH_USER}@${SSH_HOST}"
 }
 
+# node=ALL 时可另指定公网 IP。已知机器沿用 .deploy.env 里对应的密钥。
+deploy_ssh_key_for_host() {
+  local host="$1"
+  local pair name value
+  for pair in \
+    "NODE_ALL_HOST:NODE_ALL_SSH_KEY" \
+    "NODE_PRED_HOST:NODE_PRED_SSH_KEY" \
+    "NODE_POLY_HOST:NODE_POLY_SSH_KEY" \
+    "NODE_SXBET_HOST:NODE_SXBET_SSH_KEY"; do
+    name="${pair%%:*}"
+    value="${pair##*:}"
+    if [[ -n "${!name:-}" && "$host" == "${!name}" && -n "${!value:-}" ]]; then
+      printf '%s' "${!value}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+deploy_apply_host_override() {
+  [[ -n "${DEPLOY_HOST:-}" ]] || return 0
+  if [[ "${RUN_NODE:-ALL}" != "ALL" ]]; then
+    echo "ERROR: 部署 IP 只在 node=ALL 时使用，当前节点 ${RUN_NODE}" >&2
+    exit 1
+  fi
+  if [[ ! "$DEPLOY_HOST" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "ERROR: 部署 IP 格式不对: ${DEPLOY_HOST}" >&2
+    exit 1
+  fi
+  SSH_HOST="$DEPLOY_HOST"
+  local key=""
+  if key="$(deploy_ssh_key_for_host "$DEPLOY_HOST")"; then
+    SSH_KEY="$key"
+  fi
+  echo ">>> 指定部署 IP: ${SSH_USER}@${SSH_HOST}"
+}
+
 # 按节点覆盖 SSH_KEY（如 AWS 爱尔兰/东京各一把 pem）
 deploy_resolve_node_ssh_key() {
   local node_key=""
@@ -142,7 +179,8 @@ deploy_common_init() {
   REMOTE_SUDO="${REMOTE_SUDO:-0}"
 
   # 分布式：SSH 用公网 IP；可选每节点独立 pem（NODE_*_SSH_KEY）
-  NODE_ALL_HOST="${NODE_ALL_HOST:-}"
+  NODE_ALL_HOST="${NODE_ALL_HOST:-54.170.28.253}"
+  DEPLOY_HOST="${DEPLOY_HOST:-}"
   NODE_ALL_SSH_KEY="${NODE_ALL_SSH_KEY:-}"
   NODE_POLY_HOST="${NODE_POLY_HOST:-}"
   NODE_POLY_SSH_KEY="${NODE_POLY_SSH_KEY:-}"
@@ -165,6 +203,7 @@ deploy_common_init() {
     fi
   fi
   deploy_resolve_node_ssh_key
+  deploy_apply_host_override
   deploy_build_ssh_scp_opts
   SSH_TARGET="${SSH_USER}@${SSH_HOST}"
 }
