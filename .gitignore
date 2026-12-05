@@ -43,6 +43,9 @@ conf/dev.conf-test.yaml
 /data/*.jsonl
 /data/*.csv
 
+# maker_arb 重启前未结束的 SX 挂单（本机运行态，不入库）
+maker_arb_open_quotes.json
+
 # aiagent local secrets & runtime state
 aiagent/.env
 aiagent/state/*

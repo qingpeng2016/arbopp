@@ -223,6 +223,22 @@ func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppNo(ctx context.Context, arbOp
 		Update("notify_sent", 1).Error
 }
 
+func (r *ArbBinaryOrderImpl) SumTradeQtyByPlatformOrder(ctx context.Context, strategyType, platform, platformOrderID string) (float64, error) {
+	platformOrderID = strings.TrimSpace(platformOrderID)
+	if r == nil || r.db == nil || platformOrderID == "" {
+		return 0, nil
+	}
+	var sum float64
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("COALESCE(SUM(trade_qty),0)").
+		Where("strategy_type = ? AND platform = ? AND platform_order_id = ?", strategyType, platform, platformOrderID).
+		Scan(&sum).Error
+	if err != nil {
+		return 0, err
+	}
+	return sum, nil
+}
+
 func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]string, error) {
 	var keys []string
 	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).

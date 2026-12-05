@@ -84,6 +84,7 @@ type Engine struct {
 	simOrderCount  atomic.Int64 // 进程模拟盘成交对冲次数
 	seq            atomic.Int64
 	simHedgeAsync  bool // 仅模拟盘使用：滚球延迟模拟对冲是否异步执行，避免阻塞 SX WS 读协程
+	journal        *quoteJournal
 }
 
 // SetSimHedgeAsync 仅模拟盘生效：设为 true 时，有滚球延迟的模拟对冲放到独立协程执行，确保 SX 公共 WS 零阻塞。
@@ -91,6 +92,65 @@ func (e *Engine) SetSimHedgeAsync(async bool) {
 	e.mu.Lock()
 	e.simHedgeAsync = async
 	e.mu.Unlock()
+}
+
+func (e *Engine) SetQuoteJournal(j *quoteJournal) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.journal = j
+	e.mu.Unlock()
+}
+
+// RememberPair 把重启前记下的配对放进历史缓存，场次已经不在监控窗口时仍能对冲。
+func (e *Engine) RememberPair(p QuotePair) {
+	if e == nil {
+		return
+	}
+	h := strings.TrimSpace(p.SXMarketHash)
+	if h == "" {
+		return
+	}
+	p.SXMarketHash = h
+	e.mu.Lock()
+	e.knownPairsByHash[h] = p
+	e.mu.Unlock()
+}
+
+func (e *Engine) hasKnownPair(marketHash string) bool {
+	if e == nil {
+		return false
+	}
+	h := strings.TrimSpace(marketHash)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.pairsByHash[h]; ok {
+		return true
+	}
+	_, ok := e.knownPairsByHash[h]
+	return ok
+}
+
+func (e *Engine) noteLiveQuote(q *ActiveQuote, pair QuotePair) {
+	if e == nil || q == nil || q.SimOrder || strings.TrimSpace(q.OrderID) == "" {
+		return
+	}
+	e.mu.Lock()
+	j := e.journal
+	e.mu.Unlock()
+	if j == nil {
+		return
+	}
+	j.Upsert(journalQuote{
+		OrderID:       q.OrderID,
+		ClientOrderID: q.ClientOrderID,
+		MarketHash:    q.MarketHash,
+		BuyYes:        q.BuyYes,
+		Price:         q.Price,
+		PlacedAt:      q.PlacedAt,
+		Pair:          pair,
+	})
 }
 
 func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
@@ -513,6 +573,7 @@ func (e *Engine) placeOneQuote(
 	e.activeQuotes[slot] = q
 	e.orderIDToSlot[res.OrderID] = slot
 	e.mu.Unlock()
+	e.noteLiveQuote(q, pair)
 	logger.InfoZ(ctx, "maker_arb-sx-quote-placed",
 		zap.String("map_key", pair.MapKey),
 		zap.String("order_id", res.OrderID),
@@ -666,6 +727,7 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	}
 
 	hedgeStart := time.Now()
+	simMode := cfg.SimOrdersEnabled && !ev.ForceLive
 	outcome := e.hedger.HedgeFill(
 		ctx,
 		pair,
@@ -679,7 +741,7 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 			return s, exists
 		},
 		cfg,
-		cfg.SimOrdersEnabled,
+		simMode,
 		now,
 	)
 	if outcome.Duplicate {
@@ -695,7 +757,7 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	tripReason := ""
 
 	e.mu.Lock()
-	if cfg.SimOrdersEnabled {
+	if simMode {
 		e.simOrderCount.Add(1)
 	} else {
 		cnt := e.realOrderCount.Add(1)

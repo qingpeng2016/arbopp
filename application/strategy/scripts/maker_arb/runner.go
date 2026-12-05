@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
@@ -53,6 +54,8 @@ type Runner struct {
 	lastSimMode     bool
 	calibratedFee   float64
 	feeCalibrated   bool
+	startupReady    atomic.Bool
+	journal         *quoteJournal
 
 	// WS 旁路健康：热路径只 atomic.Store；Lark 在独立协程/定时器发出，不进下单热路径。
 	polyWSHealth     wsLinkHealth
@@ -79,7 +82,9 @@ func NewRunner(d RunnerDeps) *Runner {
 	metrics := StartMetricsRecorder(2048)
 	wsPusher := StartAsyncWSBookPusher(d.WSBookQueue, 1024, defaultWSBookMinInterval)
 	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
+	journal := newQuoteJournal(defaultQuoteJournalPath())
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
+	engine.SetQuoteJournal(journal)
 	engine.SetMetrics(metrics)
 	engine.SetSimHedgeAsync(true) // 仅模拟盘生效：滚球延迟模拟对冲异步执行，不阻塞 SX 公共 WS 读协程
 	return &Runner{
@@ -102,6 +107,7 @@ func NewRunner(d RunnerDeps) *Runner {
 		pairByPolyToken: make(map[string]QuotePair),
 		pairBySXHash:    make(map[string]QuotePair),
 		lastPairHashes:  make(map[string]struct{}),
+		journal:         journal,
 	}
 }
 
@@ -239,10 +245,23 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 	pairs, err := LoadQuotePairsFromDB(ctx, r.marketRepo, r.outcomeRepo, r.platformRepo, cfg, time.Now().UTC())
 	if err != nil {
 		logger.WarnZ(ctx, "maker_arb-load-pairs-err", zap.Error(err))
+		if !r.startupReady.Load() && creds.SXOK && r.sxRepo != nil {
+			if cerr := r.sxRepo.CancelAllOrders(ctx, creds.SX); cerr != nil {
+				logger.WarnZ(ctx, "maker_arb-startup-cancel-all-err", zap.Error(cerr))
+			}
+		}
 		return cfg
 	}
 	r.engine.SetPairs(ctx, pairs)
 	r.updatePairIndexes(pairs)
+	// 先撤残留挂单并回补宕机期间的成交，再订阅成交流。撤单失败就不续心跳、也不听成交。
+	if !r.startupReady.Load() {
+		if serr := r.sweepStartupSX(ctx, creds); serr != nil {
+			logger.WarnZ(ctx, "maker_arb-startup-sweep-err", zap.Error(serr))
+			return cfg
+		}
+		r.startupReady.Store(true)
+	}
 	r.ensurePolyStreams(ctx, pairs)
 	r.ensureSXPrivateStream(ctx, cfg, creds)
 	r.ensureSXSimPublicStream(ctx, cfg, pairs)
@@ -558,7 +577,7 @@ func (r *Runner) heartbeatLoop(ctx context.Context) {
 			cfg := r.engine.cfg
 			creds := r.engine.creds
 			r.engine.mu.Unlock()
-			if cfg.SimOrdersEnabled || !cfg.Enabled || cfg.HeartbeatTimeoutSec <= 0 || !creds.SXOK || r.sxRepo == nil {
+			if !r.startupReady.Load() || cfg.SimOrdersEnabled || !cfg.Enabled || cfg.HeartbeatTimeoutSec <= 0 || !creds.SXOK || r.sxRepo == nil {
 				continue
 			}
 			refreshEvery := time.Duration(cfg.HeartbeatTimeoutSec/3) * time.Second
