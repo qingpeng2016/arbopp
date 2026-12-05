@@ -8,6 +8,7 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
@@ -36,6 +37,7 @@ type Sync struct {
 	poly          httprepo.PolymarketRepo
 	predict       httprepo.PredictRepo
 	sxbet         httprepo.SxbetRepo
+	profitRepo    persistentrepo.MakerArbProfitRepo
 }
 
 func NewSync(
@@ -46,11 +48,13 @@ func NewSync(
 	poly httprepo.PolymarketRepo,
 	predict httprepo.PredictRepo,
 	sxbet httprepo.SxbetRepo,
+	profitRepo persistentrepo.MakerArbProfitRepo,
 ) *Sync {
 	return &Sync{
 		orderRepo: orderRepo, oppRepo: oppRepo, accountRepo: accountRepo,
 		thresholdRepo: thresholdRepo,
-		poly: poly, predict: predict, sxbet: sxbet,
+		poly:          poly, predict: predict, sxbet: sxbet,
+		profitRepo: profitRepo,
 	}
 }
 
@@ -163,6 +167,7 @@ func (s *Sync) Run(ctx context.Context) {
 		if s.maybeWriteOppProfitByNo(ctx, no) {
 			profitN++
 		}
+		s.refreshMakerProfit(ctx, no)
 	}
 	notifyN := s.notifyPendingOrderResults(ctx)
 	logger.InfoZ(ctx, "order_fill_sync-done",
@@ -177,6 +182,23 @@ func touchOppNoForProfit(row *persistententity.ArbBinaryOrder, touched map[strin
 	}
 	if no := strings.TrimSpace(row.ArbOppNo); no != "" {
 		touched[no] = struct{}{}
+	}
+}
+
+func (s *Sync) refreshMakerProfit(ctx context.Context, arbOppNo string) {
+	if s == nil || s.profitRepo == nil || s.orderRepo == nil {
+		return
+	}
+	orders, err := s.orderRepo.ListByArbOppNo(ctx, arbOppNo)
+	if err != nil || len(orders) == 0 {
+		return
+	}
+	if strings.TrimSpace(orders[0].StrategyType) != makerarb.TaskName || !allOrdersTerminal(orders) {
+		return
+	}
+	if err := makerarb.RefreshOppProfit(ctx, s.profitRepo, orders); err != nil {
+		notification.SendErrorLog(ctx, "order_fill_sync-maker-profit",
+			zap.String("arb_opp_no", arbOppNo), zap.Error(err))
 	}
 }
 

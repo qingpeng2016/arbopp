@@ -58,8 +58,8 @@ type Runner struct {
 	journal         *quoteJournal
 
 	// WS 旁路健康：热路径只 atomic.Store；Lark 在独立协程/定时器发出，不进下单热路径。
-	polyWSHealth     wsLinkHealth
-	sxPublicWSHealth wsLinkHealth
+	polyWSHealth      wsLinkHealth
+	sxPublicWSHealth  wsLinkHealth
 	sxPrivateWSHealth wsLinkHealth
 }
 
@@ -133,6 +133,14 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			if n > 0 {
 				logger.InfoZ(context.Background(), "maker_arb-profit-backfill", zap.Int64("rows", n))
+			}
+			updated, uerr := RecomputeAllProfits(context.Background(), r.orderRepo, r.profitRepo)
+			if uerr != nil {
+				logger.WarnZ(context.Background(), "maker_arb-profit-recompute-err", zap.Error(uerr))
+				return
+			}
+			if updated > 0 {
+				logger.InfoZ(context.Background(), "maker_arb-profit-recompute", zap.Int("rows", updated))
 			}
 		}()
 	}

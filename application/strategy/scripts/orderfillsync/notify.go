@@ -2,10 +2,13 @@ package orderfillsync
 
 import (
 	"context"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
@@ -18,7 +21,7 @@ const strategyTypeYesTriple = "ONE_X2_YES_TRIPLE"
 const strategyTypeNoTriple = "ONE_X2_NO_TRIPLE"
 
 // SendArbOppOrderResultAlert 同一 arb_opp 下 orders 均已终态：按 trade_qty 对齐判定并发 Lark（含模拟盘）。
-func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.ArbBinaryOrder, mismatchPct float64) error {
+func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.ArbBinaryOrder, mismatchPct float64, settle time.Time) error {
 	if len(orders) == 0 {
 		return nil
 	}
@@ -27,6 +30,18 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		return nil
 	}
 	strat := strings.TrimSpace(orders[0].StrategyType)
+	if strat == makerarb.TaskName {
+		title, fields := makerArbAlertFields(orders, settle)
+		if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
+			return err
+		}
+		logger.GetLogger().Info("order_fill_sync-order-notify",
+			zap.String("arb_opp_no", strings.TrimSpace(orders[0].ArbOppNo)),
+			zap.String("map_key", strings.TrimSpace(orders[0].MapKey)),
+			zap.String("strategy", strat),
+			zap.Bool("sim", orders[0].IsSim != 0))
+		return nil
+	}
 	mapKey := strings.TrimSpace(orders[0].MapKey)
 	fills := make([]float64, len(orders))
 	limits := make([]float64, len(orders))
@@ -143,7 +158,8 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		if ordersAlreadyNotified(orders) {
 			continue
 		}
-		if err := SendArbOppOrderResultAlert(ctx, orders, mismatch); err != nil {
+		settle := s.makerSettleAt(ctx, orders)
+		if err := SendArbOppOrderResultAlert(ctx, orders, mismatch, settle); err != nil {
 			notification.SendErrorLog(ctx, "order_fill_sync-notify-send", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
 		}
@@ -154,6 +170,115 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		sent++
 	}
 	return sent
+}
+
+func (s *Sync) makerSettleAt(ctx context.Context, orders []*persistententity.ArbBinaryOrder) time.Time {
+	if s == nil || s.profitRepo == nil || len(orders) == 0 || strings.TrimSpace(orders[0].StrategyType) != makerarb.TaskName {
+		return time.Time{}
+	}
+	row, err := s.profitRepo.FindByArbOppNo(ctx, strings.TrimSpace(orders[0].ArbOppNo))
+	if err != nil || row == nil || row.SettleAt == nil {
+		return time.Time{}
+	}
+	return row.SettleAt.UTC()
+}
+
+func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.Time) (string, []notification.FieldPair) {
+	sort.Slice(orders, func(i, j int) bool { return orders[i].SideNo < orders[j].SideNo })
+	var sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee float64
+	var filled time.Time
+	both := true
+	fields := []notification.FieldPair{
+		{Key: "map_key", Value: strings.TrimSpace(orders[0].MapKey)},
+		{Key: "arb_opp_no", Value: strings.TrimSpace(orders[0].ArbOppNo)},
+		{Key: "strategy", Value: makerarb.TaskName},
+	}
+	if orders[0].IsSim != 0 {
+		fields = append(fields, notification.FieldPair{Key: "is_sim", Value: "1"})
+	}
+	for _, o := range orders {
+		fill := nonNegFloat(o.TradeQty.InexactFloat64())
+		amt := nonNegFloat(o.TradeAmount.InexactFloat64())
+		px := nonNegFloat(o.TradePrice.InexactFloat64())
+		fee := nonNegFloat(o.Fee.InexactFloat64())
+		if amt <= 0 && px > 0 && fill > 0 {
+			amt = px * fill
+		}
+		if px <= 0 && fill > 0 && amt > 0 {
+			px = amt / fill
+		}
+		plat := strings.ToUpper(strings.TrimSpace(o.Platform))
+		switch plat {
+		case "SXBET":
+			sxShares += fill
+			sxNotional += amt
+			sxFee += fee
+		case "POLYMARKET":
+			polyShares += fill
+			polyNotional += amt
+			polyFee += fee
+		}
+		if fill <= 1e-8 {
+			both = false
+		}
+		if !o.SentAt.IsZero() && (filled.IsZero() || o.SentAt.Before(filled)) {
+			filled = o.SentAt.UTC()
+		}
+		fields = append(fields,
+			notification.FieldPair{Key: legLabel(o), Value: formatLeg(fill, px, amt, fee)},
+		)
+		if fill <= 1e-8 && strings.TrimSpace(o.ErrMsg) != "" {
+			fields = append(fields, notification.FieldPair{Key: legLabel(o) + " 错误", Value: o.ErrMsg})
+		}
+	}
+	st := makerarb.ComputeSettlement(sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
+	fields = append(fields,
+		notification.FieldPair{Key: "成本", Value: formatUSDC(st.Cost)},
+		notification.FieldPair{Key: "手续费", Value: formatUSDC(st.Fee)},
+		notification.FieldPair{Key: "最小利润", Value: formatUSDC(st.MinProfit)},
+		notification.FieldPair{Key: "最小利润年化", Value: formatAnn(st.HasAnn, st.MinAnn)},
+		notification.FieldPair{Key: "最大利润", Value: formatUSDC(st.MaxProfit)},
+		notification.FieldPair{Key: "最大利润年化", Value: formatAnn(st.HasAnn, st.MaxAnn)},
+		notification.FieldPair{Key: "平均利润", Value: formatUSDC(st.AvgProfit)},
+		notification.FieldPair{Key: "平均利润年化", Value: formatAnn(st.HasAnn, st.AvgAnn)},
+	)
+	title := "maker_arb 对冲结果：有一边没买到"
+	note := "有一边没有成交，仓位是裸的。最小利润是裸的这边输，最大利润是裸的这边赢。"
+	if both && sxShares > 1e-8 && polyShares > 1e-8 {
+		title = "maker_arb 对冲结果：两边都成交"
+		note = "两种赛果都会兑付。最小利润是份额少的一边赢，最大利润是份额多的一边赢，平均是两者的中间。"
+	}
+	fields = append(fields, notification.FieldPair{Key: "说明", Value: note})
+	return title, fields
+}
+
+func formatLeg(shares, price, amount, fee float64) string {
+	return "份额 " + formatNum(shares) + "  价格 " + formatNum(price) + "  金额 " + formatUSDC(amount) + "  手续费 " + formatUSDC(fee)
+}
+
+func formatUSDC(v float64) string {
+	return formatNum(v) + " USDC"
+}
+
+func formatNum(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', 4, 64)
+}
+
+func formatAnn(ok bool, rate float64) string {
+	if !ok || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return "未知"
+	}
+	return strconv.FormatFloat(rate*100, 'f', 1, 64) + "%"
+}
+
+func nonNegFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func ordersAlreadyNotified(orders []*persistententity.ArbBinaryOrder) bool {

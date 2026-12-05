@@ -239,6 +239,15 @@ func (r *ArbBinaryOrderImpl) SumTradeQtyByPlatformOrder(ctx context.Context, str
 	return sum, nil
 }
 
+func (r *ArbBinaryOrderImpl) ListByStrategyType(ctx context.Context, strategyType string) ([]*entity.ArbBinaryOrder, error) {
+	if r == nil || r.db == nil || strings.TrimSpace(strategyType) == "" {
+		return nil, nil
+	}
+	var list []*entity.ArbBinaryOrder
+	err := r.db.WithContext(ctx).Where("strategy_type = ?", strategyType).Find(&list).Error
+	return list, err
+}
+
 func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]string, error) {
 	var keys []string
 	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).

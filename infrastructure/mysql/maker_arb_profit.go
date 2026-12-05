@@ -27,6 +27,53 @@ func (r *MakerArbProfitImpl) Create(ctx context.Context, tx *gorm.DB, row *entit
 	return tx.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(row).Error
 }
 
+func (r *MakerArbProfitImpl) FindByArbOppNo(ctx context.Context, arbOppNo string) (*entity.MakerArbProfit, error) {
+	if r == nil || r.db == nil || arbOppNo == "" {
+		return nil, nil
+	}
+	var row entity.MakerArbProfit
+	err := r.db.WithContext(ctx).Where("arb_opp_no = ?", arbOppNo).First(&row).Error
+	if err == gorm.ErrRecordNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (r *MakerArbProfitImpl) UpdateSettlement(ctx context.Context, row *entity.MakerArbProfit) error {
+	if r == nil || r.db == nil || row == nil || row.ArbOppNo == "" {
+		return nil
+	}
+	cp := *row
+	cp.ID = 0
+	row = &cp
+	cols := []string{
+		"hedge_status", "sx_shares", "poly_shares", "matched_shares", "sx_price", "poly_price",
+		"cost_usdc", "fee_usdc", "payout_usdc", "profit_usdc",
+		"min_profit_usdc", "max_profit_usdc", "avg_profit_usdc",
+		"min_annualized_rate", "max_annualized_rate", "avg_annualized_rate",
+		"settle_at", "hold_seconds", "err_msg", "theo_max_profit_usdc", "snapshot_json", "filled_at",
+	}
+	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "arb_opp_no"}},
+		DoUpdates: clause.AssignmentColumns(cols),
+	}).Create(row).Error
+}
+
+func (r *MakerArbProfitImpl) EventEndTimes(ctx context.Context, mapKey string) ([]string, error) {
+	if r == nil || r.db == nil || mapKey == "" {
+		return nil, nil
+	}
+	var raws []string
+	err := r.db.WithContext(ctx).Raw(
+		`SELECT event_end_time FROM market WHERE map_key = ? AND event_end_time IS NOT NULL AND event_end_time <> ''`,
+		mapKey,
+	).Scan(&raws).Error
+	return raws, err
+}
+
 func (r *MakerArbProfitImpl) BackfillFromOrders(ctx context.Context) (int64, error) {
 	if r == nil || r.db == nil {
 		return 0, nil
@@ -36,6 +83,7 @@ INSERT IGNORE INTO maker_arb_profit (
   arb_opp_no, strategy_type, map_key, is_sim, node, hedge_status,
   sx_shares, poly_shares, matched_shares, sx_price, poly_price,
   cost_usdc, fee_usdc, payout_usdc, profit_usdc,
+  min_profit_usdc, max_profit_usdc, avg_profit_usdc,
   min_quote_shares, max_quote_shares, quote_shares,
   theo_max_shares, theo_max_profit_usdc, limit_reason, snapshot_json, err_msg, filled_at
 )
@@ -46,11 +94,8 @@ SELECT
   MAX(o.is_sim),
   IFNULL(MAX(o.node), ''),
   CASE
-    WHEN IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0) <= 0 THEN 'FAILED'
-    WHEN ABS(
-      IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0)
-      - IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0)
-    ) > 0.05 THEN 'PARTIAL'
+    WHEN IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0) <= 0
+      OR IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0) <= 0 THEN 'FAILED'
     ELSE 'FULL'
   END,
   IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0),
@@ -71,6 +116,18 @@ SELECT
     IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0),
     IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0)
   ) - IFNULL(SUM(o.trade_amount), 0) - IFNULL(SUM(o.fee), 0),
+  LEAST(
+    IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0),
+    IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0)
+  ) - IFNULL(SUM(o.trade_amount), 0) - IFNULL(SUM(o.fee), 0),
+  GREATEST(
+    IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0),
+    IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0)
+  ) - IFNULL(SUM(o.trade_amount), 0) - IFNULL(SUM(o.fee), 0),
+  (
+    IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0)
+    + IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0)
+  ) / 2 - IFNULL(SUM(o.trade_amount), 0) - IFNULL(SUM(o.fee), 0),
   0, 0,
   IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0),
   LEAST(
@@ -83,7 +140,11 @@ SELECT
   ) - IFNULL(SUM(o.trade_amount), 0) - IFNULL(SUM(o.fee), 0),
   'no_book_snapshot',
   JSON_OBJECT('source','backfill_orders','limit_reason','no_book_snapshot'),
-  IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.err_msg END), ''),
+  CASE
+    WHEN IFNULL(MAX(CASE WHEN o.platform='SXBET' THEN o.trade_qty END), 0) > 0
+      AND IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN o.trade_qty END), 0) > 0 THEN ''
+    ELSE IFNULL(MAX(CASE WHEN o.platform='POLYMARKET' THEN NULLIF(o.err_msg, '') END), '')
+  END,
   MIN(o.created_at)
 FROM orders o
 WHERE o.strategy_type='maker_arb' AND o.arb_opp_no<>''

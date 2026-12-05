@@ -23,7 +23,15 @@ type MakerArbProfit struct {
 	CostUSDC          decimal.Decimal `gorm:"column:cost_usdc;type:decimal(20,8);not null;default:0"`
 	FeeUSDC           decimal.Decimal `gorm:"column:fee_usdc;type:decimal(20,8);not null;default:0"`
 	PayoutUSDC        decimal.Decimal `gorm:"column:payout_usdc;type:decimal(20,8);not null;default:0"`
-	ProfitUSDC        decimal.Decimal `gorm:"column:profit_usdc;type:decimal(20,8);not null;default:0"`
+	ProfitUSDC        decimal.Decimal `gorm:"column:profit_usdc;type:decimal(20,8);not null;default:0"` // 最差赛果利润，等于 min_profit_usdc
+	MinProfitUSDC     decimal.Decimal `gorm:"column:min_profit_usdc;type:decimal(20,8);not null;default:0"`
+	MaxProfitUSDC     decimal.Decimal `gorm:"column:max_profit_usdc;type:decimal(20,8);not null;default:0"`
+	AvgProfitUSDC     decimal.Decimal `gorm:"column:avg_profit_usdc;type:decimal(20,8);not null;default:0"`
+	MinAnnualized     decimal.Decimal `gorm:"column:min_annualized_rate;type:decimal(20,8);not null;default:0"` // 1=100%
+	MaxAnnualized     decimal.Decimal `gorm:"column:max_annualized_rate;type:decimal(20,8);not null;default:0"`
+	AvgAnnualized     decimal.Decimal `gorm:"column:avg_annualized_rate;type:decimal(20,8);not null;default:0"`
+	SettleAt          *time.Time      `gorm:"column:settle_at;type:datetime"`
+	HoldSeconds       int             `gorm:"column:hold_seconds;type:int;not null;default:0"`
 	MinQuoteShares    decimal.Decimal `gorm:"column:min_quote_shares;type:decimal(20,8);not null;default:0"`
 	MaxQuoteShares    decimal.Decimal `gorm:"column:max_quote_shares;type:decimal(20,8);not null;default:0"`
 	QuoteShares       decimal.Decimal `gorm:"column:quote_shares;type:decimal(20,8);not null;default:0"`

@@ -25,6 +25,8 @@ type QuotePair struct {
 	SubCategory    string
 	EventStartTime time.Time
 	HasEventStart  bool
+	EventEndTime   time.Time
+	HasEventEnd    bool
 	Volume         float64
 	GroupKey       string
 
@@ -174,6 +176,12 @@ func parseEventTimeUTC(raw *string) (time.Time, bool) {
 			return t.UTC(), true
 		}
 	}
+	// 只写了日期时，结算取当天最后一秒，避免当天晚场成交被记成“开赛前已结束”。
+	if len(s) == 10 {
+		if t, err := time.Parse("2006-01-02", s); err == nil {
+			return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, time.UTC), true
+		}
+	}
 	return time.Time{}, false
 }
 
@@ -183,6 +191,8 @@ type selectedKeyMeta struct {
 	subCategory string
 	startTime   time.Time
 	hasStart    bool
+	endTime     time.Time
+	hasEnd      bool
 	volume      float64
 	rowIDs      []uint
 }
@@ -216,6 +226,8 @@ func selectEligibleKeys(fixtures map[uint]persistententity.Market, cfg Config, n
 		hasSX, hasPoly := false, false
 		var start time.Time
 		hasStart := false
+		var end time.Time
+		hasEnd := false
 		outOfEnd := false
 		var vol float64
 		var cat, sub string
@@ -245,11 +257,12 @@ func selectEligibleKeys(fixtures map[uint]persistententity.Market, cfg Config, n
 					start, hasStart = t, true
 				}
 			}
-			if cfg.EndEventScanMinutes > 0 {
-				if end, ok := parseEventTimeUTC(r.EventEndTime); ok {
-					if !end.Add(time.Duration(cfg.EndEventScanMinutes) * time.Minute).After(nowU) {
-						outOfEnd = true
-					}
+			if endAt, ok := parseEventTimeUTC(r.EventEndTime); ok {
+				if !hasEnd || endAt.After(end) {
+					end, hasEnd = endAt, true
+				}
+				if cfg.EndEventScanMinutes > 0 && !endAt.Add(time.Duration(cfg.EndEventScanMinutes)*time.Minute).After(nowU) {
+					outOfEnd = true
 				}
 			}
 		}
@@ -286,6 +299,8 @@ func selectEligibleKeys(fixtures map[uint]persistententity.Market, cfg Config, n
 			subCategory: sub,
 			startTime:   start,
 			hasStart:    hasStart,
+			endTime:     end,
+			hasEnd:      hasEnd,
 			volume:      vol,
 			rowIDs:      rowIDs,
 		})
@@ -562,11 +577,11 @@ func BuildQuotePairs(
 
 	// 按 map_key + OutcomeGroupKeyForWatch 收集候选（每桶保留所有 SX 候选，防止足球 2-Way [Moneyline] 挤占 [1X2]！）
 	type bucket struct {
-		meta      selectedKeyMeta
-		sxList    []*persistententity.MarketOutcome
-		poly      *persistententity.MarketOutcome
-		gkey      string
-		extraVol  float64
+		meta     selectedKeyMeta
+		sxList   []*persistententity.MarketOutcome
+		poly     *persistententity.MarketOutcome
+		gkey     string
+		extraVol float64
 	}
 	buckets := map[string]*bucket{}
 	for i := range outcomes {
@@ -666,6 +681,8 @@ func BuildQuotePairs(
 			SubCategory:     b.meta.subCategory,
 			EventStartTime:  b.meta.startTime,
 			HasEventStart:   b.meta.hasStart,
+			EventEndTime:    b.meta.endTime,
+			HasEventEnd:     b.meta.hasEnd,
 			Volume:          vol,
 			GroupKey:        b.gkey,
 			SXMarketHash:    strings.TrimSpace(matchedSX.PlatformMarketOutcomeID),

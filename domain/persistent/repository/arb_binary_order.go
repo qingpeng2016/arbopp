@@ -28,4 +28,6 @@ type ArbBinaryOrderRepo interface {
 	BackfillTradeAmount(ctx context.Context, limit int) (int64, error)
 	// SumTradeQtyByPlatformOrder 汇总该平台单号已落库的成交份额，重启回补时用来扣掉已经对冲过的部分。
 	SumTradeQtyByPlatformOrder(ctx context.Context, strategyType, platform, platformOrderID string) (float64, error)
+	// ListByStrategyType 拉出该策略的全部订单，供利润表按真实成交重算。
+	ListByStrategyType(ctx context.Context, strategyType string) ([]*entity.ArbBinaryOrder, error)
 }

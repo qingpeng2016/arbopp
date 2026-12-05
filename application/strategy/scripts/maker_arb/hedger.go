@@ -583,6 +583,7 @@ func (h *Hedger) persistPairOrders(
 			MinQuoteShares: cfg.MinQuoteShares,
 			MaxQuoteShares: cfg.MaxQuoteShares,
 			FilledAt:       now,
+			SettleAt:       pair.EventEndTime,
 		}))
 	}
 }
