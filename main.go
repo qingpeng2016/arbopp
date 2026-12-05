@@ -91,5 +91,5 @@ func gracefulExit(container *dig.Container) {
 		}
 	}
 
-	logger.InfoZ(context.Background(), "graceful-shutdown-complete11d")
+	logger.InfoZ(context.Background(), "graceful-shutdown-co1mplete11d")
 }
