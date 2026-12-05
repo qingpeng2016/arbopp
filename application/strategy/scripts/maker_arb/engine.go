@@ -67,6 +67,7 @@ type Engine struct {
 	knownPairsByHash     map[string]QuotePair // 历史配对缓存：防止移出监控瞬间收到成交时漏对冲
 	tokenToSlots         map[string][]quoteSlotKey // Poly 对侧 token → 关联的 SX 摊位
 	polyBooks            map[string]PolyBookSnapshot
+	polyFeedAlive        map[string]time.Time // token → 该订阅连接最近一次消息（book / price_change / PONG）
 	sxBooks              map[string]sxTopBook // SX 公共盘口顶层（按 marketHash）
 	activeQuotes         map[quoteSlotKey]*ActiveQuote
 	orderIDToSlot        map[string]quoteSlotKey
@@ -162,6 +163,7 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		knownPairsByHash:    make(map[string]QuotePair),
 		tokenToSlots:        make(map[string][]quoteSlotKey),
 		polyBooks:           make(map[string]PolyBookSnapshot),
+		polyFeedAlive:       make(map[string]time.Time),
 		sxBooks:             make(map[string]sxTopBook),
 		activeQuotes:        make(map[quoteSlotKey]*ActiveQuote),
 		orderIDToSlot:       make(map[string]quoteSlotKey),
@@ -258,6 +260,7 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 	}
 	e.mu.Lock()
 	e.polyBooks[tokenID] = snap
+	e.polyFeedAlive[tokenID] = now
 	slots := append([]quoteSlotKey(nil), e.tokenToSlots[tokenID]...)
 	e.mu.Unlock()
 
@@ -337,7 +340,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 	isLive := pair.IsLive(now)
 	desired := ComputeDesiredQuote(snap, isLive, remBudget, cfg)
 	desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
-	health := CheckPolyHealth(snap, desired.Shares, now, cfg)
+	health := e.quoteHealthLocked(hedgeToken, snap, desired.Shares, now, cfg)
 	decision := DecideQuoteAction(active, desired, health, now, cfg)
 	evalDur := time.Since(evalStart)
 
@@ -868,6 +871,42 @@ func (e *Engine) SimulateFill(ctx context.Context, marketHash string, buyYes boo
 	return e.OnSXFill(ctx, ev), nil
 }
 
+// TouchPolyFeed 记下这条订阅连接还活着。book、price_change、PONG 都算。
+// 同一条连接上的 token 一起刷新：某个盘口没变化时，靠别的消息或 PONG 保持挂单。
+func (e *Engine) TouchPolyFeed(tokenIDs []string, now time.Time) {
+	if e == nil || len(tokenIDs) == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range tokenIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		e.polyFeedAlive[id] = now
+	}
+}
+
+// quoteHealthLocked 盘口质量仍走 CheckPolyHealth；断流只看连接最近一次消息，不看盘口是否改价。
+func (e *Engine) quoteHealthLocked(token string, snap PolyBookSnapshot, quoteShares float64, now time.Time, cfg Config) HealthCheckResult {
+	health := CheckPolyHealth(snap, quoteShares, now, cfg)
+	if !health.Healthy {
+		return health
+	}
+	alive := e.polyFeedAlive[token]
+	if alive.IsZero() {
+		alive = snap.UpdatedAt
+	}
+	if gap := now.Sub(alive); gap > cfg.PolyFeedDownAfter() {
+		return HealthCheckResult{
+			Healthy: false,
+			Reason:  fmt.Sprintf("poly_feed_down_%dms", gap.Milliseconds()),
+		}
+	}
+	return health
+}
+
 // TickWatchdog 定时风控巡检：检测断流超时、开关关闭、达单量上限、赛前/滚球切换，立刻急撤不合规挂单。
 func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 	e.mu.Lock()
@@ -894,7 +933,7 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 		}
 		hedgeToken, _ := pair.HedgeTokenForSide(slot.BuyYes)
 		snap := e.polyBooks[hedgeToken]
-		health := CheckPolyHealth(snap, q.Shares, now, cfg)
+		health := e.quoteHealthLocked(hedgeToken, snap, q.Shares, now, cfg)
 		if !health.Healthy {
 			toCancel = append(toCancel, cancelItem{q: q, reason: health.Reason})
 			delete(e.activeQuotes, slot)

@@ -39,7 +39,7 @@ INSERT INTO `config_strategy_marker` (`config_key`, `config_value`, `config_text
   ('min_poly_depth_mult',          3.00000000, NULL,                                     'DECIMAL', 'Poly对侧卖一深度须>=挂单份数的倍数（低于则撤单）', 1),
   ('min_poly_depth_usdc',         50.00000000, NULL,                                     'DECIMAL', 'Poly对侧卖一深度最低美元金额（低于则撤单）', 1),
   ('max_poly_spread',              0.04000000, NULL,                                     'DECIMAL', 'Poly买卖价差(ask-bid)急撤阈值，超过立刻撤光该场SX挂单', 1),
-  ('poly_stale_ms',             2000.00000000, NULL,                                     'DECIMAL', 'Poly WS盘口超时毫秒数，超过未更新则急撤SX挂单', 1),
+  ('poly_stale_ms',            30000.00000000, NULL,                                     'DECIMAL', 'Poly连接静默毫秒数（含PONG）。短于30000仍按30000。盘口没变化不撤，连接没消息才撤', 1),
   ('safe_reprice_cooldown_ms',  2500.00000000, NULL,                                     'DECIMAL', '安全方向（Poly降价）改价冷却毫秒数，防触发429限频', 1),
   ('min_reprice_tick',             0.00500000, NULL,                                     'DECIMAL', '最小改价变动步长，变动小于该值不发撤改请求', 1),
   ('sx_odds_step',                 0.00250000, NULL,                                     'DECIMAL', 'SX Bet挂单赔率最小步长（向下取整到合法ladder）', 1),

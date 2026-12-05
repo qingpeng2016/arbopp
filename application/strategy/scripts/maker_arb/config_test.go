@@ -2,6 +2,7 @@ package makerarb
 
 import (
 	"testing"
+	"time"
 
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/shopspring/decimal"
@@ -37,7 +38,14 @@ func TestApplyConfigRowsAndCoreKeys(t *testing.T) {
 		t.Fatalf("numeric params mismatch: %+v", cfg)
 	}
 	if cfg.PreTargetMargin != 0.02 || cfg.LiveTargetMargin != 0.04 || cfg.MaxPolySpread != 0.035 || cfg.PolyStaleMs != 1500 {
-		t.Fatalf("risk params mismatch: %+v", cfg)
+		t.Fatalf("parsed cfg mismatch: %+v", cfg)
+	}
+	if cfg.PolyFeedDownAfter() != polyFeedDownMin {
+		t.Fatalf("poly_stale_ms below floor must use %s, got %s", polyFeedDownMin, cfg.PolyFeedDownAfter())
+	}
+	cfg.PolyStaleMs = int64((2 * time.Minute) / time.Millisecond)
+	if cfg.PolyFeedDownAfter() != 2*time.Minute {
+		t.Fatalf("longer poly_stale_ms must be kept, got %s", cfg.PolyFeedDownAfter())
 	}
 	if !cfg.WatchCategories.Allows("SPORTS", "BASKETBALL") || !cfg.WatchCategories.Allows("sports", "football") {
 		t.Fatalf("watch categories should allow basketball & football")

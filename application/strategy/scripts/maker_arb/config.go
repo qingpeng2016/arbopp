@@ -125,7 +125,7 @@ type Config struct {
 	MinPolyDepthMult        float64
 	MinPolyDepthUSDC        float64
 	MaxPolySpread           float64
-	PolyStaleMs             int64
+	PolyStaleMs             int64 // 连接静默毫秒数（含 PONG）才撤单；短于 30000 仍按 30000，盘口没变化不撤
 	SafeRepriceCooldownMs   int64
 	MinRepriceTick          float64
 	SxOddsStep              float64
@@ -160,7 +160,7 @@ func DefaultConfig() Config {
 		MinPolyDepthMult:        3.0,
 		MinPolyDepthUSDC:        50.0,
 		MaxPolySpread:           0.04,
-		PolyStaleMs:             2000,
+		PolyStaleMs:             30000,
 		SafeRepriceCooldownMs:   2500,
 		MinRepriceTick:          0.005,
 		SxOddsStep:              0.0025,
@@ -173,11 +173,26 @@ func DefaultConfig() Config {
 	}
 }
 
+// polyFeedDownMin 是撤单用的连接静默下限。
+// Polymarket 盘口不变时不推 book，只对每 10 秒的 PING 回 PONG。
+// 低于两次心跳的阈值会把没变价的挂单反复撤掉再挂上。
+const polyFeedDownMin = 30 * time.Second
+
 func (c Config) PolyStaleDuration() time.Duration {
 	if c.PolyStaleMs <= 0 {
 		return 2 * time.Second
 	}
 	return time.Duration(c.PolyStaleMs) * time.Millisecond
+}
+
+// PolyFeedDownAfter 这条 Poly 连接多久没有任何消息（含 PONG）才撤单。
+// 配置短于 polyFeedDownMin 时抬到下限：安静盘口继续挂着。
+func (c Config) PolyFeedDownAfter() time.Duration {
+	d := c.PolyStaleDuration()
+	if d < polyFeedDownMin {
+		return polyFeedDownMin
+	}
+	return d
 }
 
 func (c Config) SafeRepriceCooldown() time.Duration {

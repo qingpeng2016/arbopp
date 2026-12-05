@@ -219,16 +219,12 @@ func stakeToExpectedNetShares(stake, price, makerFee float64) float64 {
 	return grossShares - profit*makerFee
 }
 
-// CheckPolyHealth 校验 Polymarket 盘口是否健康（不健康必须立刻急撤 SX 挂单）。
+// CheckPolyHealth 校验 Polymarket 盘口价格、价差和深度。
+// 盘口多久没推送不在这里判断：没变化时对端不发 book，安静不等于断流。
+// 连接是否还活着由 Engine 用最近一次消息（含 PONG）单独判断。
 func CheckPolyHealth(snap PolyBookSnapshot, quoteShares float64, now time.Time, cfg Config) HealthCheckResult {
 	if snap.UpdatedAt.IsZero() {
 		return HealthCheckResult{Healthy: false, Reason: "poly_book_not_ready"}
-	}
-	if stale := now.Sub(snap.UpdatedAt); stale > cfg.PolyStaleDuration() {
-		return HealthCheckResult{
-			Healthy: false,
-			Reason:  fmt.Sprintf("poly_book_stale_%dms", stale.Milliseconds()),
-		}
 	}
 	if !(snap.BestAsk > 0 && snap.BestAsk < 1) || snap.BestAskSz <= 0 {
 		return HealthCheckResult{Healthy: false, Reason: "poly_ask_empty"}

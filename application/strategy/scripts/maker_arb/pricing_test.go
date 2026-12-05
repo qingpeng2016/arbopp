@@ -100,11 +100,11 @@ func TestCheckPolyHealthAllConditions(t *testing.T) {
 		t.Fatalf("expected healthy book, got %+v", h)
 	}
 
-	// 1. 盘口超时断流
-	stale := good
-	stale.UpdatedAt = now.Add(-3 * time.Second)
-	if h := CheckPolyHealth(stale, 20, now, cfg); h.Healthy {
-		t.Fatalf("expected stale book unhealthy")
+	// 1. 盘口几秒没变化仍然健康。安静不是断流，断流看连接消息。
+	quiet := good
+	quiet.UpdatedAt = now.Add(-3 * time.Second)
+	if h := CheckPolyHealth(quiet, 20, now, cfg); !h.Healthy {
+		t.Fatalf("quiet book must stay healthy, got %+v", h)
 	}
 
 	// 2. 价差拉宽（突发进球/封盘特征）

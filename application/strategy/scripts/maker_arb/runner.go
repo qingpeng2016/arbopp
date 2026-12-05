@@ -387,6 +387,7 @@ func (r *Runner) ensurePolyStreams(ctx context.Context, pairs []QuotePair) {
 
 func (r *Runner) runPolyStreamChunk(ctx context.Context, assets []string) {
 	backoff := time.Second
+	var lastFeedTouch time.Time
 	for {
 		if ctx.Err() != nil {
 			return
@@ -395,6 +396,12 @@ func (r *Runner) runPolyStreamChunk(ctx context.Context, assets []string) {
 		err := polyws.Stream(ctx, "maker_arb", assets, func(msg polyws.Message) error {
 			now := time.Now().UTC()
 			r.polyWSHealth.touch(now) // atomic only
+			// PONG 也算这条连接活着。安静盘口没有 book，不能因此撤掉 SX 挂单。
+			// 5s 节流：超时下限是 30s，不必每条消息都抢引擎锁。
+			if lastFeedTouch.IsZero() || now.Sub(lastFeedTouch) >= 5*time.Second {
+				lastFeedTouch = now
+				r.engine.TouchPolyFeed(assets, now)
+			}
 			ts := msg.TS
 			if ts.IsZero() {
 				ts = now

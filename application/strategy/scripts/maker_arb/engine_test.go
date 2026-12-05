@@ -478,7 +478,7 @@ func TestEngineWatchdogHaltPostOnlyAndShutdown(t *testing.T) {
 	}
 	sx.forcePostReject = false
 
-	// 2. 正常挂单后，WS 超过 1.5s 未更新 -> Watchdog 自动急撤
+	// 2. 正常挂单后盘口安静 2s：不撤，继续挂着
 	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
 		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
 	}, now)
@@ -486,8 +486,8 @@ func TestEngineWatchdogHaltPostOnlyAndShutdown(t *testing.T) {
 		t.Fatalf("expected 1 active quote")
 	}
 	eng.TickWatchdog(ctx, now.Add(2*time.Second))
-	if eng.Stat().ActiveQuotes != 0 {
-		t.Fatalf("watchdog must cancel stale quote")
+	if eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("quiet book must keep resting quote")
 	}
 
 	// 3. 重新挂单后收到 MARKET_HALTED -> 自动清理并进入冷却
@@ -518,6 +518,43 @@ func TestEngineWatchdogHaltPostOnlyAndShutdown(t *testing.T) {
 	eng.Shutdown(ctx)
 	if sx.cancelAllCalls == 0 || len(sx.heartbeats) == 0 || sx.heartbeats[len(sx.heartbeats)-1] != 0 {
 		t.Fatalf("Shutdown must cancel all & disarm heartbeat(0): cancelAll=%d hb=%+v", sx.cancelAllCalls, sx.heartbeats)
+	}
+}
+
+// 安静盘口继续挂着；PONG/其它消息刷新连接后也不撤。连接真的没消息超过下限才撤。
+func TestQuietBookRestsUntilFeedDown(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	cfg.PolyStaleMs = 1500
+
+	sx := &mockSXClient{}
+	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	eng.UpdateCreds(sampleLiveCreds())
+	eng.SetPairs(ctx, []QuotePair{samplePair(now, true)})
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	if eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("expected 1 active quote")
+	}
+
+	eng.TickWatchdog(ctx, now.Add(2*time.Second))
+	if eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("quiet book must keep resting quote")
+	}
+
+	eng.TouchPolyFeed([]string{"poly_no_bos"}, now.Add(25*time.Second))
+	eng.TickWatchdog(ctx, now.Add(50*time.Second))
+	if eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("feed touch must keep quote resting")
+	}
+
+	eng.TickWatchdog(ctx, now.Add(50*time.Second+polyFeedDownMin+time.Second))
+	if eng.Stat().ActiveQuotes != 0 {
+		t.Fatalf("watchdog must cancel when poly feed is down")
 	}
 }
 
