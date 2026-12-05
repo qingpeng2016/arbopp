@@ -133,7 +133,9 @@ func (v SxbetOrderView) EffectiveOrderID() string {
 type SxbetListOrdersResponse struct {
 	Status string `json:"status"`
 	Data   struct {
-		Orders []SxbetOrderView `json:"orders"`
+		Orders        []SxbetOrderView `json:"orders"`
+		PaginationKey string           `json:"paginationKey"`
+		NextKey       string           `json:"nextKey"`
 	} `json:"data"`
 }
 

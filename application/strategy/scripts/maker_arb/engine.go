@@ -378,7 +378,15 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		}
 		// 先撤旧单再挂新单（先保命撤走过时价，绝不双单叠加敞口）
 		if old != nil {
-			e.cancelOneQuote(ctx, creds, old, decision.Reason)
+			if err := e.cancelOneQuote(ctx, creds, old, decision.Reason); err != nil {
+				e.mu.Lock()
+				if _, exists := e.activeQuotes[slot]; !exists {
+					e.activeQuotes[slot] = old
+					e.orderIDToSlot[old.OrderID] = slot
+				}
+				e.mu.Unlock()
+				return
+			}
 		}
 		e.placeOneQuote(ctx, slot, pair, desired, cfg, creds, epoch, now)
 		return
@@ -466,6 +474,13 @@ func (e *Engine) placeOneQuote(
 			zap.String("reason", desired.Reason))
 		return
 	}
+
+	e.mu.Lock()
+	if _, exists := e.activeQuotes[slot]; exists {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
 
 	cid := fmt.Sprintf("mk%d_%d", now.Unix(), e.seq.Add(1))
 	if cfg.SimOrdersEnabled {
@@ -586,9 +601,9 @@ func (e *Engine) placeOneQuote(
 		zap.Float64("poly_ask", desired.PolyAsk))
 }
 
-func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *ActiveQuote, reason string) {
+func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *ActiveQuote, reason string) error {
 	if q == nil {
-		return
+		return nil
 	}
 	if q.SimOrder {
 		logger.DebugZ(ctx, "maker_arb-sim-quote-cancelled",
@@ -596,10 +611,10 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 			zap.String("market_hash", q.MarketHash),
 			zap.Bool("buy_yes", q.BuyYes),
 			zap.String("reason", reason))
-		return
+		return nil
 	}
 	if e.sx == nil || !creds.SXOK {
-		return
+		return fmt.Errorf("sx cancel unavailable")
 	}
 	cancelStart := time.Now()
 	_, err := e.sx.CancelOrdersByID(ctx, creds.SX, []string{q.OrderID})
@@ -612,13 +627,14 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 			zap.String("order_id", q.OrderID),
 			zap.String("reason", reason),
 			zap.Error(err))
-		return
+		return err
 	}
 	logger.InfoZ(ctx, "maker_arb-sx-quote-cancelled",
 		zap.String("order_id", q.OrderID),
 		zap.String("market_hash", q.MarketHash),
 		zap.Bool("buy_yes", q.BuyYes),
 		zap.String("reason", reason))
+	return nil
 }
 
 // OnSXOrderUpdate 处理 account:orders_v3_#{address} 私有推送，保持本地挂单表与交易所完全同步。
@@ -1097,15 +1113,17 @@ func (e *Engine) ReconcileExchangeOrders(
 	creds := e.creds
 	localIDs := make(map[string]*ActiveQuote, len(e.activeQuotes))
 	var missing []*ActiveQuote
+	var missingIDs []string
 	for slot, q := range e.activeQuotes {
 		if q.SimOrder || e.inFlightSlots[slot] {
 			continue
 		}
 		localIDs[q.OrderID] = q
 		if _, exists := exMap[q.OrderID]; !exists {
+			// 名单里没有，不代表交易所上没有。先按单号撤掉，撤成了再从本地忘掉。
+			// 否则下一笔行情会再挂一张，旧单留在盘上，一次成交吃掉好几张。
 			missing = append(missing, q)
-			delete(e.activeQuotes, slot)
-			delete(e.orderIDToSlot, q.OrderID)
+			missingIDs = append(missingIDs, q.OrderID)
 		}
 	}
 	// 检查是否有正在 in-flight 的 marketHash，避免误撤刚发出但尚未落入 activeQuotes 的合法挂单
@@ -1127,16 +1145,36 @@ func (e *Engine) ReconcileExchangeOrders(
 	}
 	e.mu.Unlock()
 
-	if len(orphanIDs) > 0 && e.sx != nil && creds.SXOK {
-		if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, orphanIDs); err != nil {
+	cancelIDs := make([]string, 0, len(orphanIDs)+len(missingIDs))
+	cancelIDs = append(cancelIDs, orphanIDs...)
+	cancelIDs = append(cancelIDs, missingIDs...)
+	cancelOK := true
+	if len(cancelIDs) > 0 && (e.sx == nil || !creds.SXOK) {
+		cancelOK = false
+	}
+	if len(cancelIDs) > 0 && e.sx != nil && creds.SXOK {
+		if _, err := e.sx.CancelOrdersByID(ctx, creds.SX, cancelIDs); err != nil {
+			cancelOK = false
 			logger.WarnZ(ctx, "maker_arb-reconcile-cancel-orphans-err",
-				zap.Int("count", len(orphanIDs)),
+				zap.Int("count", len(cancelIDs)),
 				zap.Error(err))
-		} else {
+		} else if len(orphanIDs) > 0 {
 			orphanCancelled = len(orphanIDs)
 			logger.InfoZ(ctx, "maker_arb-reconcile-orphans-cancelled", zap.Strings("order_ids", orphanIDs))
 		}
 	}
+	if !cancelOK {
+		return orphanCancelled, 0
+	}
+	e.mu.Lock()
+	for _, q := range missing {
+		slot := quoteSlotKey{MarketHash: q.MarketHash, BuyYes: q.BuyYes}
+		if cur := e.activeQuotes[slot]; cur != nil && cur.OrderID == q.OrderID {
+			delete(e.activeQuotes, slot)
+		}
+		delete(e.orderIDToSlot, q.OrderID)
+	}
+	e.mu.Unlock()
 
 	for _, q := range missing {
 		missingReconciled++

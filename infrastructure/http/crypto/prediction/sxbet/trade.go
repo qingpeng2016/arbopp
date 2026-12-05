@@ -233,6 +233,7 @@ func (c *Client) GetUserFees(ctx context.Context, acc entity.SxbetAccount) (*ent
 }
 
 // GetActiveOrders GET /orders-v3 查询当前活跃挂单。
+// 接口按页返回。只读第一页时，页外的单会被对账当成「已经不在」，本地忘掉后再挂一张，旧单仍留在盘上。
 func (c *Client) GetActiveOrders(ctx context.Context, acc entity.SxbetAccount, marketHash string) ([]entity.SxbetOrderView, error) {
 	if c == nil {
 		return nil, fmt.Errorf("sxbet client is nil")
@@ -241,18 +242,40 @@ func (c *Client) GetActiveOrders(ctx context.Context, acc entity.SxbetAccount, m
 	if apiKey == "" {
 		return nil, fmt.Errorf("sxbet active orders: missing api_key")
 	}
-	q := url.Values{}
-	if mh := strings.TrimSpace(marketHash); mh != "" {
-		q.Set("marketHash", mh)
+	var all []entity.SxbetOrderView
+	seenKey := make(map[string]struct{})
+	pageKey := ""
+	for page := 0; page < 20; page++ {
+		q := url.Values{}
+		if mh := strings.TrimSpace(marketHash); mh != "" {
+			q.Set("marketHash", mh)
+		}
+		q.Set("pageSize", "100")
+		if pageKey != "" {
+			q.Set("paginationKey", pageKey)
+		}
+		var resp entity.SxbetListOrdersResponse
+		if err := c.doGETJSON(ctx, apiKey, "/orders-v3", q, &resp); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(resp.Status, "failure") {
+			return nil, fmt.Errorf("sxbet active orders failure")
+		}
+		all = append(all, resp.Data.Orders...)
+		next := strings.TrimSpace(resp.Data.PaginationKey)
+		if next == "" {
+			next = strings.TrimSpace(resp.Data.NextKey)
+		}
+		if next == "" || len(resp.Data.Orders) == 0 {
+			break
+		}
+		if _, dup := seenKey[next]; dup {
+			break
+		}
+		seenKey[next] = struct{}{}
+		pageKey = next
 	}
-	var resp entity.SxbetListOrdersResponse
-	if err := c.doGETJSON(ctx, apiKey, "/orders-v3", q, &resp); err != nil {
-		return nil, err
-	}
-	if strings.EqualFold(resp.Status, "failure") {
-		return nil, fmt.Errorf("sxbet active orders failure")
-	}
-	return resp.Data.Orders, nil
+	return all, nil
 }
 
 func (c *Client) resolveAPIKey(acc entity.SxbetAccount) string {

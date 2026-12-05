@@ -35,6 +35,7 @@ type mockSXClient struct {
 	heartbeats      []int
 	nextOrderSeq    int
 	forcePostReject bool
+	forceCancelErr  error
 	onPlaceHook     func(req httpentity.SxbetPlaceOrderReq)
 }
 
@@ -59,6 +60,9 @@ func (m *mockSXClient) PlaceGTCOrder(_ context.Context, _ httpentity.SxbetAccoun
 func (m *mockSXClient) CancelOrdersByID(_ context.Context, _ httpentity.SxbetAccount, orderIDs []string) (*httpentity.SxbetCancelOrdersData, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.forceCancelErr != nil {
+		return nil, m.forceCancelErr
+	}
 	m.cancelledIDs = append(m.cancelledIDs, orderIDs...)
 	return &httpentity.SxbetCancelOrdersData{}, nil
 }
@@ -829,12 +833,80 @@ func TestEngineReconcileExchangeOrdersOrphansAndMissingFills(t *testing.T) {
 	if orphans != 1 || missing != 2 {
 		t.Fatalf("expected orphans=1 missing=2, got orphans=%d missing=%d", orphans, missing)
 	}
-	if len(sx.cancelledIDs) != 1 || sx.cancelledIDs[0] != "0xorphan_999" {
-		t.Fatalf("orphan order must be cancelled, got %+v", sx.cancelledIDs)
+	sx.mu.Lock()
+	cancelled := append([]string(nil), sx.cancelledIDs...)
+	sx.mu.Unlock()
+	foundOrphan := false
+	for _, id := range cancelled {
+		if id == "0xorphan_999" {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan || len(cancelled) != 3 {
+		t.Fatalf("missing local orders must be cancelled together with the orphan, got %+v", cancelled)
 	}
 	// Poly 总共只应被调用 2 次（q1 一次 + q2 补对冲一次），绝不能对 q1 双重对冲！
 	if len(poly.calls) != 2 {
 		t.Fatalf("expected exactly 2 poly hedge calls (no double hedge on q1), got %d", len(poly.calls))
+	}
+}
+
+// 名单没带回本地挂单时，必须先撤交易所上的那张，撤不掉就不能再挂第二张。
+func TestReconcileMissingOrderCancelledBeforeNewPlace(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	cfg.SimOrdersEnabled = false
+	sx := &mockSXClient{}
+	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	eng.UpdateCreds(sampleLiveCreds())
+	eng.SetPairs(ctx, []QuotePair{samplePair(now, true)})
+	book := PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.43, BestBidSz: 500, BestAsk: 0.44, BestAskSz: 500, UpdatedAt: now,
+	}
+	eng.OnPolyBookUpdate(ctx, book, now)
+	q, ok := eng.ActiveQuoteFor("0xsx_lal", true)
+	if !ok {
+		t.Fatal("expected first quote")
+	}
+
+	sx.forceCancelErr = errors.New("sx cancel down")
+	if _, missing := eng.ReconcileExchangeOrders(ctx, nil, nil); missing != 0 || eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("failed cancel must keep the local quote, missing/active=%d/%d", missing, eng.Stat().ActiveQuotes)
+	}
+	eng.OnPolyBookUpdate(ctx, book, now.Add(time.Second))
+	sx.mu.Lock()
+	placedWhileCancelDown := len(sx.placed)
+	sx.mu.Unlock()
+	if placedWhileCancelDown != 1 {
+		t.Fatalf("must not stack a second order while the first is still up, placed=%d", placedWhileCancelDown)
+	}
+
+	sx.forceCancelErr = nil
+	if _, missing := eng.ReconcileExchangeOrders(ctx, nil, nil); missing != 1 || eng.Stat().ActiveQuotes != 0 {
+		t.Fatalf("successful cancel of a missing order should drop it, missing/active=%d/%d", missing, eng.Stat().ActiveQuotes)
+	}
+	sx.mu.Lock()
+	cancelled := append([]string(nil), sx.cancelledIDs...)
+	sx.mu.Unlock()
+	found := false
+	for _, id := range cancelled {
+		if id == q.OrderID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing order %s must be cancelled, got %+v", q.OrderID, cancelled)
+	}
+	eng.OnPolyBookUpdate(ctx, book, now.Add(2*time.Second))
+	if eng.Stat().ActiveQuotes != 1 {
+		t.Fatalf("after the old order is cancelled, one new quote is allowed")
+	}
+	sx.mu.Lock()
+	placed := len(sx.placed)
+	sx.mu.Unlock()
+	if placed != 2 {
+		t.Fatalf("expected exactly one replacement, placed=%d", placed)
 	}
 }
 
