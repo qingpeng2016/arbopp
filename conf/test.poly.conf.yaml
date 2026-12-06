@@ -28,8 +28,8 @@ redis:
 
 notification:
   lark:
-    order_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/7d895b56-378a-4dc8-ad66-3e156e3cdcdd"
-    alert_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/a870bc3a-2c08-4b0d-9738-6f97652117d4"
-    notify_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/3ff44ed5-10fa-4dfd-9830-a2232c7def79"
+    order_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/c2579514-e4e9-42b6-89b8-1205acb0ca89"
+    alert_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/df7bc088-b394-4c47-95c9-6d7e6ef44d72"
+    notify_webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/fa77a43d-23d0-4b1e-b4a1-953feb06f3f9"
     service_name: "prediction-arbitrage"
     timeout: 10
