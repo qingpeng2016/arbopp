@@ -90,12 +90,36 @@ type Engine struct {
 	journal        *quoteJournal
 
 	// dynamic_sizing 子模块运行态（支持模拟盘与实盘）
-	dynLedger     *dynamicsizing.ReservationLedger
-	dynOrders     map[string]*dynamicsizing.OrderStateMachine
-	dynTracker    *dynamicsizing.HedgeTracker
-	haltedTokens  map[string]bool // 分支 3 高裸露停挂方向（按 polyTokenID）
-	sxWalletUSDC  float64         // 实盘周期刷新的 SX 钱包余额
-	polyWalletUSD float64         // 实盘周期刷新的 Poly 钱包余额
+	dynLedger      *dynamicsizing.ReservationLedger
+	dynOrders      map[string]*dynamicsizing.OrderStateMachine
+	dynTracker     *dynamicsizing.HedgeTracker
+	feeCache       *PolyFeeCache           // 按 token 缓存真实 Polymarket /fee-rate
+	toxic          *liveToxicGuard         // 滚球短窗跳价/毒流监测器
+	haltedTokens   map[string]bool         // 分支 3 高裸露停挂方向（按 polyTokenID）
+	lastSlotReason map[quoteSlotKey]string // 诊断统计：每个未挂单槽位最近一次拒绝/撤单原因
+	sxWalletUSDC   float64                 // 实盘周期刷新的 SX 钱包余额
+	polyWalletUSD  float64                 // 实盘周期刷新的 Poly 钱包余额
+}
+
+// SetFeeCache 注入按 token 缓存的 Polymarket 真实 /fee-rate 费率表（同步绑定到 Hedger）。
+func (e *Engine) SetFeeCache(cache *PolyFeeCache) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.feeCache = cache
+	h := e.hedger
+	e.mu.Unlock()
+	if h != nil {
+		h.SetFeeCache(cache)
+	}
+}
+
+func (e *Engine) effectivePolyFeeCoefLocked(tokenID string, cfg Config, now time.Time) float64 {
+	if e == nil || e.feeCache == nil {
+		return cfg.PolyTakerFeeCoef
+	}
+	return e.feeCache.EffectiveCoef(tokenID, cfg.PolyTakerFeeCoef, now)
 }
 
 // SetSimHedgeAsync 仅模拟盘生效：设为 true 时，有滚球延迟的模拟对冲放到独立协程执行，确保 SX 公共 WS 零阻塞。
@@ -183,7 +207,9 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		marketExposureUSDC:  make(map[string]float64),
 		marketCooldownUntil: make(map[string]time.Time),
 		dynOrders:           make(map[string]*dynamicsizing.OrderStateMachine),
+		toxic:               newLiveToxicGuard(),
 		haltedTokens:        make(map[string]bool),
+		lastSlotReason:      make(map[quoteSlotKey]string),
 	}
 	e.initDynamicLocked(cfg)
 	if hedger != nil {
@@ -249,20 +275,28 @@ func (e *Engine) UpdateCreds(creds AccountCreds) {
 func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
 	newByHash := make(map[string]QuotePair, len(pairs))
 	newTokenToSlots := make(map[string][]quoteSlotKey, len(pairs)*2)
+	addSlot := func(tok string, slot quoteSlotKey) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		for _, existing := range newTokenToSlots[tok] {
+			if existing == slot {
+				return
+			}
+		}
+		newTokenToSlots[tok] = append(newTokenToSlots[tok], slot)
+	}
 	for _, p := range pairs {
 		newByHash[p.SXMarketHash] = p
-		// 每个 SX 方向盯的是对冲那边的 Poly token。PolyFlipped 时主客对调，不能写死 NO→买 YES。
-		if tok, _ := p.HedgeTokenForSide(true); tok != "" {
-			newTokenToSlots[tok] = append(newTokenToSlots[tok], quoteSlotKey{
-				MarketHash: p.SXMarketHash,
-				BuyYes:     true,
-			})
-		}
-		if tok, _ := p.HedgeTokenForSide(false); tok != "" {
-			newTokenToSlots[tok] = append(newTokenToSlots[tok], quoteSlotKey{
-				MarketHash: p.SXMarketHash,
-				BuyYes:     false,
-			})
+		// 每个 SX 方向盯的是该方向所有必然事件对冲路径涉及的全部 Poly token（含 2 腿及 3 腿合成路径）。
+		for _, buyYes := range []bool{true, false} {
+			slot := quoteSlotKey{MarketHash: p.SXMarketHash, BuyYes: buyYes}
+			for _, route := range p.RoutesForSide(buyYes) {
+				for _, leg := range route.Legs {
+					addSlot(leg.TokenID, slot)
+				}
+			}
 		}
 	}
 
@@ -277,6 +311,11 @@ func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
 			e.dynMarkCancelInFlightLocked(q.OrderID)
+		}
+	}
+	for slot := range e.lastSlotReason {
+		if _, ok := newByHash[slot.MarketHash]; !ok {
+			delete(e.lastSlotReason, slot)
 		}
 	}
 	e.pairsByHash = newByHash
@@ -299,6 +338,28 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 	e.polyBooks[tokenID] = snap
 	e.polyFeedAlive[tokenID] = now
 	slots := append([]quoteSlotKey(nil), e.tokenToSlots[tokenID]...)
+	// 滚球防毒流：5 秒内 Poly 卖一剧烈跳变 >= 3% -> 立刻拉入短冷静期，随后 evaluateSlot 0 延迟急撤
+	if e.toxic != nil && e.cfg.LiveJumpWindowSec > 0 && e.cfg.LiveJumpThreshold > 0 && snap.BestAsk > 0 && snap.BestAsk < 1 {
+		if jumped, delta := e.toxic.recordPolyAsk(tokenID, snap.BestAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold); jumped {
+			cdSec := e.cfg.LiveJumpCooldownSec
+			if cdSec <= 0 {
+				cdSec = 30
+			}
+			until := now.Add(time.Duration(cdSec) * time.Second)
+			for _, slot := range slots {
+				if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
+					if cur := e.marketCooldownUntil[pair.MapKey]; until.After(cur) {
+						e.marketCooldownUntil[pair.MapKey] = until
+						logger.InfoZ(ctx, "maker_arb-live-poly-jump-cooldown",
+							zap.String("map_key", pair.MapKey),
+							zap.String("token_id", tokenID),
+							zap.Float64("jump_delta", delta),
+							zap.Int("cooldown_sec", cdSec))
+					}
+				}
+			}
+		}
+	}
 	e.mu.Unlock()
 
 	for _, slot := range slots {
@@ -363,6 +424,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		blockReason = "dyn_dust_exposure_halted"
 	}
 	if blockReason != "" {
+		e.lastSlotReason[slot] = blockReason
 		if active != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
@@ -384,36 +446,24 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 	var desired DesiredQuote
 	var decision QuoteDecision
 	if cfg.DynamicSizing.Enabled {
-		if e.haltedTokens[hedgeToken] {
-			if active != nil {
-				delete(e.activeQuotes, slot)
-				delete(e.orderIDToSlot, active.OrderID)
-				e.dynMarkCancelInFlightLocked(active.OrderID)
-				e.mu.Unlock()
-				metrics.RecordEval(time.Since(evalStart))
-				e.cancelTracked(ctx, creds, active, "direction_halted_for_escalation")
-				return
-			}
-			e.mu.Unlock()
-			metrics.RecordEval(time.Since(evalStart))
-			return
-		}
 		desired, decision = e.evalDynamicSlotLocked(slot, pair, active, hedgeToken, snap, isLive, now, cfg)
 	} else {
-		remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
-		desired = ComputeDesiredQuote(snap, isLive, remBudget, cfg)
-		desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
-		health := e.quoteHealthLocked(hedgeToken, snap, desired.Shares, now, cfg)
-		decision = DecideQuoteAction(active, desired, health, now, cfg)
+		desired, decision = e.evalLegacySlotLocked(slot, pair, active, isLive, now, cfg)
 	}
 	evalDur := time.Since(evalStart)
 
 	switch decision.Action {
 	case ActionNoop:
+		if active == nil && decision.Reason != "" {
+			e.lastSlotReason[slot] = decision.Reason
+		}
 		e.mu.Unlock()
 		metrics.RecordEval(evalDur)
 		return
 	case ActionCancel:
+		if decision.Reason != "" {
+			e.lastSlotReason[slot] = decision.Reason
+		}
 		if active != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
@@ -488,6 +538,9 @@ func (e *Engine) checkTradeGateLocked(pair QuotePair, cfg Config, creds AccountC
 	if !isLive && !cfg.AllowPreEvent {
 		return "pre_event_disallowed"
 	}
+	if reason := CheckLiveToxicGate(pair, now, cfg); reason != "" {
+		return reason
+	}
 	if until, ok := e.marketCooldownUntil[pair.MapKey]; ok && now.Before(until) {
 		return "market_in_cooldown"
 	}
@@ -530,6 +583,9 @@ func (e *Engine) placeOneQuote(
 	// 落单前再次 PostOnly 校验（evaluate → place 之间盘口可能已变）
 	e.mu.Lock()
 	desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
+	if !desired.Valid {
+		e.lastSlotReason[slot] = desired.Reason
+	}
 	e.mu.Unlock()
 	if !desired.Valid {
 		logger.DebugZ(ctx, "maker_arb-place-aborted-post-only",
@@ -554,6 +610,7 @@ func (e *Engine) placeOneQuote(
 		}
 		okRes, resReason := e.dynLedger.TryReservePlace(slotID, pair.MapKey, desired.StakeUSDC, polyReserve)
 		if !okRes {
+			e.lastSlotReason[slot] = "reserve:" + resReason
 			e.mu.Unlock()
 			logger.DebugZ(ctx, "maker_arb-dynamic-reserve-rejected",
 				zap.String("map_key", pair.MapKey),
@@ -579,8 +636,13 @@ func (e *Engine) placeOneQuote(
 			InitialStakeUSDC:      desired.StakeUSDC,
 			PolyRefAsk:            desired.PolyAsk,
 			PolyMaxSignPrice:      desired.PolyMaxSignPrice,
+			PolyMaxSignPrices:     append([]float64(nil), desired.PolyMaxSignPrices...),
 			BoundWalkWorstAsk:     desired.BoundWalkWorstAsk,
 			BoundWorstMakerAmount: desired.BoundWorstMakerAmount,
+			BucketShares:          desired.BucketShares,
+			UsedMultiLevel:        desired.UsedMultiLevel,
+			PostOnlyClamped:       desired.PostOnlyClamped,
+			BoundRoute:            desired.BoundRoute,
 			PlacedAt:              now,
 			LastRepricedAt:        now,
 			SimOrder:              true,
@@ -592,6 +654,7 @@ func (e *Engine) placeOneQuote(
 				if _, exists := e.activeQuotes[slot]; !exists {
 					e.activeQuotes[slot] = q
 					e.orderIDToSlot[oid] = slot
+					delete(e.lastSlotReason, slot)
 					placed = true
 					if dynReserved {
 						e.dynOnOrderPlacedLocked(slotID, q, pair)
@@ -677,8 +740,13 @@ func (e *Engine) placeOneQuote(
 		InitialStakeUSDC:      desired.StakeUSDC,
 		PolyRefAsk:            desired.PolyAsk,
 		PolyMaxSignPrice:      desired.PolyMaxSignPrice,
+		PolyMaxSignPrices:     append([]float64(nil), desired.PolyMaxSignPrices...),
 		BoundWalkWorstAsk:     desired.BoundWalkWorstAsk,
 		BoundWorstMakerAmount: desired.BoundWorstMakerAmount,
+		BucketShares:          desired.BucketShares,
+		UsedMultiLevel:        desired.UsedMultiLevel,
+		PostOnlyClamped:       desired.PostOnlyClamped,
+		BoundRoute:            desired.BoundRoute,
 		PlacedAt:              now,
 		LastRepricedAt:        now,
 		SimOrder:              false,
@@ -706,6 +774,7 @@ func (e *Engine) placeOneQuote(
 	}
 	e.activeQuotes[slot] = q
 	e.orderIDToSlot[res.OrderID] = slot
+	delete(e.lastSlotReason, slot)
 	if dynReserved {
 		e.dynOnOrderPlacedLocked(slotID, q, pair)
 	}
@@ -934,14 +1003,20 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 			ev.SnapPolyBidSz = s.BestBidSz
 		}
 	}
-	if cfg.DynamicSizing.Enabled {
-		if ev.BoundPolyMaxSignPrice <= 0 {
-			if slot, okSlot := e.orderIDToSlot[ev.OrderID]; okSlot {
-				if q := e.activeQuotes[slot]; q != nil && q.OrderID == ev.OrderID {
-					ev.BoundPolyMaxSignPrice = q.PolyMaxSignPrice
-				}
+	if slot, okSlot := e.orderIDToSlot[ev.OrderID]; okSlot {
+		if q := e.activeQuotes[slot]; q != nil && q.OrderID == ev.OrderID {
+			if ev.BoundPolyMaxSignPrice <= 0 {
+				ev.BoundPolyMaxSignPrice = q.PolyMaxSignPrice
+			}
+			if len(ev.BoundPolyMaxSignPrices) == 0 && len(q.PolyMaxSignPrices) > 0 {
+				ev.BoundPolyMaxSignPrices = append([]float64(nil), q.PolyMaxSignPrices...)
+			}
+			if len(ev.BoundRoute.Legs) == 0 && len(q.BoundRoute.Legs) > 0 {
+				ev.BoundRoute = q.BoundRoute
 			}
 		}
+	}
+	if cfg.DynamicSizing.Enabled {
 		e.dynOnFillStartLocked(ev)
 	}
 	e.mu.Unlock()
@@ -1068,9 +1143,11 @@ func (e *Engine) consumeSimQuoteLocked(slot quoteSlotKey, q *ActiveQuote, fillSh
 		NetReturnUSDC:       fillShares,
 		NetShares:           fillShares,
 		AvgPrice:              q.Price,
-		ClientOrderID:         q.ClientOrderID,
-		ReceivedAt:            now,
-		BoundPolyMaxSignPrice: q.PolyMaxSignPrice,
+		ClientOrderID:          q.ClientOrderID,
+		ReceivedAt:             now,
+		BoundPolyMaxSignPrice:  q.PolyMaxSignPrice,
+		BoundPolyMaxSignPrices: append([]float64(nil), q.PolyMaxSignPrices...),
+		BoundRoute:             q.BoundRoute,
 	}
 	// 全额模拟成交或残余不足最小门槛时移出模拟簿；否则按部分成交扣减剩余（场景 4）
 	remShares := q.Shares - fillShares
@@ -1176,25 +1253,43 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 			e.dynMarkCancelInFlightLocked(q.OrderID)
 			continue
 		}
-		hedgeToken, _ := pair.HedgeTokenForSide(slot.BuyYes)
-		if cfg.DynamicSizing.Enabled && hedgeToken != "" && e.haltedTokens[hedgeToken] {
-			toCancel = append(toCancel, cancelItem{q: q, reason: "dyn_dust_exposure_halted"})
-			delete(e.activeQuotes, slot)
-			delete(e.orderIDToSlot, q.OrderID)
-			e.dynMarkCancelInFlightLocked(q.OrderID)
-			continue
+		legs := q.BoundRoute.Legs
+		if len(legs) == 0 {
+			if tok, side := pair.HedgeTokenForSide(slot.BuyYes); tok != "" {
+				legs = []PolyHedgeLeg{{TokenID: tok, Side: side, DelaySec: pair.PolyDelaySec}}
+			}
 		}
-		snap := e.polyBooks[hedgeToken]
-		var health HealthCheckResult
-		if cfg.DynamicSizing.Enabled {
-			feedOK, feedReason := e.polyFeedAliveLocked(hedgeToken, snap, now, cfg)
-			okBasic, basicReason := dynamicsizing.CheckBasicBookHealth(snap.ToDynamicBook(), feedOK, feedReason, cfg.EffectiveDynamicSizing())
-			health = HealthCheckResult{Healthy: okBasic, Reason: basicReason}
-		} else {
-			health = e.quoteHealthLocked(hedgeToken, snap, q.Shares, now, cfg)
+		cancelReason := ""
+		isLive := pair.IsLive(now)
+		for _, leg := range legs {
+			if cfg.DynamicSizing.Enabled && leg.TokenID != "" && e.haltedTokens[leg.TokenID] {
+				cancelReason = "dyn_dust_exposure_halted"
+				break
+			}
+			if isLive && cfg.LiveMaxPolyDelaySec >= 0 && leg.DelaySec > cfg.LiveMaxPolyDelaySec {
+				cancelReason = fmt.Sprintf("live_poly_delay_%ds>%ds", leg.DelaySec, cfg.LiveMaxPolyDelaySec)
+				break
+			}
+			snap := e.polyBooks[leg.TokenID]
+			var health HealthCheckResult
+			if cfg.DynamicSizing.Enabled {
+				feedOK, feedReason := e.polyFeedAliveLocked(leg.TokenID, snap, now, cfg)
+				okBasic, basicReason := dynamicsizing.CheckBasicBookHealth(snap.ToDynamicBook(), feedOK, feedReason, cfg.EffectiveDynamicSizing())
+				health = HealthCheckResult{Healthy: okBasic, Reason: basicReason}
+			} else {
+				health = e.quoteHealthLocked(leg.TokenID, snap, q.Shares, now, cfg)
+			}
+			if !health.Healthy {
+				cancelReason = health.Reason
+				break
+			}
+			if extReason := CheckLiveExtremePrice(isLive, snap.BestAsk, q.Price, cfg); extReason != "" {
+				cancelReason = extReason
+				break
+			}
 		}
-		if !health.Healthy {
-			toCancel = append(toCancel, cancelItem{q: q, reason: health.Reason})
+		if cancelReason != "" {
+			toCancel = append(toCancel, cancelItem{q: q, reason: cancelReason})
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
 			e.dynMarkCancelInFlightLocked(q.OrderID)
@@ -1217,6 +1312,49 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 	}
 	e.mu.Lock()
 	e.updateSXTopLocked(marketHash, bestYesAsk, bestYesAskSz, bestNoAsk, bestNoAskSz, now)
+	pair, hasPair := e.pairsByHash[marketHash]
+	creds := e.creds
+	// 滚球防毒流：SX 卖一 5 秒内急跌 >= 3%（聪明钱猛砸 SX）-> 无论实盘还是模拟盘，立刻 0 延迟急撤该场挂单并冷静期！
+	var toxicCancels []*ActiveQuote
+	if hasPair && pair.IsLive(now) && e.toxic != nil && e.cfg.LiveJumpWindowSec > 0 && e.cfg.LiveJumpThreshold > 0 {
+		dropYes, dy := e.toxic.recordSXAsk(marketHash+":YES", bestYesAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
+		dropNo, dn := e.toxic.recordSXAsk(marketHash+":NO", bestNoAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
+		if dropYes || dropNo {
+			cdSec := e.cfg.LiveJumpCooldownSec
+			if cdSec <= 0 {
+				cdSec = 30
+			}
+			until := now.Add(time.Duration(cdSec) * time.Second)
+			if cur := e.marketCooldownUntil[pair.MapKey]; until.After(cur) {
+				e.marketCooldownUntil[pair.MapKey] = until
+			}
+			for _, buyYes := range []bool{true, false} {
+				sl := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
+				if q := e.activeQuotes[sl]; q != nil {
+					toxicCancels = append(toxicCancels, q)
+					delete(e.activeQuotes, sl)
+					delete(e.orderIDToSlot, q.OrderID)
+					if e.cfg.DynamicSizing.Enabled {
+						e.dynMarkCancelInFlightLocked(q.OrderID)
+					}
+					e.lastSlotReason[sl] = "live_sx_rapid_drop"
+				}
+			}
+			logger.InfoZ(ctx, "maker_arb-live-sx-rapid-drop-cancel",
+				zap.String("map_key", pair.MapKey),
+				zap.String("market_hash", marketHash),
+				zap.Float64("drop_yes", dy),
+				zap.Float64("drop_no", dn),
+				zap.Int("cancelled", len(toxicCancels)))
+		}
+	}
+	if len(toxicCancels) > 0 {
+		e.mu.Unlock()
+		for _, q := range toxicCancels {
+			e.cancelTracked(ctx, creds, q, "live_sx_rapid_drop")
+		}
+		return
+	}
 	if !e.cfg.SimOrdersEnabled || !e.cfg.Enabled || e.globalTripped {
 		e.mu.Unlock()
 		return
@@ -1225,7 +1363,6 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 		ev         SXFillEvent
 		asyncDelay bool
 	}
-	pair := e.pairsByHash[marketHash]
 	hasLiveDelay := pair.IsLive(now) && pair.PolyDelaySec > 0
 	var triggers []simTrigger
 

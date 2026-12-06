@@ -10,6 +10,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"go.uber.org/zap"
 )
 
@@ -118,7 +119,7 @@ func (r *Runner) sweepStartupSX(ctx context.Context, creds AccountCreds) error {
 		}
 		already := 0.0
 		if r.orderRepo != nil {
-			sum, serr := r.orderRepo.SumTradeQtyByPlatformOrder(ctx, TaskName, appcommon.PlatformSxbet, id)
+			sum, serr := r.orderRepo.SumTradeQtyByPlatformOrder(ctx, persistententity.StrategyModeMakerArb, appcommon.PlatformSxbet, id)
 			if serr != nil {
 				keep[id] = struct{}{}
 				logger.WarnZ(ctx, "maker_arb-startup-hedged-lookup-err", zap.String("order_id", id), zap.Error(serr))

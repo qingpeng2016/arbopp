@@ -15,7 +15,7 @@ func RefreshOppProfit(ctx context.Context, profitRepo persistentrepo.MakerArbPro
 		return nil
 	}
 	opp := strings.TrimSpace(orders[0].ArbOppNo)
-	if opp == "" || strings.TrimSpace(orders[0].StrategyType) != TaskName {
+	if opp == "" || !persistententity.IsMakerArbMode(orders[0].StrategyMode, orders[0].StrategyType) {
 		return nil
 	}
 	existing, err := profitRepo.FindByArbOppNo(ctx, opp)
@@ -32,7 +32,7 @@ func RecomputeAllProfits(ctx context.Context, orderRepo persistentrepo.ArbBinary
 	if orderRepo == nil || profitRepo == nil {
 		return 0, nil
 	}
-	rows, err := orderRepo.ListByStrategyType(ctx, TaskName)
+	rows, err := orderRepo.ListByStrategyMode(ctx, persistententity.StrategyModeMakerArb)
 	if err != nil {
 		return 0, err
 	}

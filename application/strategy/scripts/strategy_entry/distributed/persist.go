@@ -191,7 +191,7 @@ func saveInboundHedge(ctx context.Context, d InboundOrders, mapKey string, cmd n
 	}
 	legCID := relayOrderClientOrderID(cmd)
 	ord := &persistententity.ArbBinaryOrder{
-		StrategyType: strategyType, ArbOppNo: arbOppNo, TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
+		StrategyType: strategyType, StrategyMode: persistententity.StrategyModeWSTaker, ArbOppNo: arbOppNo, TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
 		Platform:                strings.ToUpper(strings.TrimSpace(cmd.Platform)),
 		PlatformMarketOutcomeID: pmo,
 		TokenID:                 tokenID,

@@ -223,16 +223,22 @@ func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppNo(ctx context.Context, arbOp
 		Update("notify_sent", 1).Error
 }
 
-func (r *ArbBinaryOrderImpl) SumTradeQtyByPlatformOrder(ctx context.Context, strategyType, platform, platformOrderID string) (float64, error) {
+func (r *ArbBinaryOrderImpl) SumTradeQtyByPlatformOrder(ctx context.Context, strategyModeOrType, platform, platformOrderID string) (float64, error) {
 	platformOrderID = strings.TrimSpace(platformOrderID)
 	if r == nil || r.db == nil || platformOrderID == "" {
 		return 0, nil
 	}
 	var sum float64
-	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
 		Select("COALESCE(SUM(trade_qty),0)").
-		Where("strategy_type = ? AND platform = ? AND platform_order_id = ?", strategyType, platform, platformOrderID).
-		Scan(&sum).Error
+		Where("platform = ? AND platform_order_id = ?", platform, platformOrderID)
+	if strings.EqualFold(strings.TrimSpace(strategyModeOrType), entity.StrategyModeMakerArb) ||
+		strings.EqualFold(strings.TrimSpace(strategyModeOrType), entity.LegacyStrategyTypeMakerArb) {
+		q = q.Where("(strategy_mode = ? OR strategy_type = ?)", entity.StrategyModeMakerArb, entity.LegacyStrategyTypeMakerArb)
+	} else {
+		q = q.Where("(strategy_mode = ? OR strategy_type = ?)", strategyModeOrType, strategyModeOrType)
+	}
+	err := q.Scan(&sum).Error
 	if err != nil {
 		return 0, err
 	}
@@ -245,6 +251,22 @@ func (r *ArbBinaryOrderImpl) ListByStrategyType(ctx context.Context, strategyTyp
 	}
 	var list []*entity.ArbBinaryOrder
 	err := r.db.WithContext(ctx).Where("strategy_type = ?", strategyType).Find(&list).Error
+	return list, err
+}
+
+func (r *ArbBinaryOrderImpl) ListByStrategyMode(ctx context.Context, strategyMode string) ([]*entity.ArbBinaryOrder, error) {
+	strategyMode = strings.TrimSpace(strategyMode)
+	if r == nil || r.db == nil || strategyMode == "" {
+		return nil, nil
+	}
+	var list []*entity.ArbBinaryOrder
+	q := r.db.WithContext(ctx)
+	if strings.EqualFold(strategyMode, entity.StrategyModeMakerArb) {
+		q = q.Where("(strategy_mode = ? OR strategy_type = ?)", entity.StrategyModeMakerArb, entity.LegacyStrategyTypeMakerArb)
+	} else {
+		q = q.Where("strategy_mode = ?", strategyMode)
+	}
+	err := q.Find(&list).Error
 	return list, err
 }
 

@@ -169,6 +169,28 @@ func FloorToOddsStep(price, step float64) float64 {
 	return math.Round(n*step*1e8) / 1e8
 }
 
+// ClampBelowAsk 计算严格低于 SX 对手卖一价（ask）的最高合法 SX ladder 买价（PostOnly 贴卖一下移 1 tick 钳位）。
+// 若 ask 恰好落在步长网格上，则返回 ask - step；否则向下落到最近合法步长，保证返回值严格 < ask。
+func ClampBelowAsk(ask, step float64) float64 {
+	if !(ask > 0 && ask < 1) {
+		return 0
+	}
+	if step <= 0 {
+		step = 0.0025
+	}
+	c := FloorToOddsStep(ask, step)
+	if c >= ask-1e-9 {
+		c = FloorToOddsStep(ask-step, step)
+	}
+	if c >= ask-1e-9 {
+		c = math.Round((c-step)*1e8) / 1e8
+	}
+	if c < 0 {
+		return 0
+	}
+	return c
+}
+
 // ComputeSafeMakerBid 按给定 Poly 成本锚点、手续费、每份目标净利($/share) 与滑点垫，反算 SX 最高安全挂价。
 // v4 绑定口径下，当 polySignPrice 已包含 firstLegSlip 时，slipBuf 显式传 0。
 func ComputeSafeMakerBid(polySignPrice, polyFeeCoef, sxMakerFee, targetMargin, slipBuf, oddsStep float64) (price float64, polyEffCost float64, ok bool) {

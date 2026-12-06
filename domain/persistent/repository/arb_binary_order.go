@@ -26,8 +26,10 @@ type ArbBinaryOrderRepo interface {
 	MarkNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error
 	// BackfillTradeAmount 有成交份额但 trade_amount/trade_price 为空时用限价回填（含 is_sim）。
 	BackfillTradeAmount(ctx context.Context, limit int) (int64, error)
-	// SumTradeQtyByPlatformOrder 汇总该平台单号已落库的成交份额，重启回补时用来扣掉已经对冲过的部分。
-	SumTradeQtyByPlatformOrder(ctx context.Context, strategyType, platform, platformOrderID string) (float64, error)
-	// ListByStrategyType 拉出该策略的全部订单，供利润表按真实成交重算。
+	// SumTradeQtyByPlatformOrder 汇总该平台单号已落库的成交份额，重启回补时用来扣掉已经对冲过的部分（按 strategy_mode 或旧 strategy_type 过滤）。
+	SumTradeQtyByPlatformOrder(ctx context.Context, strategyModeOrType, platform, platformOrderID string) (float64, error)
+	// ListByStrategyType 拉出该策略类型的全部订单。
 	ListByStrategyType(ctx context.Context, strategyType string) ([]*entity.ArbBinaryOrder, error)
+	// ListByStrategyMode 拉出该策略模式（如 MAKER_ARB / WS_TAKER）的全部订单，供利润表按真实成交重算。
+	ListByStrategyMode(ctx context.Context, strategyMode string) ([]*entity.ArbBinaryOrder, error)
 }

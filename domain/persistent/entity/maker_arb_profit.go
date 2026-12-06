@@ -10,7 +10,8 @@ import (
 type MakerArbProfit struct {
 	ID                uint            `gorm:"primaryKey;column:id;type:bigint unsigned;not null;autoIncrement"`
 	ArbOppNo          string          `gorm:"column:arb_opp_no;type:varchar(64);not null;uniqueIndex:uk_maker_arb_profit_opp"`
-	StrategyType      string          `gorm:"column:strategy_type;type:varchar(32);not null;default:maker_arb"`
+	StrategyMode      string          `gorm:"column:strategy_mode;type:varchar(32);not null;default:MAKER_ARB"`
+	StrategyType      string          `gorm:"column:strategy_type;type:varchar(32);not null;default:BINARY_YES_NO"`
 	MapKey            string          `gorm:"column:map_key;type:varchar(192);not null;default:''"`
 	IsSim             int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"`
 	Node              string          `gorm:"column:node;type:varchar(16);not null;default:''"`

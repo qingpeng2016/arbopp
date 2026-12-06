@@ -47,6 +47,7 @@ func (r *MakerArbProfitImpl) UpdateSettlement(ctx context.Context, row *entity.M
 		return nil
 	}
 	values := map[string]any{
+		"strategy_mode": row.StrategyMode, "strategy_type": row.StrategyType,
 		"hedge_status": row.HedgeStatus, "sx_shares": row.SXShares, "poly_shares": row.PolyShares,
 		"matched_shares": row.MatchedShares, "sx_price": row.SXPrice, "poly_price": row.PolyPrice,
 		"cost_usdc": row.CostUSDC, "fee_usdc": row.FeeUSDC, "payout_usdc": row.PayoutUSDC, "profit_usdc": row.ProfitUSDC,
@@ -86,7 +87,7 @@ func (r *MakerArbProfitImpl) BackfillFromOrders(ctx context.Context) (int64, err
 	}
 	res := r.db.WithContext(ctx).Exec(`
 INSERT IGNORE INTO maker_arb_profit (
-  arb_opp_no, strategy_type, map_key, is_sim, node, hedge_status,
+  arb_opp_no, strategy_mode, strategy_type, map_key, is_sim, node, hedge_status,
   sx_shares, poly_shares, matched_shares, sx_price, poly_price,
   cost_usdc, fee_usdc, payout_usdc, profit_usdc,
   min_profit_usdc, max_profit_usdc, avg_profit_usdc,
@@ -95,7 +96,11 @@ INSERT IGNORE INTO maker_arb_profit (
 )
 SELECT
   o.arb_opp_no,
-  'maker_arb',
+  'MAKER_ARB',
+  CASE
+    WHEN MAX(o.strategy_type) IN ('', 'maker_arb') THEN 'BINARY_YES_NO'
+    ELSE MAX(o.strategy_type)
+  END,
   MAX(o.map_key),
   MAX(o.is_sim),
   IFNULL(MAX(o.node), ''),
@@ -153,7 +158,7 @@ SELECT
   END,
   MIN(o.created_at)
 FROM orders o
-WHERE o.strategy_type='maker_arb' AND o.arb_opp_no<>''
+WHERE (o.strategy_mode='MAKER_ARB' OR o.strategy_type='maker_arb') AND o.arb_opp_no<>''
 GROUP BY o.arb_opp_no`)
 	return res.RowsAffected, res.Error
 }

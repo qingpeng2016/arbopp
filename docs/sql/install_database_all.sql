@@ -333,7 +333,8 @@ CREATE TABLE IF NOT EXISTS `arb_binary_opportunity` (
 CREATE TABLE IF NOT EXISTS `orders` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `backtest_task_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT '0=实盘',
-  `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO',
+  `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO' COMMENT '必然事件套利策略常量',
+  `strategy_mode` varchar(32) NOT NULL DEFAULT 'WS_TAKER' COMMENT '执行模式：WS_TAKER|MAKER_ARB',
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'arb_binary_opportunity.arb_opp_no',
   `time_list` text NULL COMMENT 'ordertimelist.TimeList JSON',
   `map_key` varchar(192) NOT NULL,
@@ -366,6 +367,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_arb_order_map_time` (`map_key`,`sent_at`),
   KEY `idx_orders_bt_task` (`backtest_task_id`,`sent_at`),
   KEY `idx_orders_strategy` (`strategy_type`,`sent_at`),
+  KEY `idx_orders_mode_strategy` (`strategy_mode`,`strategy_type`,`sent_at`),
   KEY `idx_orders_client_oid` (`client_order_id`),
   KEY `idx_orders_platform_oid` (`platform`,`platform_order_id`),
   KEY `idx_orders_trigger` (`order_trigger`,`sent_at`),
@@ -376,7 +378,8 @@ CREATE TABLE IF NOT EXISTS `orders` (
 CREATE TABLE IF NOT EXISTS `maker_arb_profit` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'orders.arb_opp_no',
-  `strategy_type` varchar(32) NOT NULL DEFAULT 'maker_arb',
+  `strategy_mode` varchar(32) NOT NULL DEFAULT 'MAKER_ARB' COMMENT '执行模式：MAKER_ARB|WS_TAKER',
+  `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO' COMMENT '必然事件套利策略常量',
   `map_key` varchar(192) NOT NULL DEFAULT '',
   `is_sim` tinyint(1) NOT NULL DEFAULT 0,
   `node` varchar(16) NOT NULL DEFAULT '',

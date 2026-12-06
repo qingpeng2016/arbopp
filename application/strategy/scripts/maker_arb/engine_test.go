@@ -233,8 +233,10 @@ func TestEngineLivePlaceFillHedgeAndIdempotency(t *testing.T) {
 	if len(poly.calls) != 1 || poly.calls[0].tokenID != "poly_no_bos" {
 		t.Fatalf("expected 1 poly hedge on poly_no_bos, got %+v", poly.calls)
 	}
-	if len(rec.rows) != 2 || rec.rows[0].IsSim != 0 || rec.rows[1].IsSim != 0 || rec.rows[0].StrategyType != TaskName {
-		t.Fatalf("expected 2 live orders recorded, got %+v", rec.rows)
+	if len(rec.rows) != 2 || rec.rows[0].IsSim != 0 || rec.rows[1].IsSim != 0 ||
+		rec.rows[0].StrategyMode != persistententity.StrategyModeMakerArb ||
+		rec.rows[0].StrategyType != persistententity.StrategyTypeBinaryYesNo {
+		t.Fatalf("expected 2 live orders recorded with MAKER_ARB/BINARY_YES_NO, got %+v", rec.rows)
 	}
 
 	// 3. 同一笔 fill 随后收到 LOCKED 推送 -> 幂等去重，绝不重复对冲！
@@ -257,6 +259,7 @@ func TestEngineDangerRepriceAndGoalPull(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SimOrdersEnabled = false
 	cfg.SafeRepriceCooldownMs = 3000
+	cfg.LiveJumpThreshold = 0.10 // 本用例测危险方向正常改价，不触发 3% 跳价熔断
 
 	sx := &mockSXClient{}
 	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
@@ -601,6 +604,7 @@ func TestEngineConcurrentBookUpdatesNoDoubleQuote(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SimOrdersEnabled = false
 	cfg.LiveTargetMargin = 0.035
+	cfg.LiveJumpThreshold = 0.10 // 本用例测并发盘口最终收敛到 0.48，不触发 3% 跳价熔断
 
 	sx := &mockSXClient{
 		onPlaceHook: func(httpentity.SxbetPlaceOrderReq) {
@@ -1005,6 +1009,7 @@ func TestEngineSimEnhancedPartialFillAndLiveDelaySlippageLoss(t *testing.T) {
 	cfg.MaxQuoteShares = 20
 	cfg.MinQuoteShares = 5
 	cfg.LiveTargetMargin = 0.035
+	cfg.LiveMaxPolyDelaySec = 1 // 本用例专门验证 1 秒滚球延迟模拟对冲
 	cfg.HedgeMaxSlippage = 0.03
 	cfg.HedgeFailCooldownSec = 120
 

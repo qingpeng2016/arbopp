@@ -193,7 +193,7 @@ func (s *Sync) refreshMakerProfit(ctx context.Context, arbOppNo string) {
 	if err != nil || len(orders) == 0 {
 		return
 	}
-	if strings.TrimSpace(orders[0].StrategyType) != makerarb.TaskName || !allOrdersTerminal(orders) {
+	if !persistententity.IsMakerArbMode(orders[0].StrategyMode, orders[0].StrategyType) || !allOrdersTerminal(orders) {
 		return
 	}
 	if err := makerarb.RefreshOppProfit(ctx, s.profitRepo, orders); err != nil {

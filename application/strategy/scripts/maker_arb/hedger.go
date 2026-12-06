@@ -261,19 +261,24 @@ func (r *dbOrderRecorder) RecordOrders(ctx context.Context, rows []*persistenten
 	return r.repo.BatchCreate(ctx, nil, rows)
 }
 
-// PolyHedgeShot 记录单枪 Polymarket FAK 对冲的独立订单号与真实成交明细（供多枪落库与对账精确核对）。
+// PolyHedgeShot 记录单枪 Polymarket FAK 对冲的独立订单号与真实成交明细（供多枪及 3 腿落库精确核对）。
 type PolyHedgeShot struct {
 	OrderID       string
+	ConditionID   string // 可选：多腿对冲时该腿对应的 Polymarket condition_id
+	TokenID       string // 可选：多腿对冲时该腿对应的 token_id
+	Side          string // 可选：多腿对冲时该腿的 YES / NO
 	RequestShares float64
 	FilledShares  float64
 	AvgPrice      float64
 	FeeUSDC       float64
+	ErrMsg        string
 }
 
 // HedgeOutcome 单笔 SX Maker 成交触发 Polymarket 对冲后的完整结果。
 type HedgeOutcome struct {
 	FillID          string
 	MapKey          string
+	StrategyType    string // 本笔套利对应的策略常量（如 BINARY_YES_NO / HANDICAP_HALF_YES_NO / ONE_X2_* 等）
 	SimOrder        bool
 	Duplicate       bool
 	FullyHedged     bool
@@ -287,7 +292,8 @@ type HedgeOutcome struct {
 	PolyTokenID     string
 	PolyOrderID     string
 	PolyOrderIDs    []string        // 每枪独立保留的 Poly 订单号
-	PolyShots       []PolyHedgeShot // 每枪独立成交明细（>1 枪时逐行写入 orders 表）
+	PolyShots       []PolyHedgeShot // 每枪/每腿独立成交明细（>1 条时逐行写入 orders 表）
+	PolyLegShares   []float64       // 3 腿合成套利时两条 Poly 腿各自成交份额
 	PolyShares      float64
 	PolyAvgPrice    float64
 	PolyFeeUSDC     float64
@@ -309,9 +315,33 @@ type Hedger struct {
 	hedgedSharesByOrder map[string]float64 // orderID → 已触发对冲的 SX 份额（防止对账补偿与 WS 推送双重对冲）
 	onLiveFill          func(ctx context.Context)
 	tracker             *dynamicsizing.HedgeTracker
+	feeCache            *PolyFeeCache
 	emergencyBufFn      func() float64
 	consumeEmergencyFn  func(float64) bool
 	releaseEmergencyFn  func(float64)
+}
+
+// SetFeeCache 注入按 token 缓存的 Polymarket /fee-rate 真实费率表。
+func (h *Hedger) SetFeeCache(cache *PolyFeeCache) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.feeCache = cache
+	h.mu.Unlock()
+}
+
+func (h *Hedger) effectivePolyFeeCoef(tokenID string, fallback float64, now time.Time) float64 {
+	if h == nil {
+		return fallback
+	}
+	h.mu.Lock()
+	c := h.feeCache
+	h.mu.Unlock()
+	if c == nil {
+		return fallback
+	}
+	return c.EffectiveCoef(tokenID, fallback, now)
 }
 
 // SetDynamicTracker 注入动态份额子模块的强持久化净缺口/碎单追踪器及应急缓冲回调。
@@ -460,7 +490,34 @@ func (h *Hedger) HedgeFill(
 		return out
 	}
 
+	route := fill.BoundRoute
+	if len(route.Legs) == 0 {
+		if routes := pair.RoutesForSide(fill.IsBettingOutcomeOne); len(routes) > 0 {
+			route = routes[0]
+		}
+	}
+	if len(route.Legs) == 2 {
+		return h.hedgeFillMultiLeg(ctx, pair, fill, out, route, polyAcc, polyAccOK, getLatestPolyBook, cfg, simMode, now)
+	}
+
 	hedgeToken, polySide := pair.HedgeTokenForSide(fill.IsBettingOutcomeOne)
+	polyCondID := pair.PolyConditionID
+	polyNegRisk := pair.PolyNegRisk
+	if len(route.Legs) == 1 {
+		hedgeToken = route.Legs[0].TokenID
+		polySide = route.Legs[0].Side
+		if route.Legs[0].ConditionID != "" {
+			polyCondID = route.Legs[0].ConditionID
+		}
+		polyNegRisk = route.Legs[0].NegRisk
+		out.StrategyType = persistententity.NormalizeMakerArbStrategyType(route.StrategyType)
+	} else {
+		out.StrategyType = pair.EffectiveStrategyType()
+	}
+	pairForExec := pair
+	pairForExec.PolyConditionID = polyCondID
+	pairForExec.PolyNegRisk = polyNegRisk
+
 	out.PolyTokenID = hedgeToken
 	if hedgeToken == "" {
 		out.Failed = true
@@ -479,8 +536,9 @@ func (h *Hedger) HedgeFill(
 	}
 
 	if cfg.DynamicSizing.Enabled {
-		return h.hedgeFillDynamic(ctx, pair, fill, out, hedgeToken, polySide, polyAcc, polyAccOK, getLatestPolyBook, snap, hasSnap, baseAsk, cfg, simMode, now)
+		return h.hedgeFillDynamic(ctx, pairForExec, fill, out, hedgeToken, polySide, polyAcc, polyAccOK, getLatestPolyBook, snap, hasSnap, baseAsk, cfg, simMode, now)
 	}
+	feeCoef := h.effectivePolyFeeCoef(hedgeToken, cfg.PolyTakerFeeCoef, now)
 
 	var polyOrderID string
 	var totalPolyFilled float64
@@ -560,7 +618,7 @@ func (h *Hedger) HedgeFill(
 		} else {
 			// 第 1 次尝试：当前卖一 + hedge_max_slippage
 			limit1 := math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
-			oid1, f1, px1, err1 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit1, fill.NetShares, pair.PolyNegRisk)
+			oid1, f1, px1, err1 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit1, fill.NetShares, pairForExec.PolyNegRisk)
 			polyOrderID = oid1
 			if f1 > 0 {
 				totalPolyFilled += f1
@@ -578,7 +636,7 @@ func (h *Hedger) HedgeFill(
 					}
 				}
 				limit2 := math.Min(0.99, retryAsk+cfg.HedgeMaxSlippage*1.5)
-				oid2, f2, px2, err2 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit2, remain, pair.PolyNegRisk)
+				oid2, f2, px2, err2 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit2, remain, pairForExec.PolyNegRisk)
 				if f2 > 0 && f1 <= 0 && oid2 != "" {
 					polyOrderID = oid2
 				} else if polyOrderID == "" {
@@ -600,7 +658,7 @@ func (h *Hedger) HedgeFill(
 	if totalPolyFilled > 0 {
 		out.PolyShares = totalPolyFilled
 		out.PolyAvgPrice = polyWeightedNotional / totalPolyFilled
-		out.PolyFeeUSDC = totalPolyFilled * PolyTakerFeePerShare(out.PolyAvgPrice, cfg.PolyTakerFeeCoef)
+		out.PolyFeeUSDC = totalPolyFilled * PolyTakerFeePerShare(out.PolyAvgPrice, feeCoef)
 	}
 	out.PolyOrderID = polyOrderID
 
@@ -630,8 +688,8 @@ func (h *Hedger) HedgeFill(
 	if hasSnap && snap.BestAsk > 0 {
 		bookAsk, bookAskSz = snap.BestAsk, snap.BestAskSz
 	}
-	// 落库两条腿（与 orders 表字段兼容，strategy_type='maker_arb'）
-	h.persistPairOrders(ctx, pair, fill, out, polySide, simMode, cfg, bookAsk, bookAskSz, now)
+	// 落库各条腿（strategy_mode='MAKER_ARB'，strategy_type 为具体必然事件策略常量）
+	h.persistPairOrders(ctx, pairForExec, fill, out, polySide, simMode, cfg, bookAsk, bookAskSz, now)
 	return out
 }
 
@@ -655,6 +713,10 @@ func (h *Hedger) persistPairOrders(
 	}
 	seq := h.seq.Add(1)
 	oppNo := "mk_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatInt(seq, 36)
+	stratType := persistententity.NormalizeMakerArbStrategyType(out.StrategyType)
+	if strings.TrimSpace(out.StrategyType) == "" {
+		stratType = pair.EffectiveStrategyType()
+	}
 	sxSide := "NO"
 	if fill.IsBettingOutcomeOne {
 		sxSide = "YES"
@@ -667,7 +729,8 @@ func (h *Hedger) persistPairOrders(
 	}
 
 	sxRow := &persistententity.ArbBinaryOrder{
-		StrategyType:            TaskName,
+		StrategyType:            stratType,
+		StrategyMode:            persistententity.StrategyModeMakerArb,
 		ArbOppNo:                oppNo,
 		MapKey:                  pair.MapKey,
 		SideNo:                  1,
@@ -700,17 +763,34 @@ func (h *Hedger) persistPairOrders(
 			} else if shot.RequestShares > 0 && shot.FilledShares+1e-6 < shot.RequestShares*0.99 {
 				st = "PARTIAL"
 			}
+			condID := pair.PolyConditionID
+			if strings.TrimSpace(shot.ConditionID) != "" {
+				condID = shot.ConditionID
+			}
+			tokID := out.PolyTokenID
+			if strings.TrimSpace(shot.TokenID) != "" {
+				tokID = shot.TokenID
+			}
+			sideStr := polySide
+			if strings.TrimSpace(shot.Side) != "" {
+				sideStr = shot.Side
+			}
+			shotErr := out.ErrMsg
+			if strings.TrimSpace(shot.ErrMsg) != "" {
+				shotErr = shot.ErrMsg
+			}
 			rows = append(rows, &persistententity.ArbBinaryOrder{
-				StrategyType:            TaskName,
+				StrategyType:            stratType,
+				StrategyMode:            persistententity.StrategyModeMakerArb,
 				ArbOppNo:                oppNo,
 				MapKey:                  pair.MapKey,
 				SideNo:                  uint8(2 + idx),
 				Platform:                appcommon.PlatformPolymarket,
-				PlatformMarketOutcomeID: pair.PolyConditionID,
-				TokenID:                 out.PolyTokenID,
+				PlatformMarketOutcomeID: condID,
+				TokenID:                 tokID,
 				ClientOrderID:           fmt.Sprintf("mkh_%s_%s_%d", strconv.FormatInt(now.UnixNano(), 36), strconv.FormatInt(seq, 36), idx+1),
 				PlatformOrderID:         shot.OrderID,
-				Side:                    polySide,
+				Side:                    sideStr,
 				Action:                  "BUY",
 				Price:                   decimal.NewFromFloat(shot.AvgPrice),
 				Qty:                     decimal.NewFromFloat(shot.RequestShares),
@@ -722,13 +802,14 @@ func (h *Hedger) persistPairOrders(
 				OrderTrigger:            persistententity.OrderTriggerLocal,
 				IsSim:                   isSim,
 				Node:                    h.node,
-				ErrMsg:                  out.ErrMsg,
+				ErrMsg:                  shotErr,
 				SentAt:                  now,
 			})
 		}
 	} else {
 		polyRow := &persistententity.ArbBinaryOrder{
-			StrategyType:            TaskName,
+			StrategyType:            stratType,
+			StrategyMode:            persistententity.StrategyModeMakerArb,
 			ArbOppNo:                oppNo,
 			MapKey:                  pair.MapKey,
 			SideNo:                  2,
@@ -762,6 +843,7 @@ func (h *Hedger) persistPairOrders(
 		}
 		_ = pr.RecordProfit(ctx, BuildMakerArbProfit(ProfitInput{
 			ArbOppNo:       oppNo,
+			StrategyType:   stratType,
 			MapKey:         pair.MapKey,
 			IsSim:          simMode,
 			Node:           h.node,
@@ -772,6 +854,7 @@ func (h *Hedger) persistPairOrders(
 			PolyShares:     out.PolyShares,
 			PolyPrice:      out.PolyAvgPrice,
 			PolyFee:        out.PolyFeeUSDC,
+			PolyLegShares:  out.PolyLegShares,
 			FullyHedged:    out.FullyHedged,
 			Partial:        out.PartiallyHedged,
 			Failed:         out.Failed,

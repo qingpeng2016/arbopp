@@ -30,7 +30,7 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		return nil
 	}
 	strat := strings.TrimSpace(orders[0].StrategyType)
-	if strat == makerarb.TaskName {
+	if persistententity.IsMakerArbMode(orders[0].StrategyMode, strat) {
 		title, fields := makerArbAlertFields(orders, settle)
 		if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
 			return err
@@ -38,7 +38,8 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		logger.GetLogger().Info("order_fill_sync-order-notify",
 			zap.String("arb_opp_no", strings.TrimSpace(orders[0].ArbOppNo)),
 			zap.String("map_key", strings.TrimSpace(orders[0].MapKey)),
-			zap.String("strategy", strat),
+			zap.String("strategy_mode", persistententity.StrategyModeMakerArb),
+			zap.String("strategy", persistententity.NormalizeMakerArbStrategyType(strat)),
 			zap.Bool("sim", orders[0].IsSim != 0))
 		return nil
 	}
@@ -173,7 +174,7 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 }
 
 func (s *Sync) makerSettleAt(ctx context.Context, orders []*persistententity.ArbBinaryOrder) time.Time {
-	if s == nil || s.profitRepo == nil || len(orders) == 0 || strings.TrimSpace(orders[0].StrategyType) != makerarb.TaskName {
+	if s == nil || s.profitRepo == nil || len(orders) == 0 || !persistententity.IsMakerArbMode(orders[0].StrategyMode, orders[0].StrategyType) {
 		return time.Time{}
 	}
 	row, err := s.profitRepo.FindByArbOppNo(ctx, strings.TrimSpace(orders[0].ArbOppNo))
@@ -185,13 +186,16 @@ func (s *Sync) makerSettleAt(ctx context.Context, orders []*persistententity.Arb
 
 func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.Time) (string, []notification.FieldPair) {
 	sort.Slice(orders, func(i, j int) bool { return orders[i].SideNo < orders[j].SideNo })
-	var sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee float64
+	var sxShares, sxNotional, polyNotional, sxFee, polyFee float64
+	var polyLegShares []float64
 	var filled time.Time
 	both := true
+	stratType := persistententity.NormalizeMakerArbStrategyType(orders[0].StrategyType)
 	fields := []notification.FieldPair{
 		{Key: "map_key", Value: strings.TrimSpace(orders[0].MapKey)},
 		{Key: "arb_opp_no", Value: strings.TrimSpace(orders[0].ArbOppNo)},
-		{Key: "strategy", Value: makerarb.TaskName},
+		{Key: "strategy_mode", Value: persistententity.StrategyModeMakerArb},
+		{Key: "strategy", Value: stratType},
 	}
 	if orders[0].IsSim != 0 {
 		fields = append(fields, notification.FieldPair{Key: "is_sim", Value: "1"})
@@ -214,7 +218,7 @@ func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.
 			sxNotional += amt
 			sxFee += fee
 		case "POLYMARKET":
-			polyShares += fill
+			polyLegShares = append(polyLegShares, fill)
 			polyNotional += amt
 			polyFee += fee
 		}
@@ -231,7 +235,7 @@ func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.
 			fields = append(fields, notification.FieldPair{Key: legLabel(o) + " 错误", Value: o.ErrMsg})
 		}
 	}
-	st := makerarb.ComputeSettlement(sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
+	st := makerarb.ComputeSettlementMulti(stratType, sxShares, polyLegShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
 	fields = append(fields,
 		notification.FieldPair{Key: "成本", Value: formatUSDC(st.Cost)},
 		notification.FieldPair{Key: "手续费", Value: formatUSDC(st.Fee)},
@@ -244,9 +248,9 @@ func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.
 	)
 	title := "maker_arb 对冲结果：有一边没买到"
 	note := "有一边没有成交，仓位是裸的。最小利润是裸的这边输，最大利润是裸的这边赢。"
-	if both && sxShares > 1e-8 && polyShares > 1e-8 {
-		title = "maker_arb 对冲结果：两边都成交"
-		note = "两种赛果都会兑付。最小利润是份额少的一边赢，最大利润是份额多的一边赢，平均是两者的中间。"
+	if both && st.Status == "FULL" {
+		title = "maker_arb 对冲结果：各腿均已成交"
+		note = "全部赛果均已覆盖兑付。最小利润是最差赛果兑付，最大利润是最好赛果兑付，平均是各赛果均值。"
 	}
 	fields = append(fields, notification.FieldPair{Key: "说明", Value: note})
 	return title, fields

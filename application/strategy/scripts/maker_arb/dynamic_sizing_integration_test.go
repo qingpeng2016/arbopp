@@ -688,3 +688,67 @@ func TestDynamicSizing_ToggleOffReleasesLedger(t *testing.T) {
 		t.Fatalf("expected ledger fully released after toggling dynamic_sizing off, got %+v", ls)
 	}
 }
+
+// TestDynamicSizing_PostOnlyClampAndDiagnostics 验证：
+// 1) SXBestAsk 低于理论安全挂价时自动贴卖一下移 1 tick 钳位挂单（不再拒挂）；
+// 2) DiagnosticSnapshot 准确输出 clamped_quotes、min_sx_ask_gap、bucket_dist 与 unquoted_reasons；
+// 3) 随后 SXBestAsk 再下探 1 tick 命中挂单，模拟成交 + 对冲闭环成功。
+func TestDynamicSizing_PostOnlyClampAndDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.SimOrdersEnabled = true
+	cfg.PreTargetMargin = 0.03
+	cfg.DynamicSizing.Enabled = true
+	cfg.DynamicSizing.SimSXWalletUSDC = 3000
+	cfg.DynamicSizing.SimPolyWalletUSDC = 3000
+	cfg.DynamicSizing.PreMaxQuoteShares = 40
+	cfg.DynamicSizing.PreMaxSXStakeUSDC = 40
+	cfg.DynamicSizing.PreMaxPolyHedgeUSDC = 40
+
+	rec := &mockRecorder{}
+	eng := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, rec), cfg)
+	pair := samplePair(now, false)
+	eng.SetPairs(ctx, []QuotePair{pair})
+
+	// 先推 SX 公共盘口：YES 卖一 = 0.68（低于 Poly 0.25 反算的安全价 ~0.70）
+	eng.OnSXPublicBookUpdate(ctx, pair.SXMarketHash, 0.68, 100, 0.80, 100, now)
+	// 再推 Poly NO 卖盘 = 0.25（对应 SX BuyYes 槽位）
+	eng.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID:   pair.PolyNoTokenID,
+		BestBid:   0.24,
+		BestBidSz: 500,
+		BestAsk:   0.25,
+		BestAskSz: 500,
+		Asks:      []dynamicsizing.PriceLevel{{Price: 0.25, Size: 500}},
+		UpdatedAt: now,
+	}, now)
+
+	q, ok := eng.ActiveQuoteFor(pair.SXMarketHash, true)
+	if !ok {
+		t.Fatalf("expected clamped active quote on BuyYes slot")
+	}
+	if !q.PostOnlyClamped || math.Abs(q.Price-0.6775) > 1e-9 {
+		t.Fatalf("expected PostOnlyClamped at 0.6775, got %+v", q)
+	}
+
+	diag := eng.DiagnosticSnapshot(now)
+	if diag.ActivePre != 1 || diag.ClampedQuotes != 1 || math.Abs(diag.MinSXAskGap-0.0025) > 1e-6 {
+		t.Fatalf("unexpected diagnostics: %+v", diag)
+	}
+	if diag.BucketDist == "" || diag.UnquotedReasons == "" {
+		t.Fatalf("expected non-empty bucket_dist and unquoted_reasons, got %+v", diag)
+	}
+
+	// SX 卖一下探 1 tick 至 0.6775 -> 触发模拟成交 + Poly 对冲闭环
+	eng.OnSXPublicBookUpdate(ctx, pair.SXMarketHash, 0.6775, 100, 0.80, 100, now.Add(time.Second))
+	if eng.Stat().SimOrderCount != 1 {
+		t.Fatalf("expected 1 sim fill after SX ask touched clamped bid 0.6775, got %+v", eng.Stat())
+	}
+	ls := eng.DynamicLedgerSnapshot()
+	if ls.PendingHedgeSX > 1e-6 || ls.PendingHedgePoly > 1e-6 || ls.RestingSX > 1e-6 {
+		t.Fatalf("expected ledger clean after full sim fill+hedge, got %+v", ls)
+	}
+}

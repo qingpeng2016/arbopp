@@ -58,6 +58,20 @@ const (
 	KeyHedgeFailCooldownSec    = "hedge_fail_cooldown_sec"
 	KeyReconcileIntervalSec    = "reconcile_interval_sec"
 
+	// 滚球防毒流专项保护参数（config_strategy_marker）
+	KeyLiveMaxPolyDelaySec = "live_max_poly_delay_sec"
+	KeyLiveMinPolyPrice    = "live_min_poly_price"
+	KeyLiveMaxPolyPrice    = "live_max_poly_price"
+	KeyLiveJumpWindowSec   = "live_jump_window_sec"
+	KeyLiveJumpThreshold   = "live_jump_threshold"
+	KeyLiveJumpCooldownSec = "live_jump_cooldown_sec"
+	KeyLiveEndGuardMinutes = "live_end_guard_minutes"
+
+	// 必然事件套利策略开关（默认全开，可通过 config_strategy_marker 热切）
+	KeyEnableHalfHandicap  = "enable_half_handicap"
+	KeyEnableHalfTotal     = "enable_half_total"
+	KeyEnableCrossMarket   = "enable_cross_market_arb"
+
 	// 01-动态份额与多档深度子策略（dynamic_sizing）统一 JSON 配置键：
 	// value_type='JSON'，config_text 存放完整或局部 JSON（省略字段沿用 DefaultConfig）
 	KeyDynamicSizingConfig = "dynamic_sizing_config"
@@ -141,6 +155,20 @@ type Config struct {
 	HedgeFailCooldownSec    int
 	ReconcileIntervalSec    int
 
+	// 滚球防毒流保护参数
+	LiveMaxPolyDelaySec int     // 滚球阶段允许的 Poly 最大下单延迟秒数（默认 0：滚球仅做 0 秒盘；<0 表示沿用 MaxPolyDelaySec）
+	LiveMinPolyPrice    float64 // 滚球最低允许价格（默认 0.08，避开极端低价爆赔风险）
+	LiveMaxPolyPrice    float64 // 滚球最高允许价格（默认 0.92，避开垃圾时间剧变风险）
+	LiveJumpWindowSec   int     // 滚球剧烈跳价监测窗口（秒，默认 5；<=0 关闭）
+	LiveJumpThreshold   float64 // 滚球窗口内价格跳变阈值（默认 0.03 = 3%）
+	LiveJumpCooldownSec int     // 触发滚球跳价急撤后的冷静期（秒，默认 30）
+	LiveEndGuardMinutes int     // 距赛程结束前 N 分钟停止滚球挂单（默认 5，依赖 EventEndTime）
+
+	// 必然事件策略拓展开关
+	EnableHalfHandicap bool // 是否启用 .5 半分让分互补套利（HANDICAP_HALF_YES_NO）
+	EnableHalfTotal    bool // 是否启用 .5 半分大小球互补套利（TOTAL_HALF_YES_NO）
+	EnableCrossMarket  bool // 是否启用 1X2 三路与 1X2↔±0.5 让分跨盘口套利（§5.1 / §5.3）
+
 	// DynamicSizing 动态份额与多档深度子策略配置（支持模拟盘与实盘）。
 	DynamicSizing dynamicsizing.Config
 }
@@ -178,6 +206,16 @@ func DefaultConfig() Config {
 		MaxConsecutiveHedgeFail: 2,
 		HedgeFailCooldownSec:    120,
 		ReconcileIntervalSec:    20,
+		LiveMaxPolyDelaySec:     0,
+		LiveMinPolyPrice:        0.08,
+		LiveMaxPolyPrice:        0.92,
+		LiveJumpWindowSec:       5,
+		LiveJumpThreshold:       0.03,
+		LiveJumpCooldownSec:     30,
+		LiveEndGuardMinutes:     5,
+		EnableHalfHandicap:      true,
+		EnableHalfTotal:         true,
+		EnableCrossMarket:       true,
 		DynamicSizing:           dynamicsizing.DefaultConfig(),
 	}
 }
@@ -422,6 +460,38 @@ func ApplyConfigRows(base Config, rows []persistententity.ConfigStrategyMarker) 
 			if v := int(row.ConfigValue.IntPart()); v > 0 {
 				cfg.ReconcileIntervalSec = v
 			}
+		case KeyLiveMaxPolyDelaySec:
+			cfg.LiveMaxPolyDelaySec = int(row.ConfigValue.IntPart())
+		case KeyLiveMinPolyPrice:
+			if val >= 0 && val < 0.5 {
+				cfg.LiveMinPolyPrice = val
+			}
+		case KeyLiveMaxPolyPrice:
+			if val > 0.5 && val <= 1.0 {
+				cfg.LiveMaxPolyPrice = val
+			}
+		case KeyLiveJumpWindowSec:
+			if v := int(row.ConfigValue.IntPart()); v >= 0 {
+				cfg.LiveJumpWindowSec = v
+			}
+		case KeyLiveJumpThreshold:
+			if val >= 0 && val < 0.5 {
+				cfg.LiveJumpThreshold = val
+			}
+		case KeyLiveJumpCooldownSec:
+			if v := int(row.ConfigValue.IntPart()); v >= 0 {
+				cfg.LiveJumpCooldownSec = v
+			}
+		case KeyLiveEndGuardMinutes:
+			if v := int(row.ConfigValue.IntPart()); v >= 0 {
+				cfg.LiveEndGuardMinutes = v
+			}
+		case KeyEnableHalfHandicap:
+			cfg.EnableHalfHandicap = row.ConfigValue.GreaterThanOrEqual(half)
+		case KeyEnableHalfTotal:
+			cfg.EnableHalfTotal = row.ConfigValue.GreaterThanOrEqual(half)
+		case KeyEnableCrossMarket:
+			cfg.EnableCrossMarket = row.ConfigValue.GreaterThanOrEqual(half)
 		case KeyDynamicSizingConfig:
 			if strings.EqualFold(strings.TrimSpace(row.ValueType), "JSON") {
 				ds, err := dynamicsizing.ParseConfigJSON(

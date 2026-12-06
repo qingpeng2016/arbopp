@@ -314,7 +314,7 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
 	tp, ta, tq := OrderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{
-		BacktestTaskID: backtestTaskID, StrategyType: strategyType,
+		BacktestTaskID: backtestTaskID, StrategyType: strategyType, StrategyMode: persistententity.StrategyModeWSTaker,
 		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
 		Platform: s.Platform, PlatformMarketOutcomeID: s.MarketID,
 		TokenID:       sideToken(s.Platform, s.YesToken, s.NoToken, buyYes),

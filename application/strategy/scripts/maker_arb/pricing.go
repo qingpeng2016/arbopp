@@ -56,8 +56,11 @@ type DesiredQuote struct {
 	PolyMaxSignPrice      float64 // dynamic_sizing 绑定的第一枪最高签单价
 	BoundWalkWorstAsk     float64 // dynamic_sizing 穿透触及最高档价
 	BoundWorstMakerAmount float64 // dynamic_sizing 精确签单最大可能支出（makerAmount）
-	BucketShares          float64 // dynamic_sizing 落桶份额
-	UsedMultiLevel        bool    // 是否穿透到 Ask2+
+	BucketShares          float64    // dynamic_sizing 落桶份额
+	UsedMultiLevel        bool       // 是否穿透到 Ask2+
+	PostOnlyClamped       bool       // 是否因安全挂价 >= SXBestAsk 而贴卖一钳位
+	PolyMaxSignPrices     []float64  // 多腿对冲时每条 Poly 腿绑定的第一枪最高签单价
+	BoundRoute            HedgeRoute // 绑定的必然事件对冲路径（1 腿或 2 腿 Poly）
 }
 
 // ActiveQuote 当前在 SX 订单簿上（或模拟簿上）维护的挂单。
@@ -71,9 +74,14 @@ type ActiveQuote struct {
 	StakeUSDC             float64
 	InitialStakeUSDC      float64 // 初始下单本金（用于四项守恒状态机）
 	PolyRefAsk            float64
-	PolyMaxSignPrice      float64 // 绑定第一枪最高签单价
+	PolyMaxSignPrice      float64   // 绑定第一枪最高签单价
+	PolyMaxSignPrices     []float64 // 多腿对冲时每条 Poly 腿绑定的第一枪最高签单价
 	BoundWalkWorstAsk     float64
 	BoundWorstMakerAmount float64
+	BucketShares          float64    // dynamic_sizing 落桶份额
+	UsedMultiLevel        bool       // 是否穿透到 Ask2+
+	PostOnlyClamped       bool       // 是否贴卖一钳位
+	BoundRoute            HedgeRoute // 绑定的必然事件对冲路径（决定对冲腿与写入 orders.strategy_type）
 	PlacedAt              time.Time
 	LastRepricedAt        time.Time
 	LastSimPartialAt      time.Time // 仅模拟盘使用：部分成交防抖时间，避免同一盘口快照反复切单

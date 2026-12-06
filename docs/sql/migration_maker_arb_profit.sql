@@ -2,7 +2,8 @@
 CREATE TABLE IF NOT EXISTS `maker_arb_profit` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'orders.arb_opp_no',
-  `strategy_type` varchar(32) NOT NULL DEFAULT 'maker_arb',
+  `strategy_mode` varchar(32) NOT NULL DEFAULT 'MAKER_ARB' COMMENT '执行模式：MAKER_ARB|WS_TAKER',
+  `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO' COMMENT '必然事件套利策略常量',
   `map_key` varchar(192) NOT NULL DEFAULT '',
   `is_sim` tinyint(1) NOT NULL DEFAULT 0,
   `node` varchar(16) NOT NULL DEFAULT '',

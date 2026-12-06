@@ -44,6 +44,12 @@ type QuotePair struct {
 	PolyDelaySec    int // 0=无滚球延迟（如NBA），1=1秒，3=3秒
 	MarketName      string
 	OutcomeName     string
+
+	// StrategyType 主套利策略常量（BINARY_YES_NO / HANDICAP_HALF_YES_NO / TOTAL_HALF_YES_NO / ONE_X2_VS_HALF_SPREAD_2LEG 等）。
+	StrategyType string
+	// YesHedgeRoutes / NoHedgeRoutes 绑定到 SX BuyYes / BuyNo 的全部可选必然事件对冲路径（含 2 腿及 3 腿合成路径）。
+	YesHedgeRoutes []HedgeRoute
+	NoHedgeRoutes  []HedgeRoute
 }
 
 // IsLive 判断给定时刻该比赛是否已进入滚球阶段。
@@ -698,8 +704,11 @@ func BuildQuotePairs(
 			PolyDelaySec:    delaySec,
 			MarketName:      derefStr(b.poly.MarketName),
 			OutcomeName:     derefStr(b.poly.OutcomeName),
+			StrategyType:    persistententity.StrategyTypeBinaryYesNo,
 		})
 	}
+	// 追加 .5 半分让分、.5 半分大小球、1X2 三路合成（§5.1）与 1X2↔±0.5 让分跨盘口套利（§5.3 + 对偶）
+	pairs = enrichAndAppendDeterministicArbPairs(pairs, selected, fixtures, outcomes, cfg)
 	sort.Slice(pairs, func(i, j int) bool {
 		if pairs[i].Volume != pairs[j].Volume {
 			return pairs[i].Volume > pairs[j].Volume
@@ -777,6 +786,13 @@ func LoadQuotePairsFromDB(
 	}
 	const chunkSize = 200
 	var allOutcomes []persistententity.MarketOutcome
+	outcomeTypes := []string{"moneyline"}
+	if cfg.EnableHalfHandicap || cfg.EnableCrossMarket {
+		outcomeTypes = append(outcomeTypes, "handicap")
+	}
+	if cfg.EnableHalfTotal {
+		outcomeTypes = append(outcomeTypes, "total")
+	}
 	for i := 0; i < len(rowIDs); i += chunkSize {
 		end := i + chunkSize
 		if end > len(rowIDs) {
@@ -784,7 +800,7 @@ func LoadQuotePairsFromDB(
 		}
 		_, list, err := outcomeRepo.List(ctx, nil, map[string]interface{}{
 			"market_row_id IN ?": rowIDs[i:end],
-			"outcome_type = ?":   "moneyline",
+			"outcome_type IN ?":  outcomeTypes,
 		}, "id asc", "")
 		if err != nil {
 			return nil, err

@@ -13,6 +13,7 @@ import (
 // ProfitInput 一笔套利落利润表所需的成交与当时盘口。
 type ProfitInput struct {
 	ArbOppNo       string
+	StrategyType   string
 	MapKey         string
 	IsSim          bool
 	Node           string
@@ -23,6 +24,7 @@ type ProfitInput struct {
 	PolyShares     float64
 	PolyPrice      float64
 	PolyFee        float64
+	PolyLegShares  []float64 // 3 腿套利时为两条 Poly 腿各自成交份额；为空时按单腿 PolyShares 计算
 	FullyHedged    bool
 	Partial        bool
 	Failed         bool
@@ -59,40 +61,97 @@ type Settlement struct {
 	HoldSeconds int64
 }
 
-// ComputeSettlement 用双边实际成交算最差、最好和平均利润。
+// ComputeSettlement 用双边实际成交算最差、最好和平均利润（2 腿互补套利便捷入口）。
 // 一边赢时兑付该边的份额，另一边兑付 0。成本是两边成交额加手续费。
 // 年化 = 利润 / 成本 / 持有时间 × 365 天。没有结束时间、或持有不足 1 分钟时不算年化。
 func ComputeSettlement(sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee float64, filled, settle time.Time) Settlement {
+	return ComputeSettlementMulti(
+		persistententity.StrategyTypeBinaryYesNo,
+		sxShares, []float64{polyShares},
+		sxNotional, polyNotional, sxFee, polyFee, filled, settle,
+	)
+}
+
+// ComputeSettlementMulti 支持 2 腿（赔付 1x）与 3 腿（YES 三路赔付 1x，NO 三路赔付 2x）的精确赛果结算。
+func ComputeSettlementMulti(strategyType string, sxShares float64, polyLegShares []float64, sxNotional, polyNotional, sxFee, polyFee float64, filled, settle time.Time) Settlement {
 	sxShares = nonNeg(sxShares)
-	polyShares = nonNeg(polyShares)
 	sxNotional = nonNeg(sxNotional)
 	polyNotional = nonNeg(polyNotional)
 	sxFee = nonNeg(sxFee)
 	polyFee = nonNeg(polyFee)
 	fee := sxFee + polyFee
 	cost := sxNotional + polyNotional + fee
-	sxWin := sxShares - cost
-	polyWin := polyShares - cost
-	minP, maxP := sxWin, polyWin
-	if polyWin < sxWin {
-		minP, maxP = polyWin, sxWin
-	}
-	matched := sxShares
-	if polyShares < matched {
-		matched = polyShares
-	}
+
+	payoutMult := persistententity.StrategyPayoutMultiplier(strategyType)
+	var outcomes []float64
+	var polySummary float64
+	var matched float64
 	status := "FAILED"
-	if sxShares > 1e-8 && polyShares > 1e-8 {
-		if polyShares+1e-9 >= sxShares*0.99 {
-			status = "FULL"
+
+	if len(polyLegShares) >= 2 {
+		p0 := nonNeg(polyLegShares[0])
+		p1 := nonNeg(polyLegShares[1])
+		polySummary = math.Min(p0, p1)
+		matched = math.Min(sxShares, polySummary)
+		if payoutMult >= 1.5 {
+			// 三路 NO：任意赛果必有且仅有两条腿赔付 1
+			outcomes = []float64{
+				sxShares + p0 - cost,
+				sxShares + p1 - cost,
+				p0 + p1 - cost,
+			}
 		} else {
-			status = "PARTIAL"
+			// 三路 YES：任意赛果必有且仅有一条腿赔付 1
+			outcomes = []float64{
+				sxShares - cost,
+				p0 - cost,
+				p1 - cost,
+			}
+		}
+		if sxShares > 1e-8 && (p0 > 1e-8 || p1 > 1e-8) {
+			if p0+1e-9 >= sxShares*0.99 && p1+1e-9 >= sxShares*0.99 {
+				status = "FULL"
+			} else {
+				status = "PARTIAL"
+			}
+		}
+	} else {
+		p0 := 0.0
+		if len(polyLegShares) == 1 {
+			p0 = nonNeg(polyLegShares[0])
+		}
+		polySummary = p0
+		matched = math.Min(sxShares, p0)
+		outcomes = []float64{
+			sxShares - cost,
+			p0 - cost,
+		}
+		if sxShares > 1e-8 && p0 > 1e-8 {
+			if p0+1e-9 >= sxShares*0.99 {
+				status = "FULL"
+			} else {
+				status = "PARTIAL"
+			}
 		}
 	}
+
+	minP, maxP := outcomes[0], outcomes[0]
+	sumP := 0.0
+	for _, v := range outcomes {
+		if v < minP {
+			minP = v
+		}
+		if v > maxP {
+			maxP = v
+		}
+		sumP += v
+	}
+	avgP := sumP / float64(len(outcomes))
+
 	out := Settlement{
-		Status: status, SXShares: sxShares, PolyShares: polyShares,
-		Matched: matched, Cost: cost, Fee: fee, Payout: matched,
-		Profit: minP, MinProfit: minP, MaxProfit: maxP, AvgProfit: (sxWin + polyWin) / 2,
+		Status: status, SXShares: sxShares, PolyShares: polySummary,
+		Matched: matched, Cost: cost, Fee: fee, Payout: matched * payoutMult,
+		Profit: minP, MinProfit: minP, MaxProfit: maxP, AvgProfit: avgP,
 	}
 	if !filled.IsZero() && !settle.IsZero() && settle.After(filled) && cost > 1e-9 {
 		hold := settle.Sub(filled)
@@ -139,7 +198,12 @@ func BuildMakerArbProfit(in ProfitInput) *persistententity.MakerArbProfit {
 	if filledAt.IsZero() {
 		filledAt = time.Now().UTC()
 	}
-	st := ComputeSettlement(in.SXShares, in.PolyShares, in.SXStake, polyNotional, in.SXFee, in.PolyFee, filledAt, in.SettleAt)
+	stratType := persistententity.NormalizeMakerArbStrategyType(in.StrategyType)
+	polyLegs := in.PolyLegShares
+	if len(polyLegs) == 0 {
+		polyLegs = []float64{in.PolyShares}
+	}
+	st := ComputeSettlementMulti(stratType, in.SXShares, polyLegs, in.SXStake, polyNotional, in.SXFee, in.PolyFee, filledAt, in.SettleAt)
 	matched := st.Matched
 	profit := st.Profit
 	status := st.Status
@@ -218,7 +282,8 @@ func BuildMakerArbProfit(in ProfitInput) *persistententity.MakerArbProfit {
 	}
 	row := &persistententity.MakerArbProfit{
 		ArbOppNo:          in.ArbOppNo,
-		StrategyType:      TaskName,
+		StrategyMode:      persistententity.StrategyModeMakerArb,
+		StrategyType:      stratType,
 		MapKey:            in.MapKey,
 		IsSim:             isSim,
 		Node:              in.Node,
@@ -238,8 +303,9 @@ func BuildMakerArbProfit(in ProfitInput) *persistententity.MakerArbProfit {
 
 // RebuildProfitFromOrders 用 orders 里回查后的真实成交覆盖结算字段，保留原盘口快照里的深度。
 func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders []*persistententity.ArbBinaryOrder, settle time.Time) *persistententity.MakerArbProfit {
-	var sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee float64
-	var opp, mapKey, node, errMsg string
+	var sxShares, polySharesSum, sxNotional, polyNotional, sxFee, polyFee float64
+	var polyLegShares []float64
+	var opp, mapKey, node, errMsg, stratType string
 	isSim := 0
 	var filled time.Time
 	for _, o := range orders {
@@ -248,6 +314,9 @@ func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders [
 		}
 		if opp == "" {
 			opp = strings.TrimSpace(o.ArbOppNo)
+		}
+		if stratType == "" {
+			stratType = persistententity.NormalizeMakerArbStrategyType(o.StrategyType)
 		}
 		if mapKey == "" {
 			mapKey = o.MapKey
@@ -271,7 +340,8 @@ func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders [
 			sxNotional += amt
 			sxFee += fee
 		case "POLYMARKET":
-			polyShares += fill
+			polyLegShares = append(polyLegShares, fill)
+			polySharesSum += fill
 			polyNotional += amt
 			polyFee += fee
 			if fill <= 1e-8 && strings.TrimSpace(o.ErrMsg) != "" {
@@ -282,11 +352,20 @@ func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders [
 			filled = o.SentAt.UTC()
 		}
 	}
-	row := &persistententity.MakerArbProfit{StrategyType: TaskName, ArbOppNo: opp, MapKey: mapKey, Node: node, IsSim: isSim}
+	if stratType == "" {
+		stratType = persistententity.StrategyTypeBinaryYesNo
+	}
+	row := &persistententity.MakerArbProfit{
+		StrategyMode: persistententity.StrategyModeMakerArb,
+		StrategyType: stratType,
+		ArbOppNo:     opp, MapKey: mapKey, Node: node, IsSim: isSim,
+	}
 	if existing != nil {
 		cp := *existing
 		row = &cp
 		row.ArbOppNo = opp
+		row.StrategyMode = persistententity.StrategyModeMakerArb
+		row.StrategyType = stratType
 		if mapKey != "" {
 			row.MapKey = mapKey
 		}
@@ -309,10 +388,15 @@ func RebuildProfitFromOrders(existing *persistententity.MakerArbProfit, orders [
 		sxPx = sxNotional / sxShares
 	}
 	polyPx := 0.0
-	if polyShares > 0 && polyNotional > 0 {
-		polyPx = polyNotional / polyShares
+	if len(polyLegShares) >= 2 {
+		minPoly := math.Min(polyLegShares[0], polyLegShares[1])
+		if minPoly > 0 && polyNotional > 0 {
+			polyPx = polyNotional / minPoly
+		}
+	} else if polySharesSum > 0 && polyNotional > 0 {
+		polyPx = polyNotional / polySharesSum
 	}
-	st := ComputeSettlement(sxShares, polyShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
+	st := ComputeSettlementMulti(stratType, sxShares, polyLegShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
 	if st.Status != "FULL" && errMsg != "" {
 		row.ErrMsg = errMsg
 	}

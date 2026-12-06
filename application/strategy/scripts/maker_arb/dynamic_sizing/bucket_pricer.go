@@ -121,9 +121,15 @@ func ComputeFreeCash(walletUSDC, reservedUSDC, safetyRatio float64) float64 {
 
 // ComputeHardCapShares 计算六重硬风控上限（不含盘口深度）。
 func ComputeHardCapShares(snap BookSnapshot, in HardCapInput, cfg Config) float64 {
+	capShares, _ := ComputeHardCapSharesWithReason(snap, in, cfg)
+	return capShares
+}
+
+// ComputeHardCapSharesWithReason 计算六重硬风控上限，并返回最紧约束原因（供诊断统计与日志定位）。
+func ComputeHardCapSharesWithReason(snap BookSnapshot, in HardCapInput, cfg Config) (float64, string) {
 	asks := snap.EffectiveAsks(cfg.WalkLevels())
 	if len(asks) == 0 {
-		return 0
+		return 0, "poly_ask_empty"
 	}
 	stage := cfg.Stage(in.IsLive)
 	refPolyAsk := asks[0].Price
@@ -137,7 +143,13 @@ func ComputeHardCapShares(snap BookSnapshot, in HardCapInput, cfg Config) float6
 		cfg.SxOddsStep,
 	)
 	if !ok || !(sxPrice > 0 && sxPrice < 1) {
-		return 0
+		return 0, "no_positive_margin"
+	}
+	if in.SXBestAsk > 0 && in.SXBestAsk < 1 && sxPrice >= in.SXBestAsk-1e-12 {
+		sxPrice = ClampBelowAsk(in.SXBestAsk, cfg.SxOddsStep)
+		if sxPrice < minValidSXQuotePrice {
+			return 0, "post_only_would_cross"
+		}
 	}
 	sxUnitNet := sxPrice
 	if cfg.SxMakerFeeRate > 0 && cfg.SxMakerFeeRate < 0.5 {
@@ -145,33 +157,39 @@ func ComputeHardCapShares(snap BookSnapshot, in HardCapInput, cfg Config) float6
 	}
 	unitCombined := sxUnitNet + polyEff
 	if unitCombined <= 0 {
-		return 0
+		return 0, "no_positive_margin"
 	}
 
 	capShares := stage.MaxQuoteShares
+	reason := "stage_cap_low"
 	if bySXStake := stage.MaxSXStakeUSDC / sxPrice; bySXStake < capShares {
 		capShares = bySXStake
+		reason = "stage_sx_stake_cap"
 	}
 	if byPolyHedge := stage.MaxPolyHedgeUSD / refPolySign; byPolyHedge < capShares {
 		capShares = byPolyHedge
+		reason = "stage_poly_hedge_cap"
 	}
 	if in.RemainingBudgetUSDC < math.MaxFloat64/2 {
 		if byBudget := math.Max(0, in.RemainingBudgetUSDC) / unitCombined; byBudget < capShares {
 			capShares = byBudget
+			reason = "budget_low"
 		}
 	}
 	sxFree := ComputeFreeCash(in.SXWalletUSDC, in.SXReservedUSDC, cfg.SafetyRatio())
 	if bySXCash := sxFree / sxPrice; bySXCash < capShares {
 		capShares = bySXCash
+		reason = "sx_cash_low"
 	}
 	polyFree := ComputeFreeCash(in.PolyWalletUSDC, in.PolyReservedUSDC, cfg.SafetyRatio())
 	if byPolyCash := polyFree / refPolySign; byPolyCash < capShares {
 		capShares = byPolyCash
+		reason = "poly_cash_low"
 	}
 	if capShares < 0 || math.IsNaN(capShares) {
-		return 0
+		return 0, reason
 	}
-	return capShares
+	return capShares, reason
 }
 
 // BoundBucketQuote 单个候选桶经过多档遍历、签名截断复算与风控校验后的绑定输出四元组。
@@ -190,6 +208,7 @@ type BoundBucketQuote struct {
 	CoveredDepthUSDC   float64
 	WorstUnitProfit    float64 // 最坏情形每份保底净利（$/share）
 	UsedMultiLevel     bool
+	PostOnlyClamped    bool // 是否因安全挂价 >= SXBestAsk 而主动贴卖一下移 1 tick 钳位
 }
 
 // EvaluateBucketQuote 对单个候选桶执行多档深度穿透 + 签名级最坏费用/利润复算。
@@ -260,6 +279,17 @@ func EvaluateBucketQuote(snap BookSnapshot, bucketShares float64, in HardCapInpu
 		step = 0.0025
 	}
 
+	// PostOnly 贴卖一下移 1 tick 钳位：当安全挂价 >= SX 对手卖一时，主动压到严格低于 SXBestAsk 的最高合法档位。
+	// 这样既避免 PostOnly 撞盘拒单，又把挂单贴在买一最前排且锁定比目标更高的利润率。
+	clampedPostOnly := false
+	if in.SXBestAsk > 0 && in.SXBestAsk < 1 && sxPrice >= in.SXBestAsk-1e-12 {
+		sxPrice = ClampBelowAsk(in.SXBestAsk, step)
+		clampedPostOnly = true
+		if sxPrice < minValidSXQuotePrice {
+			return BoundBucketQuote{BucketShares: bucketShares, PolyRefAsk: ask1, PolyMaxSignPrice: polyMaxSignPrice, Reason: "post_only_would_cross"}
+		}
+	}
+
 	for iter := 0; iter < 6; iter++ {
 		if sxPrice < minValidSXQuotePrice {
 			return BoundBucketQuote{BucketShares: bucketShares, PolyRefAsk: ask1, PolyMaxSignPrice: polyMaxSignPrice, Reason: "no_positive_margin"}
@@ -324,6 +354,7 @@ func EvaluateBucketQuote(snap BookSnapshot, bucketShares float64, in HardCapInpu
 				CoveredDepthUSDC:   covNotional,
 				WorstUnitProfit:    worstUnitProfit,
 				UsedMultiLevel:     usedMultiLevel,
+				PostOnlyClamped:    clampedPostOnly,
 			}
 		}
 		// 若因固定预算在低价成交费用略增或整数份微超买导致未达 targetMargin，下调 1 tick 重试。
@@ -350,9 +381,12 @@ func SelectDesiredQuote(snap BookSnapshot, in HardCapInput, cfg Config) (BoundBu
 		return BoundBucketQuote{Reason: "poly_spread_wide"}, 0
 	}
 
-	hardCap := ComputeHardCapShares(snap, in, cfg)
+	hardCap, capReason := ComputeHardCapSharesWithReason(snap, in, cfg)
 	if hardCap < cfg.MinQuoteShares-1e-9 || hardCap <= 0 {
-		return BoundBucketQuote{Reason: "below_min_quote_shares"}, hardCap
+		if capReason == "" {
+			capReason = "below_min_quote_shares"
+		}
+		return BoundBucketQuote{Reason: capReason}, hardCap
 	}
 
 	bucketsDesc := cfg.SortedBucketsDesc()

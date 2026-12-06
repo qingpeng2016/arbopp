@@ -453,3 +453,85 @@ func TestPhase1_MultiLevelAndHysteresis(t *testing.T) {
 		t.Fatalf("live 60 shares at 110 depth (1.83x < 2x) with valid 25-share bucket must Urgent Replace; got %+v", d)
 	}
 }
+
+func TestPostOnlyClampingAndBottleneckReasons(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.PreMaxQuoteShares = 60
+	cfg.PreMaxSXStakeUSDC = 60
+	cfg.PreMaxPolyHedgeUSDC = 60
+	cfg.PreTargetMargin = 0.03
+	cfg.SxOddsStep = 0.0025
+
+	// 1. ClampBelowAsk 边界校验
+	if got := ClampBelowAsk(0.6800, 0.0025); math.Abs(got-0.6775) > 1e-9 {
+		t.Fatalf("exact grid 0.6800 should clamp to 0.6775, got %.6f", got)
+	}
+	if got := ClampBelowAsk(0.6810, 0.0025); math.Abs(got-0.6800) > 1e-9 {
+		t.Fatalf("off-grid 0.6810 should clamp to 0.6800, got %.6f", got)
+	}
+	if got := ClampBelowAsk(0.6930, 0.0025); math.Abs(got-0.6925) > 1e-9 {
+		t.Fatalf("off-grid 0.6930 should clamp to 0.6925, got %.6f", got)
+	}
+
+	// 2. PolyAsk=0.25 -> 未钳位安全价约 0.70；SXBestAsk=0.68 -> 贴卖一钳位到 0.6775（不再拒挂）且毛利更高
+	snap := BookSnapshot{
+		TokenID:   "tok-25",
+		BestBid:   0.24,
+		BestAsk:   0.25,
+		BestAskSz: 500,
+		Asks:      []PriceLevel{{Price: 0.25, Size: 500}},
+		UpdatedAt: now,
+	}
+	in := HardCapInput{
+		IsLive:              false,
+		RemainingBudgetUSDC: 500,
+		SXWalletUSDC:        500,
+		PolyWalletUSDC:      500,
+		SXBestAsk:           0.68,
+	}
+	q, _ := SelectDesiredQuote(snap, in, cfg)
+	if !q.Valid || !q.PostOnlyClamped {
+		t.Fatalf("expected valid PostOnlyClamped quote, got %+v", q)
+	}
+	if math.Abs(q.SXPrice-0.6775) > 1e-9 {
+		t.Fatalf("expected clamped SXPrice=0.6775, got %.6f", q.SXPrice)
+	}
+	if q.WorstUnitProfit <= cfg.PreTargetMargin {
+		t.Fatalf("clamped lower bid must yield strictly higher worst profit than target: %.6f vs %.6f", q.WorstUnitProfit, cfg.PreTargetMargin)
+	}
+
+	// 3. 活跃挂单价 >= SXBestAsk 且有合法钳位新单 -> Urgent Replace (active_post_only_reprice)
+	active := &ActiveQuoteView{Price: 0.685, Shares: q.SXShares, StakeUSDC: q.SXStakeUSDC, PolyMaxSignPrice: q.PolyMaxSignPrice, PlacedAt: now.Add(-time.Minute)}
+	dRep := DecideQuoteAction(active, q, snap, in, true, "", now, cfg)
+	if dRep.Action != ActionReplace || !dRep.Urgent || dRep.Reason != "active_post_only_reprice" {
+		t.Fatalf("expected urgent active_post_only_reprice, got %+v", dRep)
+	}
+
+	// 4. SXBestAsk=0.02 无法继续下移 -> 拒挂 post_only_would_cross，已有挂单 Urgent Cancel
+	inLow := in
+	inLow.SXBestAsk = 0.02
+	qLow, _ := SelectDesiredQuote(snap, inLow, cfg)
+	if qLow.Valid || qLow.Reason != "post_only_would_cross" {
+		t.Fatalf("expected post_only_would_cross at SXBestAsk=0.02, got %+v", qLow)
+	}
+	dCan := DecideQuoteAction(active, qLow, snap, inLow, true, "", now, cfg)
+	if dCan.Action != ActionCancel || !dCan.Urgent || dCan.Reason != "active_post_only_would_cross" {
+		t.Fatalf("expected urgent cancel when cannot clamp below 0.02, got %+v", dCan)
+	}
+
+	// 5. 资金耗尽时返回明确瓶颈原因 sx_cash_low / poly_cash_low
+	inNoSX := in
+	inNoSX.SXReservedUSDC = 500 * 0.85
+	qNoSX, _ := SelectDesiredQuote(snap, inNoSX, cfg)
+	if qNoSX.Valid || qNoSX.Reason != "sx_cash_low" {
+		t.Fatalf("expected sx_cash_low when SX cash exhausted, got %+v", qNoSX)
+	}
+	inNoPoly := in
+	inNoPoly.PolyReservedUSDC = 500 * 0.85
+	qNoPoly, _ := SelectDesiredQuote(snap, inNoPoly, cfg)
+	if qNoPoly.Valid || qNoPoly.Reason != "poly_cash_low" {
+		t.Fatalf("expected poly_cash_low when Poly cash exhausted, got %+v", qNoPoly)
+	}
+}

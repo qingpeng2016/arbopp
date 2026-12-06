@@ -93,6 +93,8 @@ func (h *Hedger) hedgeFillDynamic(
 	now time.Time,
 ) HedgeOutcome {
 	dsCfg := cfg.EffectiveDynamicSizing()
+	feeCoef := h.effectivePolyFeeCoef(hedgeToken, cfg.PolyTakerFeeCoef, now)
+	dsCfg.PolyTakerFeeCoef = feeCoef
 	tr := h.ensureDynamicTracker()
 
 	accountKey := "sim"
@@ -215,14 +217,14 @@ func (h *Hedger) hedgeFillDynamic(
 		orderIDs = append(orderIDs, oid1)
 		f1, notional1, fee1 := 0.0, 0.0, 0.0
 		if ok1 && len(asks1) > 0 {
-			f1, notional1, fee1 = simWalkBuyAsks(asks1, plan1.TargetLimitPrice, plan1.SignedPoly.RequestShares, cfg.PolyTakerFeeCoef, dsCfg.WalkLevels())
+			f1, notional1, fee1 = simWalkBuyAsks(asks1, plan1.TargetLimitPrice, plan1.SignedPoly.RequestShares, feeCoef, dsCfg.WalkLevels())
 			if f1 <= 0 {
 				hedgeErr = fmt.Errorf("sim_fak1_slipped_ask_%.4f_gt_limit_%.4f", asks1[0].Price, plan1.TargetLimitPrice)
 			}
 		} else {
 			f1 = plan1.SignedPoly.RequestShares
 			notional1 = f1 * baseAsk
-			fee1 = f1 * PolyTakerFeePerShare(baseAsk, cfg.PolyTakerFeeCoef)
+			fee1 = f1 * PolyTakerFeePerShare(baseAsk, feeCoef)
 		}
 		avg1 := 0.0
 		if f1 > 0 {
@@ -250,7 +252,7 @@ func (h *Hedger) hedgeFillDynamic(
 			}
 			fee1 := 0.0
 			if f1 > 0 {
-				fee1 = f1 * PolyTakerFeePerShare(px1, cfg.PolyTakerFeeCoef)
+				fee1 = f1 * PolyTakerFeePerShare(px1, feeCoef)
 				totalPolyFilled += f1
 				polyWeightedNotional += f1 * px1
 				totalPolyFee += fee1
@@ -306,7 +308,7 @@ func (h *Hedger) hedgeFillDynamic(
 
 			// 独立止损上限检验：计入 Poly 吃单费，确保二枪最坏亏损不超过 SecondLegMaxLossUSDC 且满足 $1 门槛。
 			sxRefCost := defAfter1.DispatchableDeficitShares * fill.AvgPrice
-			estFee2 := dynamicsizing.PolyWorstFixedBudgetFee(signed2.MakerAmountUSDC, retryAsk, cfg.PolyTakerFeeCoef)
+			estFee2 := dynamicsizing.PolyWorstFixedBudgetFee(signed2.MakerAmountUSDC, retryAsk, feeCoef)
 			estLoss2 := (sxRefCost + signed2.MakerAmountUSDC + estFee2) - defAfter1.DispatchableDeficitShares
 
 			// 若二枪价格高于原绑定预留，增量超出部分须从 15% 应急缓冲申请
@@ -341,7 +343,7 @@ func (h *Hedger) hedgeFillDynamic(
 					if simMode {
 						oid2 := "sim_poly_2_" + strconv.FormatInt(now.UnixNano(), 36)
 						orderIDs = append(orderIDs, oid2)
-						f2, notional2, fee2 := simWalkBuyAsks(asks2, intent2.LimitPrice, intent2.RequestedShares, cfg.PolyTakerFeeCoef, dsCfg.WalkLevels())
+						f2, notional2, fee2 := simWalkBuyAsks(asks2, intent2.LimitPrice, intent2.RequestedShares, feeCoef, dsCfg.WalkLevels())
 						avg2 := 0.0
 						if f2 > 0 {
 							avg2 = notional2 / f2
@@ -367,7 +369,7 @@ func (h *Hedger) hedgeFillDynamic(
 						}
 						fee2 := 0.0
 						if f2 > 0 {
-							fee2 = f2 * PolyTakerFeePerShare(px2, cfg.PolyTakerFeeCoef)
+							fee2 = f2 * PolyTakerFeePerShare(px2, feeCoef)
 							totalPolyFilled += f2
 							polyWeightedNotional += f2 * px2
 							totalPolyFee += fee2

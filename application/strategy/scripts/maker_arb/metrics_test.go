@@ -62,6 +62,7 @@ func TestMetricsRecorderAggregationInEngine(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.SimOrdersEnabled = false
+	cfg.LiveJumpThreshold = 0.10 // 本用例测危险方向改价指标汇总
 	sx := &mockSXClient{}
 	eng := NewEngine(sx, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
 	eng.SetMetrics(m)

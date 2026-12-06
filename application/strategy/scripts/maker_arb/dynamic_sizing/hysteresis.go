@@ -89,6 +89,9 @@ func DecideQuoteAction(
 		return Decision{Action: ActionCancel, Urgent: true, Reason: basicReason}
 	}
 	if holdHardCapInput.SXBestAsk > 0 && holdHardCapInput.SXBestAsk < 1 && active.Price >= holdHardCapInput.SXBestAsk-1e-12 {
+		if desired.Valid {
+			return Decision{Action: ActionReplace, Urgent: true, Reason: "active_post_only_reprice"}
+		}
 		return Decision{Action: ActionCancel, Urgent: true, Reason: "active_post_only_would_cross"}
 	}
 

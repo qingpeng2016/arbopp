@@ -54,10 +54,14 @@ type Runner struct {
 	lastPairHashes  map[string]struct{} // 上一轮监控配对（用于场次增减 Lark）
 	lastPairsN      int
 	lastMapKeysN    int
+	lastPairDist    string
+	lastMultiLegN   int
 	lastSimMode     bool
 	calibratedFee   float64
 	feeCalibrated   bool
 	startupReady    atomic.Bool
+	feeRefreshing   atomic.Bool
+	feeCache        *PolyFeeCache
 	journal         *quoteJournal
 
 	// WS 旁路健康：热路径只 atomic.Store；Lark 在独立协程/定时器发出，不进下单热路径。
@@ -85,8 +89,10 @@ func NewRunner(d RunnerDeps) *Runner {
 	metrics := StartMetricsRecorder(2048)
 	wsPusher := StartAsyncWSBookPusher(d.WSBookQueue, 1024, defaultWSBookMinInterval)
 	hedger := NewHedger(NewRealPolyHedgeClient(d.PolyRepo), asyncRec)
+	feeCache := NewPolyFeeCache()
 	journal := newQuoteJournal(defaultQuoteJournalPath())
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
+	engine.SetFeeCache(feeCache)
 	engine.SetQuoteJournal(journal)
 	if hPath := strings.TrimSpace(os.Getenv("MAKER_ARB_HEDGE_STATE")); hPath != "" {
 		if tr, err := dynamicsizing.NewHedgeTracker(hPath); err == nil {
@@ -117,6 +123,7 @@ func NewRunner(d RunnerDeps) *Runner {
 		pairByPolyToken: make(map[string]QuotePair),
 		pairBySXHash:    make(map[string]QuotePair),
 		lastPairHashes:  make(map[string]struct{}),
+		feeCache:        feeCache,
 		journal:         journal,
 	}
 }
@@ -282,6 +289,7 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 		r.startupReady.Store(true)
 	}
 	r.ensurePolyStreams(ctx, pairs)
+	r.refreshPolyFeeRatesAsync(ctx, pairs, creds)
 	r.ensureSXPrivateStream(ctx, cfg, creds)
 	r.ensureSXSimPublicStream(ctx, cfg, pairs)
 	r.notifyPairWatchSummary(ctx, pairs, cfg.SimOrdersEnabled)
@@ -332,13 +340,26 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 	}
 
 	stat := r.engine.Stat()
+	diag := r.engine.DiagnosticSnapshot(time.Now().UTC())
+	feeCached, feeZero := r.feeCache.Stats(time.Now().UTC())
 	ms := r.metrics.Snapshot()
 	fields := []zap.Field{
 		zap.Bool("enabled", cfg.Enabled),
 		zap.Bool("sim", cfg.SimOrdersEnabled),
 		zap.Bool("dyn_enabled", cfg.DynamicSizing.Enabled),
 		zap.Int("pairs", len(pairs)),
+		zap.Int("live_pairs", diag.LivePairs),
 		zap.Int("active_quotes", stat.ActiveQuotes),
+		zap.Int("active_pre", diag.ActivePre),
+		zap.Int("active_live", diag.ActiveLive),
+		zap.Int("clamped_quotes", diag.ClampedQuotes),
+		zap.Int("multi_lvl_quotes", diag.MultiLevelQuotes),
+		zap.Float64("min_sx_ask_gap", diag.MinSXAskGap),
+		zap.String("bucket_dist", diag.BucketDist),
+		zap.String("strat_dist", diag.StrategyDist),
+		zap.Int("fee_cached", feeCached),
+		zap.Int("fee_zero", feeZero),
+		zap.String("unquoted_reasons", diag.UnquotedReasons),
 		zap.Int64("real_orders", stat.RealOrderCount),
 		zap.Int64("sim_orders", stat.SimOrderCount),
 		zap.Float64("total_exposure", stat.TotalExposureUSDC),
@@ -373,14 +394,36 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 	return cfg
 }
 
+func (r *Runner) refreshPolyFeeRatesAsync(ctx context.Context, pairs []QuotePair, creds AccountCreds) {
+	if r == nil || r.feeCache == nil || len(pairs) == 0 {
+		return
+	}
+	if !r.feeRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	tokens := make([]string, 0, len(pairs)*2)
+	for _, p := range pairs {
+		tokens = append(tokens, p.AllPolyTokens()...)
+	}
+	go func() {
+		defer r.feeRefreshing.Store(false)
+		fetched, errs := r.feeCache.RefreshTokens(ctx, tokens, r.polyRepo, creds.Poly, creds.PolyOK)
+		if fetched > 0 || errs > 0 {
+			cached, zero := r.feeCache.Stats(time.Now().UTC())
+			logger.InfoZ(ctx, "maker_arb-poly-fee-cache-refreshed",
+				zap.Int("fetched", fetched),
+				zap.Int("errs", errs),
+				zap.Int("cached", cached),
+				zap.Int("zero_fee_tokens", zero))
+		}
+	}()
+}
+
 func (r *Runner) ensurePolyStreams(ctx context.Context, pairs []QuotePair) {
 	tokenSet := make(map[string]struct{}, len(pairs)*2)
 	for _, p := range pairs {
-		if p.PolyYesTokenID != "" {
-			tokenSet[p.PolyYesTokenID] = struct{}{}
-		}
-		if p.PolyNoTokenID != "" {
-			tokenSet[p.PolyNoTokenID] = struct{}{}
+		for _, tok := range p.AllPolyTokens() {
+			tokenSet[tok] = struct{}{}
 		}
 	}
 	tokens := make([]string, 0, len(tokenSet))
@@ -555,11 +598,8 @@ func (r *Runner) updatePairIndexes(pairs []QuotePair) {
 	byPoly := make(map[string]QuotePair, len(pairs)*2)
 	bySX := make(map[string]QuotePair, len(pairs))
 	for _, p := range pairs {
-		if p.PolyYesTokenID != "" {
-			byPoly[p.PolyYesTokenID] = p
-		}
-		if p.PolyNoTokenID != "" {
-			byPoly[p.PolyNoTokenID] = p
+		for _, tok := range p.AllPolyTokens() {
+			byPoly[tok] = p
 		}
 		if p.SXMarketHash != "" {
 			bySX[p.SXMarketHash] = p
@@ -777,16 +817,20 @@ func (r *Runner) ensureSXSimPublicStream(ctx context.Context, cfg Config, pairs 
 // notifyPairWatchSummary 对比上一轮配对增减，异步 Lark（与 strategy_entry.notifyWatchSummary 同口径）。
 func (r *Runner) notifyPairWatchSummary(ctx context.Context, pairs []QuotePair, simMode bool) {
 	next := pairHashSet(pairs)
+	mapKeysN := countUniqueMapKeys(pairs)
+	pairDist, multiLegN := summarizePairStrategies(pairs)
 	r.mu.Lock()
 	prev := r.lastPairHashes
 	removed, added := diffPairSets(prev, next)
 	r.lastPairHashes = next
 	r.lastPairsN = len(pairs)
-	r.lastMapKeysN = countUniqueMapKeys(pairs)
+	r.lastMapKeysN = mapKeysN
+	r.lastPairDist = pairDist
+	r.lastMultiLegN = multiLegN
 	r.lastSimMode = simMode
 	running := len(next)
 	r.mu.Unlock()
-	notifyWatchSummaryAsync(ctx, removed, added, running)
+	notifyWatchSummaryAsync(ctx, removed, added, running, mapKeysN, pairDist, multiLegN)
 }
 
 func (r *Runner) wsNotifyHeartbeatLoop(ctx context.Context) {
@@ -804,10 +848,21 @@ func (r *Runner) wsNotifyHeartbeatLoop(ctx context.Context) {
 
 func (r *Runner) notifyWSHeartbeat(ctx context.Context) {
 	now := time.Now().UTC()
+	var diag EngineDiagnostics
+	if r.engine != nil {
+		diag = r.engine.DiagnosticSnapshot(now)
+	}
 	r.mu.Lock()
 	snap := wsHeartbeatSnapshot{
 		Pairs:            r.lastPairsN,
 		MapKeys:          r.lastMapKeysN,
+		PairStratDist:    r.lastPairDist,
+		MultiLegPairs:    r.lastMultiLegN,
+		ActiveQuotes:     diag.ActivePre + diag.ActiveLive,
+		ActivePre:        diag.ActivePre,
+		ActiveLive:       diag.ActiveLive,
+		TotalSlots:       diag.TotalSlots,
+		ActiveStratDist:  diag.StrategyDist,
 		PolyTokens:       countCSVItems(r.polySubSig),
 		PolySubActive:    r.polySubSig != "" && r.polySubCancel != nil,
 		PolyHealthy:      r.polyWSHealth.healthy(now),

@@ -59,6 +59,10 @@ type SXFillEvent struct {
 	ForceLive bool
 	// BoundPolyMaxSignPrice 挂单时绑定的第一枪最高签单价（dynamic_sizing 使用）。
 	BoundPolyMaxSignPrice float64
+	// BoundPolyMaxSignPrices 3 腿合成套利时每条 Poly 腿绑定的最高签单价。
+	BoundPolyMaxSignPrices []float64
+	// BoundRoute 挂单时绑定的必然事件对冲路径（1 腿或 2 腿 Poly；为空时退化为 pair 默认路径）。
+	BoundRoute HedgeRoute
 	// 成交瞬间盘口（仅内存，供利润表理论深度；不来自交易所推送）
 	SnapSXAsk    float64
 	SnapSXAskSz  float64

@@ -3,6 +3,7 @@ package makerarb
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -56,18 +57,25 @@ func (h *wsLinkHealth) healthy(now time.Time) bool {
 }
 
 type wsHeartbeatSnapshot struct {
-	Pairs           int
-	MapKeys         int
-	PolyTokens      int
-	PolySubActive   bool
-	PolyHealthy     bool
-	SXMarkets       int
-	SXPublicActive  bool
-	SXPublicHealthy bool
-	SXPrivateWant   bool
-	SXPrivateActive bool
+	Pairs            int
+	MapKeys          int
+	PairStratDist    string
+	MultiLegPairs    int
+	ActiveQuotes     int
+	ActivePre        int
+	ActiveLive       int
+	TotalSlots       int
+	ActiveStratDist  string
+	PolyTokens       int
+	PolySubActive    bool
+	PolyHealthy      bool
+	SXMarkets        int
+	SXPublicActive   bool
+	SXPublicHealthy  bool
+	SXPrivateWant    bool
+	SXPrivateActive  bool
 	SXPrivateHealthy bool
-	SimMode         bool
+	SimMode          bool
 }
 
 func formatWSRatio(ok, want int) string {
@@ -82,14 +90,16 @@ func formatWSRatio(ok, want int) string {
 }
 
 // notifyWatchSummaryAsync 场次增减摘要；异步发 Lark，绝不阻塞 reconcile / 热路径。
-func notifyWatchSummaryAsync(ctx context.Context, removed, added, running int) {
+func notifyWatchSummaryAsync(ctx context.Context, removed, added, running, mapKeys int, pairDist string, multiLegPairs int) {
 	if removed == 0 && added == 0 {
 		return
 	}
 	fields := []notification.FieldPair{
 		{Key: "关闭配对", Value: strconv.Itoa(removed)},
 		{Key: "新增配对", Value: strconv.Itoa(added)},
-		{Key: "当前在跑", Value: strconv.Itoa(running)},
+		{Key: "当前在跑盘口", Value: strconv.Itoa(running)},
+		{Key: "比赛场次(map_key)", Value: strconv.Itoa(mapKeys)},
+		{Key: "监控盘口分布", Value: formatPairStratDist(pairDist, multiLegPairs)},
 	}
 	go func() {
 		_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "maker_arb 场次监控", fields)
@@ -159,10 +169,22 @@ func buildWSHeartbeatFields(snap wsHeartbeatSnapshot) []notification.FieldPair {
 		totalState = "异常"
 	}
 
+	totalSlots := snap.TotalSlots
+	if totalSlots <= 0 && snap.Pairs > 0 {
+		totalSlots = snap.Pairs * 2
+	}
+	activeStrat := strings.TrimSpace(snap.ActiveStratDist)
+	if activeStrat == "" {
+		activeStrat = "无"
+	}
+
 	return []notification.FieldPair{
 		{Key: "模式", Value: mode},
-		{Key: "应对配对", Value: strconv.Itoa(snap.Pairs)},
-		{Key: "map_key数", Value: strconv.Itoa(snap.MapKeys)},
+		{Key: "应对配对(盘口数)", Value: strconv.Itoa(snap.Pairs)},
+		{Key: "map_key数(比赛数)", Value: strconv.Itoa(snap.MapKeys)},
+		{Key: "监控盘口分布", Value: formatPairStratDist(snap.PairStratDist, snap.MultiLegPairs)},
+		{Key: "在挂单槽位(YES+NO)", Value: fmt.Sprintf("%d/%d (赛前 %d / 滚球 %d)", snap.ActiveQuotes, totalSlots, snap.ActivePre, snap.ActiveLive)},
+		{Key: "执行策略分布", Value: activeStrat},
 		{Key: "场次差异", Value: "无"},
 		{Key: appcommon.PlatformPolymarket + " WS", Value: formatWSRatio(polyOK, polyWant)},
 		{Key: "Poly token订阅", Value: strconv.Itoa(snap.PolyTokens)},
@@ -172,6 +194,55 @@ func buildWSHeartbeatFields(snap wsHeartbeatSnapshot) []notification.FieldPair {
 		{Key: "WS 合计", Value: fmt.Sprintf("%d/%d %s", sumOK, sumWant, totalState)},
 		{Key: "状态", Value: status},
 	}
+}
+
+func formatPairStratDist(dist string, multiLegPairs int) string {
+	dist = strings.TrimSpace(dist)
+	if dist == "" {
+		return "无"
+	}
+	if multiLegPairs > 0 {
+		return fmt.Sprintf("%s (含3腿路径盘口=%d)", dist, multiLegPairs)
+	}
+	return dist
+}
+
+func summarizePairStrategies(pairs []QuotePair) (dist string, multiLegPairs int) {
+	if len(pairs) == 0 {
+		return "", 0
+	}
+	counts := make(map[string]int)
+	for _, p := range pairs {
+		counts[p.EffectiveStrategyType()]++
+		hasMulti := false
+		for _, r := range p.YesHedgeRoutes {
+			if len(r.Legs) >= 2 {
+				hasMulti = true
+				break
+			}
+		}
+		if !hasMulti {
+			for _, r := range p.NoHedgeRoutes {
+				if len(r.Legs) >= 2 {
+					hasMulti = true
+					break
+				}
+			}
+		}
+		if hasMulti {
+			multiLegPairs++
+		}
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+strconv.Itoa(counts[k]))
+	}
+	return strings.Join(parts, ", "), multiLegPairs
 }
 
 func countUniqueMapKeys(pairs []QuotePair) int {

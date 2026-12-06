@@ -39,12 +39,19 @@ func TestDiffPairSetsAndHeartbeatFields(t *testing.T) {
 	}
 
 	fields := buildWSHeartbeatFields(wsHeartbeatSnapshot{
-		Pairs:            2,
+		Pairs:            4,
 		MapKeys:          2,
-		PolyTokens:       4,
+		PairStratDist:    "BINARY_YES_NO=2, HANDICAP_HALF_YES_NO=1, TOTAL_HALF_YES_NO=1",
+		MultiLegPairs:    2,
+		ActiveQuotes:     5,
+		ActivePre:        3,
+		ActiveLive:       2,
+		TotalSlots:       8,
+		ActiveStratDist:  "BINARY_YES_NO=3,HANDICAP_HALF_YES_NO=1,ONE_X2_YES_TRIPLE=1",
+		PolyTokens:       8,
 		PolySubActive:    true,
 		PolyHealthy:      true,
-		SXMarkets:        2,
+		SXMarkets:        4,
 		SXPublicActive:   true,
 		SXPublicHealthy:  true,
 		SXPrivateWant:    true,
@@ -59,7 +66,16 @@ func TestDiffPairSetsAndHeartbeatFields(t *testing.T) {
 	if !strings.Contains(joined, "模式=模拟盘") {
 		t.Fatalf("missing sim mode: %s", joined)
 	}
-	if !strings.Contains(joined, appcommon.PlatformPolymarket+" WS=2/2 正常") {
+	if !strings.Contains(joined, "监控盘口分布=BINARY_YES_NO=2, HANDICAP_HALF_YES_NO=1, TOTAL_HALF_YES_NO=1 (含3腿路径盘口=2)") {
+		t.Fatalf("missing pair strat dist: %s", joined)
+	}
+	if !strings.Contains(joined, "在挂单槽位(YES+NO)=5/8 (赛前 3 / 滚球 2)") {
+		t.Fatalf("missing active slots: %s", joined)
+	}
+	if !strings.Contains(joined, "执行策略分布=BINARY_YES_NO=3,HANDICAP_HALF_YES_NO=1,ONE_X2_YES_TRIPLE=1") {
+		t.Fatalf("missing active strat dist: %s", joined)
+	}
+	if !strings.Contains(joined, appcommon.PlatformPolymarket+" WS=4/4 正常") {
 		t.Fatalf("poly ratio mismatch: %s", joined)
 	}
 	if !strings.Contains(joined, appcommon.PlatformSxbet+" 私有WS=1/1 正常") {
@@ -94,5 +110,30 @@ func TestCountCSVItems(t *testing.T) {
 	}
 	if n := countCSVItems("a,b,c"); n != 3 {
 		t.Fatalf("three => 3, got %d", n)
+	}
+}
+
+func TestSummarizePairStrategies(t *testing.T) {
+	pairs := []QuotePair{
+		{
+			SXMarketHash: "0x1",
+			StrategyType: "BINARY_YES_NO",
+			YesHedgeRoutes: []HedgeRoute{
+				{StrategyType: "ONE_X2_YES_TRIPLE", Legs: []PolyHedgeLeg{{TokenID: "a"}, {TokenID: "b"}}},
+			},
+		},
+		{
+			SXMarketHash: "0x2",
+			StrategyType: "HANDICAP_HALF_YES_NO",
+		},
+		{
+			SXMarketHash: "0x3",
+			StrategyType: "TOTAL_HALF_YES_NO",
+		},
+	}
+	dist, multi := summarizePairStrategies(pairs)
+	want := "BINARY_YES_NO=1, HANDICAP_HALF_YES_NO=1, TOTAL_HALF_YES_NO=1"
+	if dist != want || multi != 1 {
+		t.Fatalf("got dist=%q multi=%d, want %q / 1", dist, multi, want)
 	}
 }

@@ -3,6 +3,8 @@ package makerarb
 import (
 	"fmt"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,6 +169,119 @@ func (e *Engine) polyFeedAliveLocked(token string, snap PolyBookSnapshot, now ti
 	return true, "ok"
 }
 
+func (e *Engine) evalLegacySlotLocked(
+	slot quoteSlotKey,
+	pair QuotePair,
+	active *ActiveQuote,
+	isLive bool,
+	now time.Time,
+	cfg Config,
+) (DesiredQuote, QuoteDecision) {
+	routes := pair.RoutesForSide(slot.BuyYes)
+	if len(routes) == 0 {
+		dec := DecideQuoteAction(active, DesiredQuote{Valid: false, Reason: "no_hedge_route"}, HealthCheckResult{Healthy: false, Reason: "no_hedge_route"}, now, cfg)
+		return DesiredQuote{Valid: false, Reason: "no_hedge_route"}, dec
+	}
+	remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
+	sxBestAsk := e.sxBestAskLocked(slot.MarketHash, slot.BuyYes)
+	dsCfg := cfg.EffectiveDynamicSizing()
+	dsCfg.Enabled = false
+
+	var bestDesired DesiredQuote
+	var bestHealth HealthCheckResult
+	hasBest := false
+	firstReason := ""
+
+	for _, route := range routes {
+		if isLive && cfg.LiveMaxPolyDelaySec >= 0 && route.MaxDelaySec() > cfg.LiveMaxPolyDelaySec {
+			if firstReason == "" {
+				firstReason = fmt.Sprintf("live_poly_delay_%ds>%ds", route.MaxDelaySec(), cfg.LiveMaxPolyDelaySec)
+			}
+			continue
+		}
+		if len(route.Legs) == 1 {
+			leg := route.Legs[0]
+			snap := e.polyBooks[leg.TokenID]
+			legCfg := cfg
+			legCfg.PolyTakerFeeCoef = e.effectivePolyFeeCoefLocked(leg.TokenID, cfg, now)
+			d := ComputeDesiredQuote(snap, isLive, remBudget, legCfg)
+			d = ApplyPostOnlyGuard(d, sxBestAsk)
+			if ext := CheckLiveExtremePrice(isLive, snap.BestAsk, d.Price, cfg); ext != "" {
+				d.Valid = false
+				d.Reason = ext
+			}
+			h := e.quoteHealthLocked(leg.TokenID, snap, d.Shares, now, legCfg)
+			d.BoundRoute = route
+			if firstReason == "" {
+				if !h.Healthy {
+					firstReason = h.Reason
+				} else if !d.Valid {
+					firstReason = d.Reason
+				}
+			}
+			if h.Healthy && d.Valid && (!hasBest || betterDesiredQuote(d, bestDesired)) {
+				bestDesired, bestHealth, hasBest = d, h, true
+			}
+		} else if len(route.Legs) == 2 {
+			snap0 := e.polyBooks[route.Legs[0].TokenID]
+			snap1 := e.polyBooks[route.Legs[1].TokenID]
+			ok0, r0 := e.polyFeedAliveLocked(route.Legs[0].TokenID, snap0, now, cfg)
+			ok1, r1 := e.polyFeedAliveLocked(route.Legs[1].TokenID, snap1, now, cfg)
+			if !ok0 || !ok1 {
+				if firstReason == "" {
+					if !ok0 {
+						firstReason = r0
+					} else {
+						firstReason = r1
+					}
+				}
+				continue
+			}
+			fees := [2]float64{
+				e.effectivePolyFeeCoefLocked(route.Legs[0].TokenID, cfg, now),
+				e.effectivePolyFeeCoefLocked(route.Legs[1].TokenID, cfg, now),
+			}
+			d, h := EvaluateTwoLegPolyRoute(route, [2]PolyBookSnapshot{snap0, snap1}, fees, isLive, sxBestAsk, math.MaxFloat64, math.MaxFloat64, remBudget, remBudget, now, cfg, dsCfg)
+			if h.Healthy && d.Valid && (!hasBest || betterDesiredQuote(d, bestDesired)) {
+				bestDesired, bestHealth, hasBest = d, h, true
+			} else if firstReason == "" {
+				if !h.Healthy {
+					firstReason = h.Reason
+				} else {
+					firstReason = d.Reason
+				}
+			}
+		}
+	}
+
+	if !hasBest {
+		if firstReason == "" {
+			firstReason = "no_valid_route"
+		}
+		bestDesired = DesiredQuote{Valid: false, Reason: firstReason}
+		bestHealth = HealthCheckResult{Healthy: false, Reason: firstReason}
+	}
+	decision := DecideQuoteAction(active, bestDesired, bestHealth, now, cfg)
+	return bestDesired, decision
+}
+
+func betterDesiredQuote(a, b DesiredQuote) bool {
+	if a.Valid != b.Valid {
+		return a.Valid
+	}
+	if !a.Valid {
+		return false
+	}
+	if math.Abs(a.Price-b.Price) > 1e-6 {
+		return a.Price > b.Price
+	}
+	// 同挂价时优先单 Poly 腿路线（更低执行滑点与对冲风险）
+	if len(a.BoundRoute.Legs) != len(b.BoundRoute.Legs) {
+		return len(a.BoundRoute.Legs) < len(b.BoundRoute.Legs)
+	}
+	return a.ExpectedEdge > b.ExpectedEdge
+}
+
 func (e *Engine) evalDynamicSlotLocked(
 	slot quoteSlotKey,
 	pair QuotePair,
@@ -182,12 +297,16 @@ func (e *Engine) evalDynamicSlotLocked(
 
 	slotID := slotKeyStr(slot)
 	sxBestAsk := e.sxBestAskLocked(slot.MarketHash, slot.BuyYes)
-	dynSnap := snap.ToDynamicBook()
-	feedOK, feedReason := e.polyFeedAliveLocked(hedgeToken, snap, now, cfg)
-
-	// 计算新单/替换单上下文（若当前已有旧单，替换会先撤旧单再挂新单，因此排除自身旧单占用）
 	entryCtx := e.dynLedger.HardCapContextForSlot(slotID, pair.MapKey, isLive, sxBestAsk, active != nil)
-	boundDesired, _ := dynamicsizing.SelectDesiredQuote(dynSnap, entryCtx, dsCfg)
+
+	routes := pair.RoutesForSide(slot.BuyYes)
+	if len(routes) == 0 {
+		dec := QuoteDecision{Action: ActionNoop, Reason: "no_hedge_route"}
+		if active != nil {
+			dec = QuoteDecision{Action: ActionCancel, Urgent: true, Reason: "no_hedge_route"}
+		}
+		return DesiredQuote{Valid: false, Reason: "no_hedge_route"}, dec
+	}
 
 	var activeView *dynamicsizing.ActiveQuoteView
 	if active != nil {
@@ -200,28 +319,165 @@ func (e *Engine) evalDynamicSlotLocked(
 			LastRepricedAt:   active.LastRepricedAt,
 		}
 	}
-	dec := dynamicsizing.DecideQuoteAction(activeView, boundDesired, dynSnap, entryCtx, feedOK, feedReason, now, dsCfg)
 
-	desired := DesiredQuote{
-		Valid:                 boundDesired.Valid,
-		Price:                 boundDesired.SXPrice,
-		Shares:                boundDesired.SXShares,
-		StakeUSDC:             boundDesired.SXStakeUSDC,
-		PolyAsk:               boundDesired.PolyRefAsk,
-		PolyEffCost:           boundDesired.PolyMaxSignPrice + PolyTakerFeePerShare(boundDesired.PolyMaxSignPrice, cfg.PolyTakerFeeCoef),
-		ExpectedEdge:          boundDesired.WorstUnitProfit,
-		Reason:                boundDesired.Reason,
-		PolyMaxSignPrice:      boundDesired.PolyMaxSignPrice,
-		BoundWalkWorstAsk:     boundDesired.PolyWalkWorstAsk,
-		BoundWorstMakerAmount: boundDesired.SignedPoly.MakerAmountUSDC,
-		BucketShares:          boundDesired.BucketShares,
-		UsedMultiLevel:        boundDesired.UsedMultiLevel,
+	evalOneLeg := func(route HedgeRoute) (DesiredQuote, QuoteDecision, bool) {
+		leg := route.Legs[0]
+		if e.haltedTokens[leg.TokenID] {
+			dec := QuoteDecision{Action: ActionNoop, Reason: "direction_halted_for_escalation"}
+			if active != nil {
+				dec = QuoteDecision{Action: ActionCancel, Urgent: true, Reason: "direction_halted_for_escalation"}
+			}
+			return DesiredQuote{Valid: false, Reason: "direction_halted_for_escalation"}, dec, false
+		}
+		if isLive && cfg.LiveMaxPolyDelaySec >= 0 && leg.DelaySec > cfg.LiveMaxPolyDelaySec {
+			reason := fmt.Sprintf("live_poly_delay_%ds>%ds", leg.DelaySec, cfg.LiveMaxPolyDelaySec)
+			dec := QuoteDecision{Action: ActionNoop, Reason: reason}
+			if active != nil {
+				dec = QuoteDecision{Action: ActionCancel, Urgent: true, Reason: reason}
+			}
+			return DesiredQuote{Valid: false, Reason: reason}, dec, false
+		}
+		legSnap := e.polyBooks[leg.TokenID]
+		dynSnap := legSnap.ToDynamicBook()
+		feedOK, feedReason := e.polyFeedAliveLocked(leg.TokenID, legSnap, now, cfg)
+		feeCoef := e.effectivePolyFeeCoefLocked(leg.TokenID, cfg, now)
+		legDsCfg := dsCfg
+		legDsCfg.PolyTakerFeeCoef = feeCoef
+
+		boundDesired, _ := dynamicsizing.SelectDesiredQuote(dynSnap, entryCtx, legDsCfg)
+		if ext := CheckLiveExtremePrice(isLive, legSnap.BestAsk, boundDesired.SXPrice, cfg); ext != "" {
+			boundDesired.Valid = false
+			boundDesired.Reason = ext
+		}
+		dec := dynamicsizing.DecideQuoteAction(activeView, boundDesired, dynSnap, entryCtx, feedOK, feedReason, now, legDsCfg)
+
+		desired := DesiredQuote{
+			Valid:                 boundDesired.Valid,
+			Price:                 boundDesired.SXPrice,
+			Shares:                boundDesired.SXShares,
+			StakeUSDC:             boundDesired.SXStakeUSDC,
+			PolyAsk:               boundDesired.PolyRefAsk,
+			PolyEffCost:           boundDesired.PolyMaxSignPrice + PolyTakerFeePerShare(boundDesired.PolyMaxSignPrice, feeCoef),
+			ExpectedEdge:          boundDesired.WorstUnitProfit,
+			Reason:                boundDesired.Reason,
+			PolyMaxSignPrice:      boundDesired.PolyMaxSignPrice,
+			PolyMaxSignPrices:     []float64{boundDesired.PolyMaxSignPrice},
+			BoundWalkWorstAsk:     boundDesired.PolyWalkWorstAsk,
+			BoundWorstMakerAmount: boundDesired.SignedPoly.MakerAmountUSDC,
+			BucketShares:          boundDesired.BucketShares,
+			UsedMultiLevel:        boundDesired.UsedMultiLevel,
+			PostOnlyClamped:       boundDesired.PostOnlyClamped,
+			BoundRoute:            route,
+		}
+		qDec := QuoteDecision{
+			Action: QuoteAction(dec.Action),
+			Urgent: dec.Urgent,
+			Reason: dec.Reason,
+		}
+		return desired, qDec, desired.Valid && feedOK
 	}
-	return desired, QuoteDecision{
-		Action: QuoteAction(dec.Action),
-		Urgent: dec.Urgent,
-		Reason: dec.Reason,
+
+	// 单路径快路径：完全保留原 dynamic_sizing 8 级优先级迟滞状态机行为
+	if len(routes) == 1 && len(routes[0].Legs) == 1 {
+		d, qDec, _ := evalOneLeg(routes[0])
+		return d, qDec
 	}
+
+	// 多路径择优（如足球 1X2 2 腿 vs 3 腿合成、或 1X2↔±0.5 让分 2 腿 vs 3 腿合成）
+	var bestDesired DesiredQuote
+	var bestDecision QuoteDecision
+	hasBest := false
+	var fallbackDesired DesiredQuote
+	var fallbackDecision QuoteDecision
+	hasFallback := false
+
+	for _, route := range routes {
+		if len(route.Legs) == 1 {
+			d, qDec, usable := evalOneLeg(route)
+			if !hasFallback {
+				fallbackDesired, fallbackDecision, hasFallback = d, qDec, true
+			}
+			if usable && (!hasBest || betterDesiredQuote(d, bestDesired)) {
+				bestDesired, bestDecision, hasBest = d, qDec, true
+			}
+		} else if len(route.Legs) == 2 {
+			if e.haltedTokens[route.Legs[0].TokenID] || e.haltedTokens[route.Legs[1].TokenID] {
+				continue
+			}
+			if isLive && cfg.LiveMaxPolyDelaySec >= 0 && route.MaxDelaySec() > cfg.LiveMaxPolyDelaySec {
+				continue
+			}
+			snap0 := e.polyBooks[route.Legs[0].TokenID]
+			snap1 := e.polyBooks[route.Legs[1].TokenID]
+			ok0, r0 := e.polyFeedAliveLocked(route.Legs[0].TokenID, snap0, now, cfg)
+			ok1, r1 := e.polyFeedAliveLocked(route.Legs[1].TokenID, snap1, now, cfg)
+			if !ok0 || !ok1 {
+				if !hasFallback {
+					reason := r0
+					if ok0 {
+						reason = r1
+					}
+					dec := QuoteDecision{Action: ActionNoop, Reason: reason}
+					if active != nil {
+						dec = QuoteDecision{Action: ActionCancel, Urgent: true, Reason: reason}
+					}
+					fallbackDesired, fallbackDecision, hasFallback = DesiredQuote{Valid: false, Reason: reason}, dec, true
+				}
+				continue
+			}
+			fees := [2]float64{
+				e.effectivePolyFeeCoefLocked(route.Legs[0].TokenID, cfg, now),
+				e.effectivePolyFeeCoefLocked(route.Legs[1].TokenID, cfg, now),
+			}
+			sxAvail := dynamicsizing.ComputeFreeCash(entryCtx.SXWalletUSDC, entryCtx.SXReservedUSDC, dsCfg.SafetyRatio())
+			polyAvail := dynamicsizing.ComputeFreeCash(entryCtx.PolyWalletUSDC, entryCtx.PolyReservedUSDC, dsCfg.SafetyRatio())
+			d, h := EvaluateTwoLegPolyRoute(
+				route,
+				[2]PolyBookSnapshot{snap0, snap1},
+				fees,
+				isLive,
+				sxBestAsk,
+				sxAvail,
+				polyAvail,
+				entryCtx.RemainingBudgetUSDC,
+				entryCtx.RemainingBudgetUSDC,
+				now,
+				cfg,
+				dsCfg,
+			)
+			qDec := DecideQuoteAction(active, d, h, now, cfg)
+			if !hasFallback {
+				fallbackDesired, fallbackDecision, hasFallback = d, qDec, true
+			}
+			if h.Healthy && d.Valid && (!hasBest || betterDesiredQuote(d, bestDesired)) {
+				bestDesired, bestDecision, hasBest = d, qDec, true
+			}
+		}
+	}
+
+	if hasBest {
+		// 若当前活跃单绑定的是不同路线，且新路线挂价优势明显（或原路线已失效），允许安全切换
+		if active != nil && active.BoundRoute.StrategyType != "" && active.BoundRoute.StrategyType != bestDesired.BoundRoute.StrategyType {
+			if bestDecision.Action == ActionNoop && bestDesired.Price > active.Price+math.Max(cfg.MinRepriceTick, cfg.SxOddsStep)-1e-9 {
+				lastTouch := active.LastRepricedAt
+				if lastTouch.IsZero() {
+					lastTouch = active.PlacedAt
+				}
+				if now.Sub(lastTouch) >= cfg.SafeRepriceCooldown() {
+					bestDecision = QuoteDecision{Action: ActionReplace, Urgent: false, Reason: "switch_better_arb_route"}
+				}
+			}
+		}
+		return bestDesired, bestDecision
+	}
+	if hasFallback {
+		return fallbackDesired, fallbackDecision
+	}
+	dec := QuoteDecision{Action: ActionNoop, Reason: "no_valid_route"}
+	if active != nil {
+		dec = QuoteDecision{Action: ActionCancel, Urgent: true, Reason: "no_valid_route"}
+	}
+	return DesiredQuote{Valid: false, Reason: "no_valid_route"}, dec
 }
 
 func (e *Engine) dynOnOrderPlacedLocked(slotID string, q *ActiveQuote, pair QuotePair) {
@@ -357,4 +613,137 @@ func (e *Engine) dynOnHedgeSettledLocked(orderID, mapKey string, sxStakeUSDC, co
 		hedgedRatio := math.Min(1.0, out.PolyShares/out.SXShares)
 		e.dynLedger.RecordSettledHedge(orderID, mapKey, sxStakeUSDC*hedgedRatio, settledExp)
 	}
+}
+
+// EngineDiagnostics 周期性对账诊断快照（仅在 reconcileOnce 定时读取，零热路径开销）。
+type EngineDiagnostics struct {
+	TotalSlots       int
+	LivePairs        int
+	ActivePre        int
+	ActiveLive       int
+	ClampedQuotes    int
+	MultiLevelQuotes int
+	KnownSXAskQuotes int
+	MinSXAskGap      float64 // 活跃挂单距离 SX 卖一的最小价差（无已知 SX 卖一时为 -1）
+	BucketDist       string  // 如 "6:10,15:8,25:5"
+	StrategyDist     string  // 如 "BINARY_YES_NO=12,HANDICAP_HALF_YES_NO=6"
+	UnquotedReasons  string  // 如 "sx_cash_low=45,poly_spread_wide=12"
+}
+
+// DiagnosticSnapshot 汇总当前所有监控槽位的挂单分布、距 SX 卖一最小差距与未挂单原因分布。
+func (e *Engine) DiagnosticSnapshot(now time.Time) EngineDiagnostics {
+	diag := EngineDiagnostics{MinSXAskGap: -1}
+	if e == nil {
+		return diag
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	diag.TotalSlots = len(e.pairsByHash) * 2
+	bucketCounts := make(map[int]int)
+	stratCounts := make(map[string]int)
+	reasonCounts := make(map[string]int)
+
+	for h, pair := range e.pairsByHash {
+		isLive := pair.IsLive(now)
+		if isLive {
+			diag.LivePairs++
+		}
+		for _, buyYes := range []bool{true, false} {
+			slot := quoteSlotKey{MarketHash: h, BuyYes: buyYes}
+			if q := e.activeQuotes[slot]; q != nil {
+				if isLive {
+					diag.ActiveLive++
+				} else {
+					diag.ActivePre++
+				}
+				if q.PostOnlyClamped {
+					diag.ClampedQuotes++
+				}
+				if q.UsedMultiLevel {
+					diag.MultiLevelQuotes++
+				}
+				stName := q.BoundRoute.StrategyType
+				if stName == "" {
+					stName = pair.EffectiveStrategyType()
+				}
+				stratCounts[stName]++
+				bKey := int(math.Round(q.BucketShares))
+				if bKey <= 0 {
+					bKey = int(math.Round(q.Shares))
+				}
+				bucketCounts[bKey]++
+				if sxAsk := e.sxBestAskLocked(h, buyYes); sxAsk > 0 && sxAsk < 1 {
+					diag.KnownSXAskQuotes++
+					gap := sxAsk - q.Price
+					if diag.MinSXAskGap < 0 || gap < diag.MinSXAskGap {
+						diag.MinSXAskGap = gap
+					}
+				}
+			} else {
+				reason := strings.TrimSpace(e.lastSlotReason[slot])
+				if reason == "" {
+					reason = "no_poly_tick"
+				}
+				reasonCounts[reason]++
+			}
+		}
+	}
+
+	if diag.MinSXAskGap >= 0 {
+		diag.MinSXAskGap = math.Round(diag.MinSXAskGap*1e4) / 1e4
+	}
+	if len(bucketCounts) > 0 {
+		keys := make([]int, 0, len(bucketCounts))
+		for k := range bucketCounts {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, strconv.Itoa(k)+":"+strconv.Itoa(bucketCounts[k]))
+		}
+		diag.BucketDist = strings.Join(parts, ",")
+	}
+	if len(stratCounts) > 0 {
+		keys := make([]string, 0, len(stratCounts))
+		for k := range stratCounts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+strconv.Itoa(stratCounts[k]))
+		}
+		diag.StrategyDist = strings.Join(parts, ",")
+	}
+	if len(reasonCounts) > 0 {
+		type rc struct {
+			reason string
+			count  int
+		}
+		items := make([]rc, 0, len(reasonCounts))
+		for r, c := range reasonCounts {
+			items = append(items, rc{reason: r, count: c})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].count != items[j].count {
+				return items[i].count > items[j].count
+			}
+			return items[i].reason < items[j].reason
+		})
+		if len(items) > 6 {
+			items = items[:6]
+		}
+		parts := make([]string, 0, len(items))
+		for _, it := range items {
+			parts = append(parts, it.reason+"="+strconv.Itoa(it.count))
+		}
+		diag.UnquotedReasons = strings.Join(parts, ",")
+	}
+	return diag
 }
