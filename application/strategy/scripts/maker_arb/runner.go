@@ -2,6 +2,7 @@ package makerarb
 
 import (
 	"context"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	polyws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/polymarket"
 	sxws "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/ws/sxbet"
@@ -86,6 +88,13 @@ func NewRunner(d RunnerDeps) *Runner {
 	journal := newQuoteJournal(defaultQuoteJournalPath())
 	engine := NewEngine(d.SXRepo, hedger, DefaultConfig())
 	engine.SetQuoteJournal(journal)
+	if hPath := strings.TrimSpace(os.Getenv("MAKER_ARB_HEDGE_STATE")); hPath != "" {
+		if tr, err := dynamicsizing.NewHedgeTracker(hPath); err == nil {
+			engine.SetDynamicTracker(tr)
+		}
+	} else if tr, err := dynamicsizing.NewHedgeTracker("maker_arb_hedge_state.json"); err == nil {
+		engine.SetDynamicTracker(tr)
+	}
 	engine.SetMetrics(metrics)
 	engine.SetSimHedgeAsync(true) // 仅模拟盘生效：滚球延迟模拟对冲异步执行，不阻塞 SX 公共 WS 读协程
 	return &Runner{
@@ -324,9 +333,10 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 
 	stat := r.engine.Stat()
 	ms := r.metrics.Snapshot()
-	logger.InfoZ(ctx, "maker_arb-reconciled",
+	fields := []zap.Field{
 		zap.Bool("enabled", cfg.Enabled),
 		zap.Bool("sim", cfg.SimOrdersEnabled),
+		zap.Bool("dyn_enabled", cfg.DynamicSizing.Enabled),
 		zap.Int("pairs", len(pairs)),
 		zap.Int("active_quotes", stat.ActiveQuotes),
 		zap.Int64("real_orders", stat.RealOrderCount),
@@ -345,7 +355,21 @@ func (r *Runner) reconcileOnce(ctx context.Context) Config {
 		zap.Int64("ws_book_pushed", r.wsBookPusher.Pushed()),
 		zap.Int64("ws_book_drop", r.wsBookPusher.Dropped()),
 		zap.Int64("orders_written", r.asyncRecorder.Written()),
-		zap.Int64("orders_drop", r.asyncRecorder.Dropped()))
+		zap.Int64("orders_drop", r.asyncRecorder.Dropped()),
+	}
+	if cfg.DynamicSizing.Enabled {
+		ls := r.engine.DynamicLedgerSnapshot()
+		fields = append(fields,
+			zap.Float64("dyn_free_sx", ls.NormalFreeSXUSDC),
+			zap.Float64("dyn_free_poly", ls.NormalFreePolyUSDC),
+			zap.Float64("dyn_res_sx", ls.TotalSXReservedUSDC),
+			zap.Float64("dyn_res_poly", ls.RawPolyReservedUSDC),
+			zap.Float64("dyn_pending_hedge_poly", ls.PendingHedgePoly),
+			zap.Float64("dyn_vanished_sx", ls.VanishedOrCancelSX),
+			zap.Float64("dyn_emergency_buf_poly", ls.EmergencyBufferPoly),
+		)
+	}
+	logger.InfoZ(ctx, "maker_arb-reconciled", fields...)
 	return cfg
 }
 
@@ -478,12 +502,27 @@ func (r *Runner) dispatchPolyToken(ctx context.Context, tokenID string, now time
 		return
 	}
 	r.metrics.IncPolyRecv()
+	var askLevels []dynamicsizing.PriceLevel
+	if b, ok := r.store.Get(appcommon.PlatformPolymarket, tokenID); ok && b.Live && len(b.Asks) > 0 {
+		limit := len(b.Asks)
+		if limit > 5 {
+			limit = 5
+		}
+		askLevels = make([]dynamicsizing.PriceLevel, 0, limit)
+		for i := 0; i < limit; i++ {
+			lv := b.Asks[i]
+			if lv.Price > 0 && lv.Size > 0 {
+				askLevels = append(askLevels, dynamicsizing.PriceLevel{Price: lv.Price, Size: lv.Size})
+			}
+		}
+	}
 	snap := PolyBookSnapshot{
 		TokenID:   tokenID,
 		BestBid:   bidPx,
 		BestBidSz: bidSz,
 		BestAsk:   askPx,
 		BestAskSz: askSz,
+		Asks:      askLevels,
 		UpdatedAt: now,
 	}
 	// 非阻塞 select/case 投递给 worker 池，确保 Polymarket WS 读协程微秒级返回不阻塞

@@ -48,7 +48,8 @@ INSERT INTO `config_strategy_marker` (`config_key`, `config_value`, `config_text
   ('heartbeat_timeout_sec',       30.00000000, NULL,                                     'DECIMAL', 'SX Bet官方Heartbeat超时秒数（断线自动撤单）', 1),
   ('max_consecutive_hedge_fail',   2.00000000, NULL,                                     'DECIMAL', '连续对冲失败触发全局熔断撤单的次数阈值', 1),
   ('hedge_fail_cooldown_sec',    120.00000000, NULL,                                     'DECIMAL', '单场对冲失败或被毒流打穿后的冷却秒数', 1),
-  ('reconcile_interval_sec',      20.00000000, NULL,                                     'DECIMAL', '热刷新配置/场次/账号的周期秒数', 1)
+  ('reconcile_interval_sec',      20.00000000, NULL,                                     'DECIMAL', '热刷新配置/场次/账号的周期秒数', 1),
+  ('dynamic_sizing_config',        0.00000000, '{"enabled":false,"sim_sx_wallet_usdc":500,"sim_poly_wallet_usdc":500,"pre_max_quote_shares":60,"live_max_quote_shares":20,"pre_max_sx_stake_usdc":60,"live_max_sx_stake_usdc":20,"pre_max_poly_hedge_usdc":60,"live_max_poly_hedge_usdc":20,"cash_balance_safety_ratio":0.85,"max_resting_poly_leverage":1.0,"pre_depth_safety_mult":3.0,"live_depth_safety_mult":4.0,"urgent_depth_safety_mult":2.0,"poly_book_walk_levels":5,"poly_book_max_walk_price":0.015,"max_walk_price_sacrifice":0.01,"quote_size_buckets":[6,10,15,25,40,60,100]}', 'JSON', '01-动态份额与多档深度子策略统一JSON配置（省略字段沿用代码默认值；enabled控制启停）', 1)
 ON DUPLICATE KEY UPDATE
   `description` = VALUES(`description`);
 

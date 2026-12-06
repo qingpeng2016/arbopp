@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
 )
 
 const (
@@ -11,14 +13,28 @@ const (
 	maxValidQuotePrice = 0.98
 )
 
-// PolyBookSnapshot Polymarket 单个 token 的盘口顶层快照。
+// PolyBookSnapshot Polymarket 单个 token 的盘口快照（兼容单档顶层与多档 Asks）。
 type PolyBookSnapshot struct {
 	TokenID   string
 	BestBid   float64
 	BestBidSz float64
 	BestAsk   float64
 	BestAskSz float64
+	Asks      []dynamicsizing.PriceLevel // 可选多档卖盘（价格升序），供 dynamic_sizing 遍历
 	UpdatedAt time.Time
+}
+
+// ToDynamicBook 转换为 dynamic_sizing 子模块的多档快照视图。
+func (s PolyBookSnapshot) ToDynamicBook() dynamicsizing.BookSnapshot {
+	return dynamicsizing.BookSnapshot{
+		TokenID:   s.TokenID,
+		BestBid:   s.BestBid,
+		BestBidSz: s.BestBidSz,
+		BestAsk:   s.BestAsk,
+		BestAskSz: s.BestAskSz,
+		Asks:      s.Asks,
+		UpdatedAt: s.UpdatedAt,
+	}
 }
 
 // HealthCheckResult 盘口健康度校验结果。
@@ -29,30 +45,39 @@ type HealthCheckResult struct {
 
 // DesiredQuote 策略计算出的目标 SX Maker 挂单参数。
 type DesiredQuote struct {
-	Valid         bool
-	Price         float64 // SX 挂单价（percentageOdds 0~1）
-	Shares        float64 // 目标净兑付份额（与 Poly 对冲份数一致）
-	StakeUSDC     float64 // SX 实际下单本金 totalBetSize = Shares * Price
-	PolyAsk       float64 // 参考 Poly 对侧卖一价
-	PolyEffCost   float64 // Poly 对侧含费+滑点垫单份成本
-	ExpectedEdge  float64 // 预计每份净毛利
-	Reason        string  // Valid=false 时的原因
+	Valid                 bool
+	Price                 float64 // SX 挂单价（percentageOdds 0~1）
+	Shares                float64 // 目标净兑付份额（与 Poly 对冲份数一致）
+	StakeUSDC             float64 // SX 实际下单本金 totalBetSize = Shares * Price
+	PolyAsk               float64 // 参考 Poly 对侧卖一价
+	PolyEffCost           float64 // Poly 对侧含费+滑点垫单份成本
+	ExpectedEdge          float64 // 预计每份净毛利
+	Reason                string  // Valid=false 时的原因
+	PolyMaxSignPrice      float64 // dynamic_sizing 绑定的第一枪最高签单价
+	BoundWalkWorstAsk     float64 // dynamic_sizing 穿透触及最高档价
+	BoundWorstMakerAmount float64 // dynamic_sizing 精确签单最大可能支出（makerAmount）
+	BucketShares          float64 // dynamic_sizing 落桶份额
+	UsedMultiLevel        bool    // 是否穿透到 Ask2+
 }
 
 // ActiveQuote 当前在 SX 订单簿上（或模拟簿上）维护的挂单。
 type ActiveQuote struct {
-	OrderID          string
-	ClientOrderID    string
-	MarketHash       string
-	BuyYes           bool
-	Price            float64
-	Shares           float64
-	StakeUSDC        float64
-	PolyRefAsk       float64
-	PlacedAt         time.Time
-	LastRepricedAt   time.Time
-	LastSimPartialAt time.Time // 仅模拟盘使用：部分成交防抖时间，避免同一盘口快照反复切单
-	SimOrder         bool
+	OrderID               string
+	ClientOrderID         string
+	MarketHash            string
+	BuyYes                bool
+	Price                 float64
+	Shares                float64
+	StakeUSDC             float64
+	InitialStakeUSDC      float64 // 初始下单本金（用于四项守恒状态机）
+	PolyRefAsk            float64
+	PolyMaxSignPrice      float64 // 绑定第一枪最高签单价
+	BoundWalkWorstAsk     float64
+	BoundWorstMakerAmount float64
+	PlacedAt              time.Time
+	LastRepricedAt        time.Time
+	LastSimPartialAt      time.Time // 仅模拟盘使用：部分成交防抖时间，避免同一盘口快照反复切单
+	SimOrder              bool
 }
 
 // QuoteAction 报价引擎输出的控制动作。

@@ -57,6 +57,8 @@ type SXFillEvent struct {
 	ReceivedAt          time.Time
 	// ForceLive 重启回补的真实成交：即使当前配置是模拟盘，也按实盘去 Poly 对冲。
 	ForceLive bool
+	// BoundPolyMaxSignPrice 挂单时绑定的第一枪最高签单价（dynamic_sizing 使用）。
+	BoundPolyMaxSignPrice float64
 	// 成交瞬间盘口（仅内存，供利润表理论深度；不来自交易所推送）
 	SnapSXAsk    float64
 	SnapSXAskSz  float64

@@ -11,6 +11,7 @@ import (
 
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -56,6 +57,10 @@ const (
 	KeyMaxConsecutiveHedgeFail = "max_consecutive_hedge_fail"
 	KeyHedgeFailCooldownSec    = "hedge_fail_cooldown_sec"
 	KeyReconcileIntervalSec    = "reconcile_interval_sec"
+
+	// 01-动态份额与多档深度子策略（dynamic_sizing）统一 JSON 配置键：
+	// value_type='JSON'，config_text 存放完整或局部 JSON（省略字段沿用 DefaultConfig）
+	KeyDynamicSizingConfig = "dynamic_sizing_config"
 )
 
 // WatchCategoryFilter 类目过滤规则，与 strategy_entry.watchCategoryFilter 语义完全一致。
@@ -135,6 +140,9 @@ type Config struct {
 	MaxConsecutiveHedgeFail int
 	HedgeFailCooldownSec    int
 	ReconcileIntervalSec    int
+
+	// DynamicSizing 动态份额与多档深度子策略配置（支持模拟盘与实盘）。
+	DynamicSizing dynamicsizing.Config
 }
 
 // DefaultConfig 默认兜底配置（偏向安全与小资金测试）。
@@ -170,7 +178,24 @@ func DefaultConfig() Config {
 		MaxConsecutiveHedgeFail: 2,
 		HedgeFailCooldownSec:    120,
 		ReconcileIntervalSec:    20,
+		DynamicSizing:           dynamicsizing.DefaultConfig(),
 	}
+}
+
+// EffectiveDynamicSizing 返回融合主配置基础参数后的动态份额子策略生效配置。
+func (c Config) EffectiveDynamicSizing() dynamicsizing.Config {
+	ds := c.DynamicSizing
+	ds.MinQuoteShares = c.MinQuoteShares
+	ds.MinPolyDepthUSDC = c.MinPolyDepthUSDC
+	ds.MaxPolySpread = c.MaxPolySpread
+	ds.PreTargetMargin = c.PreTargetMargin
+	ds.LiveTargetMargin = c.LiveTargetMargin
+	ds.SxOddsStep = c.SxOddsStep
+	ds.SxMakerFeeRate = c.SxMakerFeeRate
+	ds.PolyTakerFeeCoef = c.PolyTakerFeeCoef
+	ds.SafeRepriceCooldownMs = c.SafeRepriceCooldownMs
+	ds.MinRepriceTick = c.MinRepriceTick
+	return ds
 }
 
 // polyFeedDownMin 是撤单用的连接静默下限。
@@ -396,6 +421,18 @@ func ApplyConfigRows(base Config, rows []persistententity.ConfigStrategyMarker) 
 		case KeyReconcileIntervalSec:
 			if v := int(row.ConfigValue.IntPart()); v > 0 {
 				cfg.ReconcileIntervalSec = v
+			}
+		case KeyDynamicSizingConfig:
+			if strings.EqualFold(strings.TrimSpace(row.ValueType), "JSON") {
+				ds, err := dynamicsizing.ParseConfigJSON(
+					derefStr(row.ConfigText),
+					dynamicsizing.DefaultConfig(),
+					row.ConfigValue.GreaterThanOrEqual(half),
+				)
+				if err != nil {
+					return cfg, err
+				}
+				cfg.DynamicSizing = ds
 			}
 		}
 	}

@@ -45,20 +45,21 @@ func recoveryFillEvent(meta journalQuote, fill *httprepo.SxbetOrderFill, already
 		now = time.Now().UTC()
 	}
 	return SXFillEvent{
-		FillID:              "startup:" + meta.OrderID + ":" + strconv.FormatInt(now.UnixNano(), 36),
-		OrderID:             meta.OrderID,
-		MarketHash:          hash,
-		IsBettingOutcomeOne: meta.BuyYes,
-		IsMaker:             true,
-		Status:              "MATCHED",
-		StakeUSDC:           delta * avg,
-		FillOdds:            avg,
-		NetShares:           delta,
-		AvgPrice:            avg,
-		CeRefundFeeUSDC:     fee,
-		ClientOrderID:       meta.ClientOrderID,
-		ReceivedAt:          now,
-		ForceLive:           true,
+		FillID:                "startup:" + meta.OrderID + ":" + strconv.FormatInt(now.UnixNano(), 36),
+		OrderID:               meta.OrderID,
+		MarketHash:            hash,
+		IsBettingOutcomeOne:   meta.BuyYes,
+		IsMaker:               true,
+		Status:                "MATCHED",
+		StakeUSDC:             delta * avg,
+		FillOdds:              avg,
+		NetShares:             delta,
+		AvgPrice:              avg,
+		CeRefundFeeUSDC:       fee,
+		ClientOrderID:         meta.ClientOrderID,
+		ReceivedAt:            now,
+		ForceLive:             true,
+		BoundPolyMaxSignPrice: meta.PolyMaxSignPrice,
 	}, true
 }
 

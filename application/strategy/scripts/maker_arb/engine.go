@@ -12,6 +12,7 @@ import (
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
+	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	"go.uber.org/zap"
@@ -87,6 +88,14 @@ type Engine struct {
 	seq            atomic.Int64
 	simHedgeAsync  bool // 仅模拟盘使用：滚球延迟模拟对冲是否异步执行，避免阻塞 SX WS 读协程
 	journal        *quoteJournal
+
+	// dynamic_sizing 子模块运行态（支持模拟盘与实盘）
+	dynLedger     *dynamicsizing.ReservationLedger
+	dynOrders     map[string]*dynamicsizing.OrderStateMachine
+	dynTracker    *dynamicsizing.HedgeTracker
+	haltedTokens  map[string]bool // 分支 3 高裸露停挂方向（按 polyTokenID）
+	sxWalletUSDC  float64         // 实盘周期刷新的 SX 钱包余额
+	polyWalletUSD float64         // 实盘周期刷新的 Poly 钱包余额
 }
 
 // SetSimHedgeAsync 仅模拟盘生效：设为 true 时，有滚球延迟的模拟对冲放到独立协程执行，确保 SX 公共 WS 零阻塞。
@@ -145,13 +154,14 @@ func (e *Engine) noteLiveQuote(q *ActiveQuote, pair QuotePair) {
 		return
 	}
 	j.Upsert(journalQuote{
-		OrderID:       q.OrderID,
-		ClientOrderID: q.ClientOrderID,
-		MarketHash:    q.MarketHash,
-		BuyYes:        q.BuyYes,
-		Price:         q.Price,
-		PlacedAt:      q.PlacedAt,
-		Pair:          pair,
+		OrderID:          q.OrderID,
+		ClientOrderID:    q.ClientOrderID,
+		MarketHash:       q.MarketHash,
+		BuyYes:           q.BuyYes,
+		Price:            q.Price,
+		PolyMaxSignPrice: q.PolyMaxSignPrice,
+		PlacedAt:         q.PlacedAt,
+		Pair:             pair,
 	})
 }
 
@@ -172,9 +182,13 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		dirtySlots:          make(map[quoteSlotKey]time.Time),
 		marketExposureUSDC:  make(map[string]float64),
 		marketCooldownUntil: make(map[string]time.Time),
+		dynOrders:           make(map[string]*dynamicsizing.OrderStateMachine),
+		haltedTokens:        make(map[string]bool),
 	}
+	e.initDynamicLocked(cfg)
 	if hedger != nil {
 		hedger.SetLiveFillHook(e.onLiveFillCounted)
+		e.bindHedgerDynamic(hedger)
 	}
 	return e
 }
@@ -206,12 +220,15 @@ func (e *Engine) UpdateConfig(ctx context.Context, cfg Config) {
 	e.mu.Lock()
 	old := e.cfg
 	e.cfg = cfg
+	e.syncDynamicLedgerConfigLocked(cfg)
 	reason := ""
 	switch {
 	case !cfg.Enabled:
 		reason = "config_disabled"
 	case old.SimOrdersEnabled != cfg.SimOrdersEnabled:
 		reason = "sim_mode_switched"
+	case old.DynamicSizing.Enabled != cfg.DynamicSizing.Enabled:
+		reason = "dynamic_sizing_toggled"
 	case (old.AllowLiveEvent && !cfg.AllowLiveEvent) || (old.AllowPreEvent && !cfg.AllowPreEvent):
 		reason = "event_phase_restricted"
 	}
@@ -259,6 +276,7 @@ func (e *Engine) SetPairs(ctx context.Context, pairs []QuotePair) {
 			stale = append(stale, q)
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
 		}
 	}
 	e.pairsByHash = newByHash
@@ -327,6 +345,7 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		if active := e.activeQuotes[slot]; active != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
+			e.dynMarkCancelInFlightLocked(active.OrderID)
 			e.mu.Unlock()
 			e.cancelTracked(ctx, creds, active, "pair_removed")
 			return
@@ -340,10 +359,16 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 
 	// 1. 前置全局/单场风控闸门检查
 	blockReason := e.checkTradeGateLocked(pair, cfg, creds, now)
+	if blockReason == "" && cfg.DynamicSizing.Enabled && hedgeToken != "" && e.haltedTokens[hedgeToken] {
+		blockReason = "dyn_dust_exposure_halted"
+	}
 	if blockReason != "" {
 		if active != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
+			if cfg.DynamicSizing.Enabled {
+				e.dynMarkCancelInFlightLocked(active.OrderID)
+			}
 			e.mu.Unlock()
 			metrics.RecordEval(time.Since(evalStart))
 			e.cancelTracked(ctx, creds, active, blockReason)
@@ -354,13 +379,33 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		return
 	}
 
-	// 2. 计算剩余可用敞口额度 + PostOnly 交叉保护（有 SX 卖一时买价不得 >= 卖一）
-	remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
+	// 2. 计算目标挂单与动作决策（开启 dynamic_sizing 时走多档逐桶 + 四态原子预留 + 分离迟滞）
 	isLive := pair.IsLive(now)
-	desired := ComputeDesiredQuote(snap, isLive, remBudget, cfg)
-	desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
-	health := e.quoteHealthLocked(hedgeToken, snap, desired.Shares, now, cfg)
-	decision := DecideQuoteAction(active, desired, health, now, cfg)
+	var desired DesiredQuote
+	var decision QuoteDecision
+	if cfg.DynamicSizing.Enabled {
+		if e.haltedTokens[hedgeToken] {
+			if active != nil {
+				delete(e.activeQuotes, slot)
+				delete(e.orderIDToSlot, active.OrderID)
+				e.dynMarkCancelInFlightLocked(active.OrderID)
+				e.mu.Unlock()
+				metrics.RecordEval(time.Since(evalStart))
+				e.cancelTracked(ctx, creds, active, "direction_halted_for_escalation")
+				return
+			}
+			e.mu.Unlock()
+			metrics.RecordEval(time.Since(evalStart))
+			return
+		}
+		desired, decision = e.evalDynamicSlotLocked(slot, pair, active, hedgeToken, snap, isLive, now, cfg)
+	} else {
+		remBudget := e.remainingBudgetLocked(pair.MapKey, cfg)
+		desired = ComputeDesiredQuote(snap, isLive, remBudget, cfg)
+		desired = ApplyPostOnlyGuard(desired, e.sxBestAskLocked(slot.MarketHash, slot.BuyYes))
+		health := e.quoteHealthLocked(hedgeToken, snap, desired.Shares, now, cfg)
+		decision = DecideQuoteAction(active, desired, health, now, cfg)
+	}
 	evalDur := time.Since(evalStart)
 
 	switch decision.Action {
@@ -372,6 +417,9 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		if active != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, active.OrderID)
+			if cfg.DynamicSizing.Enabled {
+				e.dynMarkCancelInFlightLocked(active.OrderID)
+			}
 		}
 		e.mu.Unlock()
 		metrics.RecordEval(evalDur)
@@ -387,6 +435,9 @@ func (e *Engine) evaluateSlotOnce(ctx context.Context, slot quoteSlotKey, now ti
 		if old != nil {
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, old.OrderID)
+			if cfg.DynamicSizing.Enabled {
+				e.dynMarkCancelInFlightLocked(old.OrderID)
+			}
 		}
 		e.mu.Unlock()
 		metrics.RecordEval(evalDur)
@@ -494,32 +545,62 @@ func (e *Engine) placeOneQuote(
 		e.mu.Unlock()
 		return
 	}
+	dynReserved := false
+	slotID := slotKeyStr(slot)
+	if cfg.DynamicSizing.Enabled && e.dynLedger != nil {
+		polyReserve := desired.BoundWorstMakerAmount
+		if polyReserve <= 0 {
+			polyReserve = desired.Shares * dynamicsizing.AlignPolyBuyPrice(desired.PolyAsk+cfg.DynamicSizing.PolyFirstHedgeSlippage)
+		}
+		okRes, resReason := e.dynLedger.TryReservePlace(slotID, pair.MapKey, desired.StakeUSDC, polyReserve)
+		if !okRes {
+			e.mu.Unlock()
+			logger.DebugZ(ctx, "maker_arb-dynamic-reserve-rejected",
+				zap.String("map_key", pair.MapKey),
+				zap.String("slot", slotID),
+				zap.String("reason", resReason))
+			return
+		}
+		dynReserved = true
+	}
 	e.mu.Unlock()
 
 	cid := fmt.Sprintf("mk%d_%d", now.Unix(), e.seq.Add(1))
 	if cfg.SimOrdersEnabled {
 		oid := "sim_sx_" + strconv.FormatInt(e.seq.Add(1), 36)
 		q := &ActiveQuote{
-			OrderID:        oid,
-			ClientOrderID:  cid,
-			MarketHash:     slot.MarketHash,
-			BuyYes:         slot.BuyYes,
-			Price:          desired.Price,
-			Shares:         desired.Shares,
-			StakeUSDC:      desired.StakeUSDC,
-			PolyRefAsk:     desired.PolyAsk,
-			PlacedAt:       now,
-			LastRepricedAt: now,
-			SimOrder:       true,
+			OrderID:               oid,
+			ClientOrderID:         cid,
+			MarketHash:            slot.MarketHash,
+			BuyYes:                slot.BuyYes,
+			Price:                 desired.Price,
+			Shares:                desired.Shares,
+			StakeUSDC:             desired.StakeUSDC,
+			InitialStakeUSDC:      desired.StakeUSDC,
+			PolyRefAsk:            desired.PolyAsk,
+			PolyMaxSignPrice:      desired.PolyMaxSignPrice,
+			BoundWalkWorstAsk:     desired.BoundWalkWorstAsk,
+			BoundWorstMakerAmount: desired.BoundWorstMakerAmount,
+			PlacedAt:              now,
+			LastRepricedAt:        now,
+			SimOrder:              true,
 		}
+		placed := false
 		e.mu.Lock()
 		if e.cancelEpoch == epoch && e.cfg.Enabled && e.cfg.SimOrdersEnabled && !e.globalTripped {
 			if _, ok := e.pairsByHash[slot.MarketHash]; ok {
 				if _, exists := e.activeQuotes[slot]; !exists {
 					e.activeQuotes[slot] = q
 					e.orderIDToSlot[oid] = slot
+					placed = true
+					if dynReserved {
+						e.dynOnOrderPlacedLocked(slotID, q, pair)
+					}
 				}
 			}
+		}
+		if dynReserved && !placed && e.dynLedger != nil {
+			e.dynLedger.AbortPendingPlace(slotID)
 		}
 		e.mu.Unlock()
 		logger.DebugZ(ctx, "maker_arb-sim-quote-placed",
@@ -530,11 +611,15 @@ func (e *Engine) placeOneQuote(
 			zap.Float64("stake_usdc", desired.StakeUSDC),
 			zap.Float64("shares", desired.Shares),
 			zap.Float64("poly_ask", desired.PolyAsk),
+			zap.Float64("poly_max_sign", desired.PolyMaxSignPrice),
 			zap.Float64("expected_edge", desired.ExpectedEdge))
 		return
 	}
 
 	if e.sx == nil {
+		if dynReserved && e.dynLedger != nil {
+			e.dynLedger.AbortPendingPlace(slotID)
+		}
 		return
 	}
 	placeStart := time.Now()
@@ -552,6 +637,9 @@ func (e *Engine) placeOneQuote(
 	e.mu.Unlock()
 	m.RecordSXPlace(time.Since(placeStart))
 	if err != nil {
+		if dynReserved && e.dynLedger != nil {
+			e.dynLedger.AbortPendingPlace(slotID)
+		}
 		logger.WarnZ(ctx, "maker_arb-sx-place-gtc-err",
 			zap.String("map_key", pair.MapKey),
 			zap.Bool("buy_yes", slot.BuyYes),
@@ -560,10 +648,16 @@ func (e *Engine) placeOneQuote(
 		return
 	}
 	if res == nil || strings.TrimSpace(res.OrderID) == "" {
+		if dynReserved && e.dynLedger != nil {
+			e.dynLedger.AbortPendingPlace(slotID)
+		}
 		return
 	}
 	// postOnly 撞盘直接被拒（POST_ONLY_WOULD_CROSS）时不记入活跃挂单
 	if strings.EqualFold(res.RawError, "POST_ONLY_WOULD_CROSS") || strings.EqualFold(res.State, "INACTIVE") || strings.EqualFold(res.State, "CANCELLED") {
+		if dynReserved && e.dynLedger != nil {
+			e.dynLedger.AbortPendingPlace(slotID)
+		}
 		logger.InfoZ(ctx, "maker_arb-sx-post-only-rejected",
 			zap.String("map_key", pair.MapKey),
 			zap.String("order_id", res.OrderID),
@@ -573,17 +667,21 @@ func (e *Engine) placeOneQuote(
 	}
 
 	q := &ActiveQuote{
-		OrderID:        res.OrderID,
-		ClientOrderID:  cid,
-		MarketHash:     slot.MarketHash,
-		BuyYes:         slot.BuyYes,
-		Price:          desired.Price,
-		Shares:         desired.Shares,
-		StakeUSDC:      desired.StakeUSDC,
-		PolyRefAsk:     desired.PolyAsk,
-		PlacedAt:       now,
-		LastRepricedAt: now,
-		SimOrder:       false,
+		OrderID:               res.OrderID,
+		ClientOrderID:         cid,
+		MarketHash:            slot.MarketHash,
+		BuyYes:                slot.BuyYes,
+		Price:                 desired.Price,
+		Shares:                desired.Shares,
+		StakeUSDC:             desired.StakeUSDC,
+		InitialStakeUSDC:      desired.StakeUSDC,
+		PolyRefAsk:            desired.PolyAsk,
+		PolyMaxSignPrice:      desired.PolyMaxSignPrice,
+		BoundWalkWorstAsk:     desired.BoundWalkWorstAsk,
+		BoundWorstMakerAmount: desired.BoundWorstMakerAmount,
+		PlacedAt:              now,
+		LastRepricedAt:        now,
+		SimOrder:              false,
 	}
 	e.mu.Lock()
 	_, pairStillActive := e.pairsByHash[slot.MarketHash]
@@ -598,12 +696,19 @@ func (e *Engine) placeOneQuote(
 	}
 	if abortReason != "" {
 		curCreds := e.creds
+		if dynReserved {
+			e.dynOnOrderPlacedLocked(slotID, q, pair)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
+		}
 		e.mu.Unlock()
 		e.cancelTracked(ctx, curCreds, q, abortReason)
 		return
 	}
 	e.activeQuotes[slot] = q
 	e.orderIDToSlot[res.OrderID] = slot
+	if dynReserved {
+		e.dynOnOrderPlacedLocked(slotID, q, pair)
+	}
 	e.mu.Unlock()
 	e.noteLiveQuote(q, pair)
 	logger.InfoZ(ctx, "maker_arb-sx-quote-placed",
@@ -620,6 +725,9 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 		return nil
 	}
 	if q.SimOrder {
+		e.mu.Lock()
+		e.dynOnCancelConfirmedLocked(q.OrderID, true)
+		e.mu.Unlock()
 		logger.DebugZ(ctx, "maker_arb-sim-quote-cancelled",
 			zap.String("order_id", q.OrderID),
 			zap.String("market_hash", q.MarketHash),
@@ -656,6 +764,9 @@ func (e *Engine) cancelOneQuote(ctx context.Context, creds AccountCreds, q *Acti
 		zap.String("market_hash", q.MarketHash),
 		zap.Bool("buy_yes", q.BuyYes),
 		zap.String("reason", reason))
+	e.mu.Lock()
+	e.dynOnCancelConfirmedLocked(q.OrderID, false)
+	e.mu.Unlock()
 	return nil
 }
 
@@ -678,6 +789,7 @@ func (e *Engine) restoreQuoteIfAbsent(q *ActiveQuote) {
 	}
 	e.activeQuotes[slot] = q
 	e.orderIDToSlot[q.OrderID] = slot
+	e.dynRestoreQuoteLocked(q.OrderID)
 }
 
 // cancelGone 只有回执明确把这张单放进 cancelled，或 notCancelled 的原因说明单子已经不在盘上，才算撤掉。
@@ -719,10 +831,12 @@ func (e *Engine) OnSXOrderUpdate(ctx context.Context, ev SXOrderEvent, now time.
 		return
 	}
 	if ev.Status == "ACTIVE" {
-		// 部分成交后同步更新本地剩余挂单本金与份额
+		// 部分成交后同步更新本地剩余挂单本金与份额（dynamic_sizing 开启时走单调四项守恒状态机，防乱序倒灌与双扣）
 		if ev.RemainingUSDC > 0 {
 			e.mu.Lock()
-			if slot, ok := e.orderIDToSlot[ev.OrderID]; ok {
+			if e.cfg.DynamicSizing.Enabled {
+				e.dynOnOrderUpdateLocked(ev.OrderID, ev.RemainingUSDC)
+			} else if slot, ok := e.orderIDToSlot[ev.OrderID]; ok {
 				if cur := e.activeQuotes[slot]; cur != nil && cur.OrderID == ev.OrderID {
 					cur.StakeUSDC = ev.RemainingUSDC
 					if cur.Price > 0 && cur.Price < 1 {
@@ -744,6 +858,15 @@ func (e *Engine) OnSXOrderUpdate(ctx context.Context, ev SXOrderEvent, now time.
 			delete(e.activeQuotes, slot)
 		}
 		delete(e.orderIDToSlot, ev.OrderID)
+	}
+	if e.cfg.DynamicSizing.Enabled {
+		reasonUp := strings.ToUpper(strings.TrimSpace(ev.InactiveReason))
+		if strings.Contains(reasonUp, "CANCEL") || strings.Contains(reasonUp, "EXPIRE") {
+			e.dynOnCancelConfirmedLocked(ev.OrderID, false)
+		} else {
+			// 非明确撤单（如 FILLED 引发 INACTIVE）：resting 归 0，未收齐成交额先冻结在 vanished，等待 fills_v3 或对账释放
+			e.dynOnOrderUpdateLocked(ev.OrderID, 0)
+		}
 	}
 	if ev.InactiveReason == "MARKET_HALTED" {
 		pair, exists := e.pairsByHash[ev.MarketHash]
@@ -811,6 +934,16 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 			ev.SnapPolyBidSz = s.BestBidSz
 		}
 	}
+	if cfg.DynamicSizing.Enabled {
+		if ev.BoundPolyMaxSignPrice <= 0 {
+			if slot, okSlot := e.orderIDToSlot[ev.OrderID]; okSlot {
+				if q := e.activeQuotes[slot]; q != nil && q.OrderID == ev.OrderID {
+					ev.BoundPolyMaxSignPrice = q.PolyMaxSignPrice
+				}
+			}
+		}
+		e.dynOnFillStartLocked(ev)
+	}
 	e.mu.Unlock()
 	if !ok {
 		return HedgeOutcome{FillID: ev.FillID, Failed: true, ErrMsg: "unknown_sx_market_hash"}
@@ -852,16 +985,19 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 	tripReason := ""
 
 	e.mu.Lock()
+	combinedCost := ev.StakeUSDC + outcome.PolyShares*outcome.PolyAvgPrice
+	if combinedCost <= 0 {
+		combinedCost = ev.StakeUSDC
+	}
 	if simMode {
 		e.simOrderCount.Add(1)
 	} else {
 		// realOrderCount 已在对冲开始前加过。这里只累计敞口。
-		combinedCost := ev.StakeUSDC + outcome.PolyShares*outcome.PolyAvgPrice
-		if combinedCost <= 0 {
-			combinedCost = ev.StakeUSDC
-		}
 		e.marketExposureUSDC[pair.MapKey] += combinedCost
 		e.totalExposureUSDC += combinedCost
+	}
+	if cfg.DynamicSizing.Enabled {
+		e.dynOnHedgeSettledLocked(ev.OrderID, pair.MapKey, ev.StakeUSDC, combinedCost, outcome)
 	}
 
 	if outcome.FullyHedged {
@@ -870,17 +1006,23 @@ func (e *Engine) OnSXFill(ctx context.Context, ev SXFillEvent) HedgeOutcome {
 		if outcome.SimOrder && outcome.LockedPnLUSDC < -1e-6 {
 			e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
 		}
+	} else if outcome.DustPooled {
+		// 分支 2：极小本金受控碎单池，绝不误触全局熔断。
 	} else {
-		e.consecutiveHedgeFail++
-		e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
-		if cfg.MaxConsecutiveHedgeFail > 0 && e.consecutiveHedgeFail >= cfg.MaxConsecutiveHedgeFail {
-			needCancelAll = true
-			if !e.globalTripped {
-				e.globalTripped = true
-				e.globalTripReason = fmt.Sprintf("consecutive_hedge_fail_%d", e.consecutiveHedgeFail)
-			}
-			if tripReason == "" {
-				tripReason = e.globalTripReason
+		if outcome.HaltedDirection && outcome.PolyTokenID != "" {
+			e.haltedTokens[outcome.PolyTokenID] = true
+		} else {
+			e.consecutiveHedgeFail++
+			e.marketCooldownUntil[pair.MapKey] = now.Add(cfg.HedgeFailCooldown())
+			if cfg.MaxConsecutiveHedgeFail > 0 && e.consecutiveHedgeFail >= cfg.MaxConsecutiveHedgeFail {
+				needCancelAll = true
+				if !e.globalTripped {
+					e.globalTripped = true
+					e.globalTripReason = fmt.Sprintf("consecutive_hedge_fail_%d", e.consecutiveHedgeFail)
+				}
+				if tripReason == "" {
+					tripReason = e.globalTripReason
+				}
 			}
 		}
 	}
@@ -925,20 +1067,30 @@ func (e *Engine) consumeSimQuoteLocked(slot quoteSlotKey, q *ActiveQuote, fillSh
 		ReturnUSDC:          fillShares,
 		NetReturnUSDC:       fillShares,
 		NetShares:           fillShares,
-		AvgPrice:            q.Price,
-		ClientOrderID:       q.ClientOrderID,
-		ReceivedAt:          now,
+		AvgPrice:              q.Price,
+		ClientOrderID:         q.ClientOrderID,
+		ReceivedAt:            now,
+		BoundPolyMaxSignPrice: q.PolyMaxSignPrice,
 	}
 	// 全额模拟成交或残余不足最小门槛时移出模拟簿；否则按部分成交扣减剩余（场景 4）
 	remShares := q.Shares - fillShares
 	remStake := remShares * q.Price
-	if fillShares >= q.Shares*0.999 || remShares < 1.0 || remStake < 1.0 {
+	removedFromBook := fillShares >= q.Shares*0.999 || remShares < 1.0 || remStake < 1.0
+	if removedFromBook {
 		delete(e.activeQuotes, slot)
 		delete(e.orderIDToSlot, q.OrderID)
 	} else {
 		q.Shares = remShares
 		q.StakeUSDC = remStake
 		q.LastSimPartialAt = now
+	}
+	if e.cfg.DynamicSizing.Enabled {
+		// dynamic_sizing 下统一走 OrderStateMachine（按 fillID 幂等，后续 OnSXFill 不双扣）
+		e.dynOnFillStartLocked(ev)
+		if removedFromBook {
+			// 若模拟盘因剩余不足 $1 直接摘除虚拟挂单，同步确认剩余残渣已撤，防止僵尸 RestingSX 永久锁住槽位。
+			e.dynOnCancelConfirmedLocked(q.OrderID, true)
+		}
 	}
 	return ev
 }
@@ -1014,21 +1166,38 @@ func (e *Engine) TickWatchdog(ctx context.Context, now time.Time) {
 			toCancel = append(toCancel, cancelItem{q: q, reason: "pair_missing"})
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
 			continue
 		}
 		if reason := e.checkTradeGateLocked(pair, cfg, creds, now); reason != "" {
 			toCancel = append(toCancel, cancelItem{q: q, reason: reason})
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
 			continue
 		}
 		hedgeToken, _ := pair.HedgeTokenForSide(slot.BuyYes)
+		if cfg.DynamicSizing.Enabled && hedgeToken != "" && e.haltedTokens[hedgeToken] {
+			toCancel = append(toCancel, cancelItem{q: q, reason: "dyn_dust_exposure_halted"})
+			delete(e.activeQuotes, slot)
+			delete(e.orderIDToSlot, q.OrderID)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
+			continue
+		}
 		snap := e.polyBooks[hedgeToken]
-		health := e.quoteHealthLocked(hedgeToken, snap, q.Shares, now, cfg)
+		var health HealthCheckResult
+		if cfg.DynamicSizing.Enabled {
+			feedOK, feedReason := e.polyFeedAliveLocked(hedgeToken, snap, now, cfg)
+			okBasic, basicReason := dynamicsizing.CheckBasicBookHealth(snap.ToDynamicBook(), feedOK, feedReason, cfg.EffectiveDynamicSizing())
+			health = HealthCheckResult{Healthy: okBasic, Reason: basicReason}
+		} else {
+			health = e.quoteHealthLocked(hedgeToken, snap, q.Shares, now, cfg)
+		}
 		if !health.Healthy {
 			toCancel = append(toCancel, cancelItem{q: q, reason: health.Reason})
 			delete(e.activeQuotes, slot)
 			delete(e.orderIDToSlot, q.OrderID)
+			e.dynMarkCancelInFlightLocked(q.OrderID)
 		}
 	}
 	e.mu.Unlock()
@@ -1279,6 +1448,10 @@ func (e *Engine) ReconcileExchangeOrders(
 				e.OnSXFill(ctx, ev)
 			}
 		}
+		// 对账补齐全部缺失成交后，确认该失踪单余量已撤销，释放冻结的 Vanished 额度。
+		e.mu.Lock()
+		e.dynOnCancelConfirmedLocked(q.OrderID, true)
+		e.mu.Unlock()
 	}
 	return orphanCancelled, missingReconciled
 }
@@ -1297,6 +1470,7 @@ func (e *Engine) CancelAllActive(ctx context.Context, reason string) {
 		if !q.SimOrder {
 			hasReal = true
 		}
+		e.dynMarkCancelInFlightLocked(q.OrderID)
 	}
 	e.mu.Unlock()
 
@@ -1355,6 +1529,7 @@ func (e *Engine) CancelAllActive(ctx context.Context, reason string) {
 		}
 		delete(e.activeQuotes, slot)
 		delete(e.orderIDToSlot, q.OrderID)
+		e.dynOnCancelConfirmedLocked(q.OrderID, q.SimOrder)
 	}
 	e.mu.Unlock()
 	if len(stillLive) > 0 {

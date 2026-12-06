@@ -150,8 +150,14 @@ func buildPolyOrderBookWS(pair *QuotePair, snap PolyBookSnapshot) *persistentent
 	if snap.BestBid > 0 && snap.BestBidSz > 0 {
 		bids = append(bids, book.Level{Price: snap.BestBid, Size: snap.BestBidSz})
 	}
-	asks := make([]book.Level, 0, 1)
-	if snap.BestAsk > 0 && snap.BestAskSz > 0 {
+	asks := make([]book.Level, 0, len(snap.Asks)+1)
+	if len(snap.Asks) > 0 {
+		for _, lv := range snap.Asks {
+			if lv.Price > 0 && lv.Size > 0 {
+				asks = append(asks, book.Level{Price: lv.Price, Size: lv.Size})
+			}
+		}
+	} else if snap.BestAsk > 0 && snap.BestAskSz > 0 {
 		asks = append(asks, book.Level{Price: snap.BestAsk, Size: snap.BestAskSz})
 	}
 	row := &persistententity.OrderBookWS{

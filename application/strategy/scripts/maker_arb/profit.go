@@ -83,7 +83,11 @@ func ComputeSettlement(sxShares, polyShares, sxNotional, polyNotional, sxFee, po
 	}
 	status := "FAILED"
 	if sxShares > 1e-8 && polyShares > 1e-8 {
-		status = "FULL"
+		if polyShares+1e-9 >= sxShares*0.99 {
+			status = "FULL"
+		} else {
+			status = "PARTIAL"
+		}
 	}
 	out := Settlement{
 		Status: status, SXShares: sxShares, PolyShares: polyShares,

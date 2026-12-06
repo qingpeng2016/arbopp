@@ -11,13 +11,14 @@ import (
 
 // journalQuote 进程活着时记下的一笔实盘 SX 挂单。重启后用它找回已经成交、但交易所活跃列表里已经消失的单。
 type journalQuote struct {
-	OrderID       string    `json:"order_id"`
-	ClientOrderID string    `json:"client_order_id"`
-	MarketHash    string    `json:"market_hash"`
-	BuyYes        bool      `json:"buy_yes"`
-	Price         float64   `json:"price"`
-	PlacedAt      time.Time `json:"placed_at"`
-	Pair          QuotePair `json:"pair"`
+	OrderID          string    `json:"order_id"`
+	ClientOrderID    string    `json:"client_order_id"`
+	MarketHash       string    `json:"market_hash"`
+	BuyYes           bool      `json:"buy_yes"`
+	Price            float64   `json:"price"`
+	PolyMaxSignPrice float64   `json:"poly_max_sign_price,omitempty"`
+	PlacedAt         time.Time `json:"placed_at"`
+	Pair             QuotePair `json:"pair"`
 }
 
 const quoteJournalCap = 200

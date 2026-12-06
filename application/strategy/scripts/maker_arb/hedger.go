@@ -13,6 +13,7 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
 	cryptoPredictionEnum "github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -124,15 +125,13 @@ func (c *realPolyHedgeClient) PlaceBuyFAK(
 	filled := 0.0
 	avgPx := alignedPx
 	status := strings.ToLower(strings.TrimSpace(string(resp.Status)))
-	switch status {
-	case "filled", "matched":
-		filled = alignedSz
-	}
+	// P0-1: 绝不把 matched/filled 直接等同于请求量 alignedSz（FAK 部分成交也会返回 matched），
+	// 必须以 GetOrderById 回查确认的 SizeMatched 以及 GetTrades 真实成交均价为准。
 	if oid != "" {
-		filled, avgPx, status = c.readPolyFill(callCtx, acc, oid, filled, avgPx, status)
+		filled, avgPx, status = c.readPolyFill(callCtx, acc, oid, req.TokenID, filled, avgPx, status)
 	}
 	if filled <= 0 && oid != "" && !polyStatusTerminalZero(status) {
-		filled, avgPx, status = c.pollPolyFAKFill(callCtx, acc, oid, avgPx, status)
+		filled, avgPx, status = c.pollPolyFAKFill(callCtx, acc, oid, req.TokenID, avgPx, status)
 	}
 	if oid != "" && !polyStatusTerminalZero(status) && status != "filled" && status != "matched" {
 		// 滚球 FAK 会先回 delayed，马上查单是空的。这时再下一张全额单，两张都会成交。
@@ -155,24 +154,61 @@ func polyStatusTerminalZero(status string) bool {
 	}
 }
 
-func (c *realPolyHedgeClient) readPolyFill(ctx context.Context, acc httpentity.PolymarketAccount, oid string, filled, avgPx float64, status string) (float64, float64, string) {
+func (c *realPolyHedgeClient) readPolyFill(ctx context.Context, acc httpentity.PolymarketAccount, oid, tokenID string, filled, avgPx float64, status string) (float64, float64, string) {
 	detail, err := c.repo.GetOrderById(ctx, httpentity.GetOrderReq{OrderID: oid}, acc)
 	if err != nil || detail == nil {
 		return filled, avgPx, status
 	}
-	if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m > filled {
+	if m, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.SizeMatched), 64); perr == nil && m >= 0 {
 		filled = m
-	}
-	if px, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr == nil && px > 0 && px < 1 {
-		avgPx = px
 	}
 	if st := strings.ToLower(strings.TrimSpace(string(detail.Order.Status))); st != "" {
 		status = st
 	}
+	// 优先用 GetTrades 计算真实成交 VWAP，避免用订单限价 detail.Order.Price 虚算成本。
+	if filled > 0 {
+		if vwap := c.queryRealTradeVWAP(ctx, acc, oid, tokenID); vwap > 0 && vwap < 1 {
+			avgPx = vwap
+			return filled, avgPx, status
+		}
+	}
+	if px, perr := strconv.ParseFloat(strings.TrimSpace(detail.Order.Price), 64); perr == nil && px > 0 && px < 1 {
+		avgPx = px
+	}
 	return filled, avgPx, status
 }
 
-func (c *realPolyHedgeClient) pollPolyFAKFill(ctx context.Context, acc httpentity.PolymarketAccount, oid string, avgPx float64, status string) (float64, float64, string) {
+func (c *realPolyHedgeClient) queryRealTradeVWAP(ctx context.Context, acc httpentity.PolymarketAccount, oid, tokenID string) float64 {
+	if c == nil || c.repo == nil || strings.TrimSpace(oid) == "" {
+		return 0
+	}
+	trResp, err := c.repo.GetTrades(ctx, httpentity.GetTradesReq{TokenID: tokenID, Limit: 100}, acc)
+	if err != nil || trResp == nil || len(trResp.Trades) == 0 {
+		return 0
+	}
+	var notional, qty float64
+	for _, tr := range trResp.Trades {
+		if !strings.EqualFold(strings.TrimSpace(tr.TakerOrderID), strings.TrimSpace(oid)) {
+			continue
+		}
+		sz, err1 := strconv.ParseFloat(strings.TrimSpace(tr.Size), 64)
+		px, err2 := strconv.ParseFloat(strings.TrimSpace(tr.Price), 64)
+		if err1 == nil && err2 == nil && sz > 0 && px > 0 && px < 1 {
+			notional += sz * px
+			qty += sz
+		}
+	}
+	if qty <= 0 {
+		return 0
+	}
+	vwap := notional / qty
+	if vwap <= 0 || vwap >= 1 || math.IsNaN(vwap) || math.IsInf(vwap, 0) {
+		return 0
+	}
+	return vwap
+}
+
+func (c *realPolyHedgeClient) pollPolyFAKFill(ctx context.Context, acc httpentity.PolymarketAccount, oid, tokenID string, avgPx float64, status string) (float64, float64, string) {
 	filled := 0.0
 	deadline := time.Now().Add(polyFAKConfirmWait)
 	if dl, ok := ctx.Deadline(); ok && dl.Add(-200*time.Millisecond).Before(deadline) {
@@ -186,7 +222,7 @@ func (c *realPolyHedgeClient) pollPolyFAKFill(ctx context.Context, acc httpentit
 			return filled, avgPx, status
 		case <-timer.C:
 		}
-		filled, avgPx, status = c.readPolyFill(ctx, acc, oid, filled, avgPx, status)
+		filled, avgPx, status = c.readPolyFill(ctx, acc, oid, tokenID, filled, avgPx, status)
 		if filled > 0 && (status == "filled" || status == "matched" || polyStatusTerminalZero(status)) {
 			return filled, avgPx, status
 		}
@@ -225,6 +261,15 @@ func (r *dbOrderRecorder) RecordOrders(ctx context.Context, rows []*persistenten
 	return r.repo.BatchCreate(ctx, nil, rows)
 }
 
+// PolyHedgeShot 记录单枪 Polymarket FAK 对冲的独立订单号与真实成交明细（供多枪落库与对账精确核对）。
+type PolyHedgeShot struct {
+	OrderID       string
+	RequestShares float64
+	FilledShares  float64
+	AvgPrice      float64
+	FeeUSDC       float64
+}
+
 // HedgeOutcome 单笔 SX Maker 成交触发 Polymarket 对冲后的完整结果。
 type HedgeOutcome struct {
 	FillID          string
@@ -234,11 +279,15 @@ type HedgeOutcome struct {
 	FullyHedged     bool
 	PartiallyHedged bool
 	Failed          bool
+	DustPooled      bool            // 分支 2：极小本金碎单暂存受控碎单池（绝不触发全局熔断）
+	HaltedDirection bool            // 分支 3：无法凑单且高裸露，须立即停挂该方向并告警
 	SXShares        float64
 	SXStakeUSDC     float64
 	SXAvgPrice      float64
 	PolyTokenID     string
 	PolyOrderID     string
+	PolyOrderIDs    []string        // 每枪独立保留的 Poly 订单号
+	PolyShots       []PolyHedgeShot // 每枪独立成交明细（>1 枪时逐行写入 orders 表）
 	PolyShares      float64
 	PolyAvgPrice    float64
 	PolyFeeUSDC     float64
@@ -259,6 +308,28 @@ type Hedger struct {
 	processedFill       map[string]time.Time
 	hedgedSharesByOrder map[string]float64 // orderID → 已触发对冲的 SX 份额（防止对账补偿与 WS 推送双重对冲）
 	onLiveFill          func(ctx context.Context)
+	tracker             *dynamicsizing.HedgeTracker
+	emergencyBufFn      func() float64
+	consumeEmergencyFn  func(float64) bool
+	releaseEmergencyFn  func(float64)
+}
+
+// SetDynamicTracker 注入动态份额子模块的强持久化净缺口/碎单追踪器及应急缓冲回调。
+func (h *Hedger) SetDynamicTracker(
+	tracker *dynamicsizing.HedgeTracker,
+	emergencyBufFn func() float64,
+	consumeEmergencyFn func(float64) bool,
+	releaseEmergencyFn func(float64),
+) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.tracker = tracker
+	h.emergencyBufFn = emergencyBufFn
+	h.consumeEmergencyFn = consumeEmergencyFn
+	h.releaseEmergencyFn = releaseEmergencyFn
+	h.mu.Unlock()
 }
 
 // SetSimDelayWait 仅模拟盘单测使用：注入自定义滚球延迟等待函数（实盘完全不会调用）。
@@ -405,6 +476,10 @@ func (h *Hedger) HedgeFill(
 	if !hasSnap || !(baseAsk > 0 && baseAsk < 1) {
 		// 盘口暂缺时按理论互补价兜底
 		baseAsk = math.Max(0.01, math.Min(0.98, 1.0-fill.AvgPrice))
+	}
+
+	if cfg.DynamicSizing.Enabled {
+		return h.hedgeFillDynamic(ctx, pair, fill, out, hedgeToken, polySide, polyAcc, polyAccOK, getLatestPolyBook, snap, hasSnap, baseAsk, cfg, simMode, now)
 	}
 
 	var polyOrderID string
@@ -615,33 +690,76 @@ func (h *Hedger) persistPairOrders(
 		Node:                    h.node,
 		SentAt:                  now,
 	}
-	polyRow := &persistententity.ArbBinaryOrder{
-		StrategyType:            TaskName,
-		ArbOppNo:                oppNo,
-		MapKey:                  pair.MapKey,
-		SideNo:                  2,
-		Platform:                appcommon.PlatformPolymarket,
-		PlatformMarketOutcomeID: pair.PolyConditionID,
-		TokenID:                 out.PolyTokenID,
-		ClientOrderID:           "mkh_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatInt(seq, 36),
-		PlatformOrderID:         out.PolyOrderID,
-		Side:                    polySide,
-		Action:                  "BUY",
-		Price:                   decimal.NewFromFloat(out.PolyAvgPrice),
-		Qty:                     decimal.NewFromFloat(fill.NetShares),
-		TradeQty:                decimal.NewFromFloat(out.PolyShares),
-		TradePrice:              decimal.NewFromFloat(out.PolyAvgPrice),
-		TradeAmount:             decimal.NewFromFloat(out.PolyShares * out.PolyAvgPrice),
-		Fee:                     decimal.NewFromFloat(out.PolyFeeUSDC),
-		Status:                  polyStatus,
-		OrderTrigger:            persistententity.OrderTriggerLocal,
-		IsSim:                   isSim,
-		Node:                    h.node,
-		ErrMsg:                  out.ErrMsg,
-		SentAt:                  now,
+	rows := make([]*persistententity.ArbBinaryOrder, 0, 1+max(1, len(out.PolyShots)))
+	rows = append(rows, sxRow)
+	if len(out.PolyShots) > 1 {
+		for idx, shot := range out.PolyShots {
+			st := "FILLED"
+			if shot.FilledShares <= 0 {
+				st = "NO_FILL"
+			} else if shot.RequestShares > 0 && shot.FilledShares+1e-6 < shot.RequestShares*0.99 {
+				st = "PARTIAL"
+			}
+			rows = append(rows, &persistententity.ArbBinaryOrder{
+				StrategyType:            TaskName,
+				ArbOppNo:                oppNo,
+				MapKey:                  pair.MapKey,
+				SideNo:                  uint8(2 + idx),
+				Platform:                appcommon.PlatformPolymarket,
+				PlatformMarketOutcomeID: pair.PolyConditionID,
+				TokenID:                 out.PolyTokenID,
+				ClientOrderID:           fmt.Sprintf("mkh_%s_%s_%d", strconv.FormatInt(now.UnixNano(), 36), strconv.FormatInt(seq, 36), idx+1),
+				PlatformOrderID:         shot.OrderID,
+				Side:                    polySide,
+				Action:                  "BUY",
+				Price:                   decimal.NewFromFloat(shot.AvgPrice),
+				Qty:                     decimal.NewFromFloat(shot.RequestShares),
+				TradeQty:                decimal.NewFromFloat(shot.FilledShares),
+				TradePrice:              decimal.NewFromFloat(shot.AvgPrice),
+				TradeAmount:             decimal.NewFromFloat(shot.FilledShares * shot.AvgPrice),
+				Fee:                     decimal.NewFromFloat(shot.FeeUSDC),
+				Status:                  st,
+				OrderTrigger:            persistententity.OrderTriggerLocal,
+				IsSim:                   isSim,
+				Node:                    h.node,
+				ErrMsg:                  out.ErrMsg,
+				SentAt:                  now,
+			})
+		}
+	} else {
+		polyRow := &persistententity.ArbBinaryOrder{
+			StrategyType:            TaskName,
+			ArbOppNo:                oppNo,
+			MapKey:                  pair.MapKey,
+			SideNo:                  2,
+			Platform:                appcommon.PlatformPolymarket,
+			PlatformMarketOutcomeID: pair.PolyConditionID,
+			TokenID:                 out.PolyTokenID,
+			ClientOrderID:           "mkh_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatInt(seq, 36),
+			PlatformOrderID:         out.PolyOrderID,
+			Side:                    polySide,
+			Action:                  "BUY",
+			Price:                   decimal.NewFromFloat(out.PolyAvgPrice),
+			Qty:                     decimal.NewFromFloat(fill.NetShares),
+			TradeQty:                decimal.NewFromFloat(out.PolyShares),
+			TradePrice:              decimal.NewFromFloat(out.PolyAvgPrice),
+			TradeAmount:             decimal.NewFromFloat(out.PolyShares * out.PolyAvgPrice),
+			Fee:                     decimal.NewFromFloat(out.PolyFeeUSDC),
+			Status:                  polyStatus,
+			OrderTrigger:            persistententity.OrderTriggerLocal,
+			IsSim:                   isSim,
+			Node:                    h.node,
+			ErrMsg:                  out.ErrMsg,
+			SentAt:                  now,
+		}
+		rows = append(rows, polyRow)
 	}
-	_ = h.recorder.RecordOrders(ctx, []*persistententity.ArbBinaryOrder{sxRow, polyRow})
+	_ = h.recorder.RecordOrders(ctx, rows)
 	if pr, ok := h.recorder.(ProfitRecorder); ok {
+		maxSharesRef := cfg.MaxQuoteShares
+		if cfg.DynamicSizing.Enabled {
+			maxSharesRef = cfg.EffectiveDynamicSizing().Stage(pair.IsLive(now)).MaxQuoteShares
+		}
 		_ = pr.RecordProfit(ctx, BuildMakerArbProfit(ProfitInput{
 			ArbOppNo:       oppNo,
 			MapKey:         pair.MapKey,
@@ -665,7 +783,7 @@ func (h *Hedger) persistPairOrders(
 			SXAsk:          fill.SnapSXAsk,
 			SXAskSz:        fill.SnapSXAskSz,
 			MinQuoteShares: cfg.MinQuoteShares,
-			MaxQuoteShares: cfg.MaxQuoteShares,
+			MaxQuoteShares: maxSharesRef,
 			FilledAt:       now,
 			SettleAt:       pair.EventEndTime,
 		}))
