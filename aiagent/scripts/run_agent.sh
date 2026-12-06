@@ -5,15 +5,19 @@
 #   IP=<服务器IP>          必选（或使用 aiagent/.env 的 DEFAULT_TARGET_IP）
 #   INTERVAL=<秒>          正常无问题时的巡检间隔，单位：秒（默认 300 秒）
 #   ALERT_INTERVAL=<秒>    上次发现问题时的快速复检间隔，单位：秒（默认 60 秒；兼容 ERR_INTERVAL）
+#   TIME=<时间|now>        分析起点时间：所有日志/订单/盈亏/数据仅分析该时间点之后
+#                          - TIME=now（或 time=now）：锁定为本脚本启动的精确时刻（UTC）
+#                          - 指定时间：如 TIME="2026-12-06 16:30:00" 或 TIME="2026-12-07T00:30:00+08:00" 或 TIME="-30m"
+#                          - 不传默认近 24 小时
 #   BRANCH=<分支>          部署分支（默认 v3）
 #   ONCE=1                 仅执行 1 轮全流程巡检并发送 Lark 群通知后退出
 #   BG=1                   后台常驻启动，日志写入 aiagent/state/agent_<IP>.log
 #   NO_LARK=1              本次不发送 Lark 通知（仅本地演练）
 #
 # 启动示例：
-#   ./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60
-#   ./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 BG=1
-#   ./aiagent/scripts/run_agent.sh --ip 54.170.28.253 --interval 300 --alert-interval 60 --once
+#   ./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 time=now
+#   ./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 TIME="2026-12-06 16:30:00" BG=1
+#   ./aiagent/scripts/run_agent.sh --ip 54.170.28.253 --interval 300 --alert-interval 60 --time now --once
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -34,12 +38,13 @@ fi
 TARGET_IP="${IP:-${DEFAULT_TARGET_IP:-}}"
 INTERVAL_SEC="${INTERVAL:-${DEFAULT_INTERVAL_SEC:-300}}"
 ALERT_INTERVAL_SEC="${ALERT_INTERVAL:-${ERR_INTERVAL:-${DEFAULT_ALERT_INTERVAL_SEC:-60}}}"
+TIME_RAW="${TIME:-${time:-${SINCE:-${DEFAULT_SINCE_TIME:-}}}}"
 DEPLOY_BRANCH="${BRANCH:-${DEPLOY_BRANCH:-v3}}"
 RUN_ONCE="${ONCE:-0}"
 RUN_BG="${BG:-0}"
 SKIP_LARK="${NO_LARK:-0}"
 
-# 同时兼容 IP=xxx INTERVAL=xxx ALERT_INTERVAL=xxx 和 --ip/--interval/--alert-interval 写法
+# 同时兼容 IP=xxx INTERVAL=xxx ALERT_INTERVAL=xxx time=now 和 --ip/--interval/--alert-interval/--time 写法
 while [[ $# -gt 0 ]]; do
   case "$1" in
     IP=*|ip=*)
@@ -52,6 +57,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     ALERT_INTERVAL=*|alert_interval=*|ERR_INTERVAL=*|err_interval=*)
       ALERT_INTERVAL_SEC="${1#*=}"
+      shift
+      ;;
+    TIME=*|time=*|SINCE=*|since=*)
+      TIME_RAW="${1#*=}"
       shift
       ;;
     BRANCH=*|branch=*)
@@ -80,6 +89,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --alert-interval|--err-interval)
       ALERT_INTERVAL_SEC="${2:-60}"
+      shift 2
+      ;;
+    --time|--since)
+      TIME_RAW="${2:-}"
       shift 2
       ;;
     --branch)
@@ -125,6 +138,48 @@ if ! [[ "$ALERT_INTERVAL_SEC" =~ ^[0-9]+$ ]] || [[ "$ALERT_INTERVAL_SEC" -lt 10 
   exit 2
 fi
 
+# 解析分析起点时间 TIME：若是 now 则在此刻一次性锁定为 UTC YYYY-MM-DD HH:MM:SS，整个循环会话沿用同一时间起点
+SINCE_UTC=""
+if [[ -n "$TIME_RAW" ]]; then
+  SINCE_UTC="$(python3 - "$TIME_RAW" <<'PY'
+import datetime, re, sys
+
+raw = sys.argv[1].strip()
+now = datetime.datetime.now(datetime.timezone.utc)
+
+if raw.lower() == "now":
+    print(now.strftime("%Y-%m-%d %H:%M:%S"))
+    sys.exit(0)
+
+# 相对时间如 -30m / 30m / -2h / -1d
+m = re.fullmatch(r"-?(\d+)([smhdSMHD])", raw)
+if m:
+    val = int(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    t = now - datetime.timedelta(seconds=val * mult)
+    print(t.strftime("%Y-%m-%d %H:%M:%S"))
+    sys.exit(0)
+
+# ISO8601 / RFC3339（含时区偏移如 +08:00 或 Z）
+iso = raw.replace("Z", "+00:00").replace(" ", "T")
+try:
+    dt = datetime.datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    else:
+        dt = dt.astimezone(datetime.timezone.utc)
+    print(dt.strftime("%Y-%m-%d %H:%M:%S"))
+    sys.exit(0)
+except Exception:
+    pass
+
+sys.stderr.write(f"错误：无法解析 TIME 参数 '{raw}'（支持 now / -30m / '2026-12-06 16:30:00' / '2026-12-07T00:30:00+08:00'）\n")
+sys.exit(2)
+PY
+  )"
+fi
+
 SAFE_IP="${TARGET_IP//./_}"
 PID_FILE="$STATE/agent_${SAFE_IP}.pid"
 LOG_FILE="$STATE/agent_${SAFE_IP}.log"
@@ -143,10 +198,10 @@ if [[ "$RUN_BG" == "1" ]]; then
       exit 0
     fi
   fi
-  nohup "$0" IP="$TARGET_IP" INTERVAL="$INTERVAL_SEC" ALERT_INTERVAL="$ALERT_INTERVAL_SEC" BRANCH="$DEPLOY_BRANCH" ONCE="$RUN_ONCE" NO_LARK="$SKIP_LARK" BG=0 \
+  nohup "$0" IP="$TARGET_IP" INTERVAL="$INTERVAL_SEC" ALERT_INTERVAL="$ALERT_INTERVAL_SEC" TIME="$SINCE_UTC" BRANCH="$DEPLOY_BRANCH" ONCE="$RUN_ONCE" NO_LARK="$SKIP_LARK" BG=0 \
     >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
-  echo "已启动全流程巡检 Agent: IP=$TARGET_IP INTERVAL=${INTERVAL_SEC}s ALERT_INTERVAL=${ALERT_INTERVAL_SEC}s PID=$(cat "$PID_FILE")"
+  echo "已启动全流程巡检 Agent: IP=$TARGET_IP INTERVAL=${INTERVAL_SEC}s ALERT_INTERVAL=${ALERT_INTERVAL_SEC}s SINCE_UTC=${SINCE_UTC:-last_24h} PID=$(cat "$PID_FILE")"
   echo "日志文件: $LOG_FILE"
   echo "最新报告: $REPORT_MD"
   echo "停止命令: kill \$(cat $PID_FILE)"
@@ -161,11 +216,11 @@ fi
 
 chmod +x "$AIAGENT/scripts/collect_remote.sh" "$AIAGENT/scripts/mark_processed.sh" "$AIAGENT/scripts/notify_lark.sh" 2>/dev/null || true
 
-if [[ ! -f "$LAST_ID_FILE" ]]; then
+if [[ ! -f "$LAST_ID_FILE" || -n "$SINCE_UTC" ]]; then
   echo "0" >"$LAST_ID_FILE"
 fi
 
-echo "[aiagent] 启动全流程巡检循环: IP=$TARGET_IP INTERVAL=${INTERVAL_SEC}s ALERT_INTERVAL=${ALERT_INTERVAL_SEC}s BRANCH=$DEPLOY_BRANCH LARK=$([[ "$SKIP_LARK" == "1" ]] && echo OFF || echo ON)"
+echo "[aiagent] 启动全流程巡检循环: IP=$TARGET_IP INTERVAL=${INTERVAL_SEC}s ALERT_INTERVAL=${ALERT_INTERVAL_SEC}s SINCE_UTC=${SINCE_UTC:-last_24h} BRANCH=$DEPLOY_BRANCH LARK=$([[ "$SKIP_LARK" == "1" ]] && echo OFF || echo ON)"
 
 ROUND=0
 while true; do
@@ -174,15 +229,18 @@ while true; do
   LAST_ID="$(tr -d '[:space:]' <"$LAST_ID_FILE" || echo 0)"
   [[ -z "$LAST_ID" ]] && LAST_ID=0
 
-  echo "[aiagent] [$TS] === 第 ${ROUND} 轮巡检开始 (IP=$TARGET_IP) ==="
+  echo "[aiagent] [$TS] === 第 ${ROUND} 轮巡检开始 (IP=$TARGET_IP SINCE=${SINCE_UTC:-last_24h}) ==="
 
-  # 1. 只读 SSH 采集远端主机、进程、日志与全内存快照
-  "$AIAGENT/scripts/collect_remote.sh" "$TARGET_IP" "$HOST_JSON" || true
+  # 1. 只读 SSH 采集远端主机、进程、起点后日志与全内存快照
+  "$AIAGENT/scripts/collect_remote.sh" "$TARGET_IP" "$HOST_JSON" "$SINCE_UTC" || true
 
   # 2. 全库 + 远端综合分析 + 生成报告 + 发送全流程 Lark 群卡片
   LARK_ARGS=()
   if [[ "$SKIP_LARK" != "1" ]]; then
     LARK_ARGS+=(-send-lark)
+  fi
+  if [[ -n "$SINCE_UTC" ]]; then
+    LARK_ARGS+=(-since "$SINCE_UTC")
   fi
 
   OUT="$(

@@ -226,6 +226,7 @@ type FullInspectionReport struct {
 	IntervalSec      int               `json:"interval_sec"`
 	AlertIntervalSec int               `json:"alert_interval_sec"`
 	NextIntervalSec  int               `json:"next_interval_sec"`
+	SinceUTC         string            `json:"since_utc"`
 	InspectedAt      string            `json:"inspected_at"`
 	OverallSeverity  string            `json:"overall_severity"` // OK / P2 / P1 / P0
 	NeedsAgentWake   bool              `json:"needs_agent_wake"`
@@ -241,6 +242,7 @@ func main() {
 		round            = flag.Int("round", 1, "Inspection round number")
 		intervalSec      = flag.Int("interval", 300, "Normal inspection interval in seconds")
 		alertIntervalSec = flag.Int("alert-interval", 60, "Fast re-check interval in seconds when issue detected")
+		sinceRaw         = flag.String("since", "", "Analysis start time (UTC 'YYYY-MM-DD HH:MM:SS', RFC3339, or 'now'; empty=last 24h)")
 		hostJSON         = flag.String("host-json", "", "Path to remote host JSON collected by collect_remote.sh")
 		lastOrderID = flag.Int64("last-order-id", 0, "Previous max orders.id for detecting new opps")
 		reportJSON  = flag.String("report-json", "", "Output path for full JSON report")
@@ -285,6 +287,7 @@ func main() {
 	}
 
 	now := time.Now().UTC()
+	sinceTime, sinceStr := resolveSinceTime(*sinceRaw, now)
 	alertIv := *alertIntervalSec
 	if alertIv <= 0 {
 		alertIv = *intervalSec
@@ -295,8 +298,10 @@ func main() {
 		IntervalSec:      *intervalSec,
 		AlertIntervalSec: alertIv,
 		NextIntervalSec:  *intervalSec,
+		SinceUTC:         sinceStr,
 		InspectedAt:      now.Format(time.RFC3339),
 		OverallSeverity:  "OK",
+		WakeReasons:      []string{},
 	}
 
 	// 1. 解析远端主机与进程、快照
@@ -322,9 +327,9 @@ func main() {
 		}
 	}
 
-	// 2. 全库巡检（支持按 IP 自动选择专属 DSN，回退 MYSQL_DSN）
+	// 2. 全库巡检（支持按 IP 自动选择专属 DSN，回退 MYSQL_DSN；所有订单/盈亏/数据严格从 sinceTime 起统计）
 	dsn := resolveDSNForIP(targetIP)
-	report.DB = inspectDB(dsn, *lastOrderID, now)
+	report.DB = inspectDB(dsn, *lastOrderID, sinceTime, sinceStr, now)
 
 	// 3. 综合诊断定级（P0 / P1 / P2 / OK）与下次巡检间隔判定
 	diagnose(report)
@@ -381,7 +386,33 @@ func resolveDSNForIP(ip string) string {
 	return strings.TrimSpace(os.Getenv("MYSQL_DSN"))
 }
 
-func inspectDB(dsn string, lastOrderID int64, now time.Time) *DBInspection {
+func resolveSinceTime(raw string, now time.Time) (time.Time, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		t := now.UTC().Add(-24 * time.Hour)
+		return t, t.Format("2006-01-02 15:04:05")
+	}
+	if strings.EqualFold(s, "now") {
+		t := now.UTC()
+		return t, t.Format("2006-01-02 15:04:05")
+	}
+	// 支持相对时间如 -30m / -2h / 30m
+	if d, err := time.ParseDuration(s); err == nil {
+		if d > 0 {
+			d = -d
+		}
+		t := now.UTC().Add(d)
+		return t, t.Format("2006-01-02 15:04:05")
+	}
+	if t, ok := parseFlexibleTime(s); ok {
+		u := t.UTC()
+		return u, u.Format("2006-01-02 15:04:05")
+	}
+	t := now.UTC().Add(-24 * time.Hour)
+	return t, t.Format("2006-01-02 15:04:05")
+}
+
+func inspectDB(dsn string, lastOrderID int64, sinceTime time.Time, sinceStr string, now time.Time) *DBInspection {
 	res := &DBInspection{
 		ActiveConfigs: make(map[string]string),
 		NewOpps:       []string{},
@@ -400,8 +431,15 @@ func inspectDB(dsn string, lastOrderID int64, now time.Time) *DBInspection {
 	db.SetConnMaxLifetime(30 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
-		res.Error = "db ping failed: " + sanitizeText(err.Error())
+	var pingErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if pingErr = db.PingContext(ctx); pingErr == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if pingErr != nil {
+		res.Error = "db ping failed: " + sanitizeText(pingErr.Error())
 		return res
 	}
 	res.Connected = true
@@ -462,15 +500,15 @@ SELECT config_key, config_value FROM config_strategy_marker WHERE status = 1 ORD
 		rows.Close()
 	}
 
-	// 3. orders 最大 ID + 新成交 opp 检测
+	// 3. orders 最大 ID + 新成交 opp 检测（严格限定 created_at >= sinceStr）
 	var maxID sql.NullInt64
 	_ = db.QueryRowContext(ctx, `SELECT MAX(id) FROM orders`).Scan(&maxID)
 	if maxID.Valid {
 		res.MaxOrderID = maxID.Int64
 	}
-	if lastOrderID > 0 && res.MaxOrderID > lastOrderID {
+	if res.MaxOrderID > lastOrderID {
 		if rows, err := db.QueryContext(ctx, `
-SELECT DISTINCT arb_opp_no FROM orders WHERE id > ? AND arb_opp_no != '' ORDER BY id ASC LIMIT 50`, lastOrderID); err == nil {
+SELECT DISTINCT arb_opp_no FROM orders WHERE id > ? AND created_at >= ? AND arb_opp_no != '' ORDER BY id ASC LIMIT 50`, lastOrderID, sinceStr); err == nil {
 			for rows.Next() {
 				var opp string
 				if err := rows.Scan(&opp); err == nil && opp != "" {
@@ -481,11 +519,11 @@ SELECT DISTINCT arb_opp_no FROM orders WHERE id > ? AND arb_opp_no != '' ORDER B
 		}
 	}
 
-	// 4. orders 近 24h 聚合（按 strategy_mode × strategy_type × status）
+	// 4. orders 窗口聚合（严格 created_at >= sinceStr，按 strategy_mode × strategy_type × status）
 	if rows, err := db.QueryContext(ctx, `
 SELECT COALESCE(strategy_mode,''), COALESCE(strategy_type,''), status, COUNT(*), COUNT(DISTINCT arb_opp_no), SUM(is_sim)
-FROM orders WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
-GROUP BY strategy_mode, strategy_type, status ORDER BY COUNT(*) DESC`); err == nil {
+FROM orders WHERE created_at >= ?
+GROUP BY strategy_mode, strategy_type, status ORDER BY COUNT(*) DESC`, sinceStr); err == nil {
 		for rows.Next() {
 			var r OrderStatRow
 			if err := rows.Scan(&r.StrategyMode, &r.StrategyType, &r.Status, &r.Rows, &r.Opps, &r.SimRows); err == nil {
@@ -498,7 +536,7 @@ GROUP BY strategy_mode, strategy_type, status ORDER BY COUNT(*) DESC`); err == n
 		rows.Close()
 	}
 
-	// 5. maker_arb_profit 24h & 累计盈亏
+	// 5. maker_arb_profit 窗口盈亏（严格 filled_at >= sinceStr）与历史累计参照
 	_ = db.QueryRowContext(ctx, `
 SELECT COUNT(*),
        COALESCE(SUM(CASE WHEN hedge_status='FULL' THEN 1 ELSE 0 END),0),
@@ -506,7 +544,7 @@ SELECT COUNT(*),
        COALESCE(SUM(CASE WHEN hedge_status IN ('FAILED','UNHEDGED') THEN 1 ELSE 0 END),0),
        COALESCE(SUM(min_profit_usdc),0),
        COALESCE(SUM(max_profit_usdc),0)
-FROM maker_arb_profit WHERE filled_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)`).Scan(
+FROM maker_arb_profit WHERE filled_at >= ?`, sinceStr).Scan(
 		&res.Profit.Count24h, &res.Profit.Full24h, &res.Profit.Partial24h, &res.Profit.Failed24h,
 		&res.Profit.MinProfit24h, &res.Profit.MaxProfit24h,
 	)
@@ -516,8 +554,8 @@ FROM maker_arb_profit WHERE filled_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)`).Sca
 	if rows, err := db.QueryContext(ctx, `
 SELECT COALESCE(strategy_mode,'MAKER_ARB'), COALESCE(strategy_type,''), COUNT(*),
        COALESCE(SUM(min_profit_usdc),0), COALESCE(SUM(max_profit_usdc),0)
-FROM maker_arb_profit WHERE filled_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
-GROUP BY strategy_mode, strategy_type ORDER BY COUNT(*) DESC`); err == nil {
+FROM maker_arb_profit WHERE filled_at >= ?
+GROUP BY strategy_mode, strategy_type ORDER BY COUNT(*) DESC`, sinceStr); err == nil {
 		for rows.Next() {
 			var s struct {
 				StrategyMode string  `json:"strategy_mode"`
@@ -546,10 +584,18 @@ GROUP BY strategy_mode, strategy_type ORDER BY COUNT(*) DESC`); err == nil {
 			res.WSAgeSec = age
 		}
 	}
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market_order_book_ws WHERE created_at >= DATE_SUB(NOW(), INTERVAL 10 MINUTE)`).Scan(&res.WSRows10m)
+	wsWindowStart := dbNow.Add(-10 * time.Minute)
+	if sinceTime.After(wsWindowStart) {
+		wsWindowStart = sinceTime
+	}
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market_order_book_ws WHERE created_at >= ?`, wsWindowStart.Format("2006-01-02 15:04:05")).Scan(&res.WSRows10m)
 
-	// 7. market 表最近 1 小时刷新数（核对 marketSync）
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market WHERE updated_at >= DATE_SUB(NOW(), INTERVAL 1 HOUR)`).Scan(&res.MarketsUpdated1h)
+	// 7. market 表窗口内刷新数（核对 marketSync）
+	mktWindowStart := dbNow.Add(-1 * time.Hour)
+	if sinceTime.After(mktWindowStart) {
+		mktWindowStart = sinceTime
+	}
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market WHERE updated_at >= ?`, mktWindowStart.Format("2006-01-02 15:04:05")).Scan(&res.MarketsUpdated1h)
 
 	return res
 }
@@ -633,7 +679,7 @@ func diagnose(r *FullInspectionReport) {
 			add("P1", "ws_book_flush", fmt.Sprintf("market_order_book_ws 已 %ds 无新写入（10m=%d）", r.DB.WSAgeSec, r.DB.WSRows10m), "检查 ws_book_flush 与 Redis 队列")
 		}
 		if r.DB.Profit.Failed24h > 0 {
-			add("P1", "maker_arb_profit", fmt.Sprintf("近 24h 出现 %d 笔对冲失败单（24h 最小利润累计 $%.4f）", r.DB.Profit.Failed24h, r.DB.Profit.MinProfit24h), "审计失败单根因并修复")
+			add("P1", "maker_arb_profit", fmt.Sprintf("自 %s 起出现 %d 笔对冲失败单（窗口最小利润累计 $%.4f）", r.SinceUTC, r.DB.Profit.Failed24h, r.DB.Profit.MinProfit24h), "审计失败单根因并修复")
 		}
 		if len(r.DB.NewOpps) > 0 {
 			r.NeedsAgentWake = true
@@ -645,8 +691,8 @@ func diagnose(r *FullInspectionReport) {
 func renderLarkMarkdown(r *FullInspectionReport) string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "**巡检时间**: `%s` | **周期**: 正常`%ds` / 异常`%ds` | **结论**: **%s**\n",
-		r.InspectedAt, r.IntervalSec, r.AlertIntervalSec, severityBadge(r.OverallSeverity))
+	fmt.Fprintf(&b, "**巡检时间**: `%s` | **分析起点(UTC)**: `%s` | **周期**: 正常`%ds` / 异常`%ds` | **结论**: **%s**\n",
+		r.InspectedAt, r.SinceUTC, r.IntervalSec, r.AlertIntervalSec, severityBadge(r.OverallSeverity))
 
 	// 1. 发现的问题（放最顶，一眼看清！）
 	if len(r.Findings) == 0 {
@@ -683,7 +729,7 @@ func renderLarkMarkdown(r *FullInspectionReport) string {
 			r.Host.GitBranch, r.Host.GitCommit, r.Host.LoadAvg, r.Host.MemSummary, r.Host.DiskSummary)
 		fmt.Fprintf(&b, "- 核心服务: `arbopp-bot` %s (PID:%s) | `arbopp-api` %s (PID:%s)\n",
 			botSt, emptyDash(r.Host.BotPIDFile), apiSt, emptyDash(r.Host.APIPIDFile))
-		fmt.Fprintf(&b, "- 进程数: `%d` | 日志近500行: `ERR=%d` `PANIC=%d` `RECONN=%d`\n",
+		fmt.Fprintf(&b, "- 进程数: `%d` | 起点后日志: `ERR=%d` `PANIC=%d` `RECONN=%d`\n",
 			len(r.Host.Processes), r.Host.LogErrorCount, r.Host.LogPanicCount, r.Host.LogReconnectCount)
 		for i, p := range r.Host.Processes {
 			if i >= 6 {
@@ -740,9 +786,9 @@ func renderLarkMarkdown(r *FullInspectionReport) string {
 			}
 		}
 		fmt.Fprintf(&b, "- 调度脚本: 启用 `%d` / 超时 `%d` → %s\n", enabledTasks, staleTasks, strings.Join(taskList, ", "))
-		fmt.Fprintf(&b, "- 24h 盈亏: `%d单` (`FULL=%d PARTIAL=%d FAIL=%d`) | 最小锁利 **`$%.4f`** / 最大 `$%.4f` | 累计 `%d单` (`$%.4f`)\n",
+		fmt.Fprintf(&b, "- 起点后盈亏: `%d单` (`FULL=%d PARTIAL=%d FAIL=%d`) | 最小锁利 **`$%.4f`** / 最大 `$%.4f` | 历史累计 `%d单`\n",
 			r.DB.Profit.Count24h, r.DB.Profit.Full24h, r.DB.Profit.Partial24h, r.DB.Profit.Failed24h,
-			r.DB.Profit.MinProfit24h, r.DB.Profit.MaxProfit24h, r.DB.Profit.TotalCountAll, r.DB.Profit.MinProfitAll)
+			r.DB.Profit.MinProfit24h, r.DB.Profit.MaxProfit24h, r.DB.Profit.TotalCountAll)
 		fmt.Fprintf(&b, "- WS 落库: 近10m `%d` 条 (最新 `%s`, `%ds`前) | 市场1h更新 `%d`\n",
 			r.DB.WSRows10m, emptyDash(r.DB.WSLastCreated), r.DB.WSAgeSec, r.DB.MarketsUpdated1h)
 		if len(r.DB.NewOpps) > 0 {
@@ -774,7 +820,7 @@ func renderMarkdownReport(r *FullInspectionReport) string {
 		}
 	}
 	if r.DB != nil && len(r.DB.OrderStats24h) > 0 {
-		b.WriteString("\n## 近 24h 订单按模式/策略/状态分布\n")
+		fmt.Fprintf(&b, "\n## 自 %s 起订单按模式/策略/状态分布\n", r.SinceUTC)
 		for _, s := range r.DB.OrderStats24h {
 			fmt.Fprintf(&b, "- mode=%s strategy=%s status=%s rows=%d opps=%d sim=%d\n",
 				s.StrategyMode, s.StrategyType, s.Status, s.Rows, s.Opps, s.SimRows)

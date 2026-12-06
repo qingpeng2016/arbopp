@@ -38,23 +38,26 @@ aiagent/
 
 ## 启动方式
 
-### 方式一：终端一键启动全流程巡检 + Lark 群持续汇报（支持 `IP=`、`INTERVAL=`、`ALERT_INTERVAL=` 秒）
+### 方式一：终端一键启动全流程巡检 + Lark 群持续汇报（支持 `IP=`、`INTERVAL=`、`ALERT_INTERVAL=`、`time=`）
 
 ```bash
-# 前台运行（正常每 300 秒巡检一轮；发现问题后自动加速为每 60 秒复检，Ctrl+C 停止）
-./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60
+# 前台运行（从启动此刻开始分析；正常每 300 秒巡检，发现问题自动加速为每 60 秒复检）
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 time=now
 
-# 后台常驻运行（BG=1，关掉终端也不会停）
-./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 BG=1
+# 后台常驻运行（BG=1，从启动此刻锁定时间起点，关掉终端也不会停）
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 time=now BG=1
+
+# 指定精确起点时间（支持 UTC、带时区如 +08:00、或相对时间 -30m / -2h）
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 TIME="2026-12-07T00:30:00+08:00" BG=1
 
 # 先手动跑 1 轮立即看 Lark 群通知效果
-./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 ONCE=1
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 time=now ONCE=1
 
 # 停止后台巡检（按 IP 对应 PID）
 kill $(cat aiagent/state/agent_54_170_28_253.pid)
 ```
 
-> 兼容写法：`ERR_INTERVAL=60` 等同 `ALERT_INTERVAL=60`；也支持 `--ip 54.170.28.253 --interval 300 --alert-interval 60`。
+> 兼容写法：`time=now` / `TIME=now` / `SINCE=now` / `--time now` 均可；`ERR_INTERVAL=60` 等同 `ALERT_INTERVAL=60`。
 
 ### 方式二：Cursor 内启动「监控 → 发现问题 → 改代码 → 推送 → 部署 → 循环」全自动自愈 Agent
 
