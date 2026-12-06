@@ -1,7 +1,7 @@
-// Command snapshot: 只读拉库摘要，供 maker_arb 自迭代 Agent 使用。
+// Command snapshot: 只读拉库摘要，供 arbopp 自迭代 Agent 与订单哨兵使用。
 //
 //	go run ./aiagent/scripts/snapshot.go           # 人类可读审计快照
-//	go run ./aiagent/scripts/snapshot.go -watch  # 哨兵模式：stdout 机器行
+//	go run ./aiagent/scripts/snapshot.go -watch    # 哨兵模式：stdout 机器行
 package main
 
 import (
@@ -50,10 +50,8 @@ func main() {
 
 func runWatch(db *sql.DB) {
 	last, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv("LAST_ORDER_ID")), 10, 64)
-	strategy := strings.TrimSpace(os.Getenv("WATCH_STRATEGY_TYPE"))
-	if strategy == "" {
-		strategy = "maker_arb"
-	}
+	mode := strings.ToUpper(strings.TrimSpace(os.Getenv("WATCH_STRATEGY_MODE")))
+	legacyStrategy := strings.TrimSpace(os.Getenv("WATCH_STRATEGY_TYPE"))
 	isSimMode := strings.ToLower(strings.TrimSpace(os.Getenv("WATCH_IS_SIM")))
 	if isSimMode == "" {
 		isSimMode = "all"
@@ -61,9 +59,12 @@ func runWatch(db *sql.DB) {
 
 	q := `SELECT id, arb_opp_no, is_sim FROM orders WHERE id > ?`
 	args := []any{last}
-	if strategy != "" {
+	if mode != "" && mode != "ALL" {
+		q += ` AND strategy_mode = ?`
+		args = append(args, mode)
+	} else if mode == "" && legacyStrategy != "" && !strings.EqualFold(legacyStrategy, "maker_arb") && !strings.EqualFold(legacyStrategy, "all") {
 		q += ` AND strategy_type = ?`
-		args = append(args, strategy)
+		args = append(args, legacyStrategy)
 	}
 	switch isSimMode {
 	case "sim":
@@ -120,8 +121,20 @@ func runAudit(db *sql.DB) {
 	fmt.Println("=== aiagent snapshot ===")
 	fmt.Println("db_now", now)
 
-	fmt.Println("\n--- config (key rows) ---")
-	rows, err := db.Query(`SELECT id, config_key, config_value, updated_at FROM config_strategy_marker WHERE id IN (1,2,3,11,12,13,14,15,16) ORDER BY id`)
+	fmt.Println("\n--- bot_schedule_config ---")
+	if rows, err := db.Query(`SELECT module, task_name, interval_seconds, is_enabled, COALESCE(is_strategy_enabled,1), COALESCE(last_live_time,'') FROM bot_schedule_config ORDER BY is_enabled DESC, task_name`); err == nil {
+		for rows.Next() {
+			var mod, name, last string
+			var iv float64
+			var en, stEn int
+			_ = rows.Scan(&mod, &name, &iv, &en, &stEn, &last)
+			fmt.Printf("mod=%s task=%s iv=%.0fs en=%d strat_en=%d last=%s\n", mod, name, iv, en, stEn, last)
+		}
+		rows.Close()
+	}
+
+	fmt.Println("\n--- config_strategy_marker (active) ---")
+	rows, err := db.Query(`SELECT id, config_key, config_value, updated_at FROM config_strategy_marker WHERE status = 1 ORDER BY id`)
 	must(err)
 	for rows.Next() {
 		var id int
@@ -137,34 +150,35 @@ func runAudit(db *sql.DB) {
 	fmt.Println("total", oc)
 
 	rows, err = db.Query(`
-SELECT DATE_FORMAT(created_at,'%Y-%m-%d %H:%i') b, COUNT(*), COUNT(DISTINCT arb_opp_no), SUM(is_sim)
-FROM orders WHERE created_at >= DATE_SUB(NOW(), INTERVAL 6 HOUR)
-GROUP BY FLOOR(UNIX_TIMESTAMP(created_at)/600) ORDER BY MIN(created_at)`)
+SELECT COALESCE(strategy_mode,''), COALESCE(strategy_type,''), status, COUNT(*), SUM(is_sim)
+FROM orders WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+GROUP BY strategy_mode, strategy_type, status ORDER BY COUNT(*) DESC`)
 	if err == nil {
 		for rows.Next() {
-			var b string
-			var n, opps, sim int
-			_ = rows.Scan(&b, &n, &opps, &sim)
-			fmt.Printf("bucket %s rows=%d opps=%d sim_rows=%d\n", b, n, opps, sim)
+			var mode, st, status string
+			var n, sim int
+			_ = rows.Scan(&mode, &st, &status, &n, &sim)
+			fmt.Printf("24h mode=%s strat=%s st=%s rows=%d sim=%d\n", mode, st, status, n, sim)
 		}
 		rows.Close()
 	}
 
 	fmt.Println("\n--- last 8 arb pairs ---")
 	rows, err = db.Query(`
-SELECT arb_opp_no, map_key, MIN(created_at), COUNT(*), SUM(is_sim)
-FROM orders GROUP BY arb_opp_no ORDER BY MAX(id) DESC LIMIT 8`)
+SELECT arb_opp_no, COALESCE(MAX(strategy_mode),''), COALESCE(MAX(strategy_type),''), map_key, MIN(created_at), COUNT(*), SUM(is_sim)
+FROM orders GROUP BY arb_opp_no, map_key ORDER BY MAX(id) DESC LIMIT 8`)
 	must(err)
 	type pairMeta struct {
-		Opp, MK, Created string
-		N, SimSum        int
+		Opp, Mode, Strat, MK, Created string
+		N, SimSum                     int
 	}
 	var metas []pairMeta
 	for rows.Next() {
 		var m pairMeta
-		_ = rows.Scan(&m.Opp, &m.MK, &m.Created, &m.N, &m.SimSum)
+		_ = rows.Scan(&m.Opp, &m.Mode, &m.Strat, &m.MK, &m.Created, &m.N, &m.SimSum)
 		metas = append(metas, m)
-		fmt.Printf("opp=%s legs=%d sim_sum=%d at=%s mk=%s\n", trunc(m.Opp, 40), m.N, m.SimSum, m.Created, trunc(m.MK, 50))
+		fmt.Printf("opp=%s mode=%s strat=%s legs=%d sim_sum=%d at=%s mk=%s\n",
+			trunc(m.Opp, 36), m.Mode, m.Strat, m.N, m.SimSum, m.Created, trunc(m.MK, 48))
 	}
 	rows.Close()
 
@@ -172,7 +186,7 @@ FROM orders GROUP BY arb_opp_no ORDER BY MAX(id) DESC LIMIT 8`)
 		fmt.Printf("\n## legs %s\n", m.Opp)
 		r2, err := db.Query(`
 SELECT id, is_sim, side_no, platform, side, action, price, qty, trade_price, trade_qty, trade_amount, fee, status,
-       LEFT(COALESCE(token_id,''),24), LEFT(COALESCE(platform_market_outcome_id,''),28)
+       LEFT(COALESCE(err_msg,''),60), LEFT(COALESCE(token_id,''),20)
 FROM orders WHERE arb_opp_no=? ORDER BY side_no, id`, m.Opp)
 		if err != nil {
 			fmt.Println(err)
@@ -181,11 +195,11 @@ FROM orders WHERE arb_opp_no=? ORDER BY side_no, id`, m.Opp)
 		for r2.Next() {
 			var id int64
 			var sim, sideNo int
-			var plat, side, action, status, tok, pmoid string
+			var plat, side, action, status, errMsg, tok string
 			var px, qty, tpx, tqty, tamt, fee float64
-			_ = r2.Scan(&id, &sim, &sideNo, &plat, &side, &action, &px, &qty, &tpx, &tqty, &tamt, &fee, &status, &tok, &pmoid)
-			fmt.Printf("  id=%d sim=%d #%d %s %s/%s px=%.4f qty=%.4f tpx=%.4f tqty=%.4f amt=%.4f fee=%.4f st=%s tok=%s\n",
-				id, sim, sideNo, plat, side, action, px, qty, tpx, tqty, tamt, fee, status, tok)
+			_ = r2.Scan(&id, &sim, &sideNo, &plat, &side, &action, &px, &qty, &tpx, &tqty, &tamt, &fee, &status, &errMsg, &tok)
+			fmt.Printf("  id=%d sim=%d #%d %s %s/%s px=%.4f qty=%.4f tpx=%.4f tqty=%.4f amt=%.4f fee=%.4f st=%s err=%q tok=%s\n",
+				id, sim, sideNo, plat, side, action, px, qty, tpx, tqty, tamt, fee, status, errMsg, tok)
 		}
 		r2.Close()
 	}
@@ -195,22 +209,6 @@ FROM orders WHERE arb_opp_no=? ORDER BY side_no, id`, m.Opp)
 	_ = db.QueryRow(`SELECT COUNT(*), MAX(created_at) FROM market_order_book_ws`).Scan(&wsN, &wsMax)
 	fmt.Println("\n--- ws ---")
 	fmt.Println("rows", wsN, "max_created", wsMax.String)
-
-	rows, err = db.Query(`
-SELECT map_key, platform, COUNT(*), MAX(created_at)
-FROM market_order_book_ws
-WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
-GROUP BY map_key, platform
-ORDER BY MAX(created_at) DESC LIMIT 24`)
-	if err == nil {
-		for rows.Next() {
-			var mk, p, mx string
-			var n int
-			_ = rows.Scan(&mk, &p, &n, &mx)
-			fmt.Printf("%s | %s n=%d last=%s\n", mk, p, n, mx)
-		}
-		rows.Close()
-	}
 
 	fmt.Println("\n=== end snapshot ===")
 }

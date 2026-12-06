@@ -1,67 +1,67 @@
-# maker_arb 自迭代 Agent
+# arbopp 全流程监控 & 自迭代 Agent (`aiagent/`)
 
-本目录是 **Cursor Agent 自迭代闭环** 的全部资产：作战手册、订单哨兵、唤醒提示词、幂等状态。
+覆盖整套 `arbopp` 系统的 **全流程巡检 → 数据分析 → Lark 群实时汇报 → 发现问题 → 修改代码 → 跑测 → 推送代码 → 部署上目标 IP 服务器 → 复检循环**。
 
-不需要另写一套独立 AI 产品；在 Cursor 会话里用 `/loop` + 本目录即可。
+## 目录结构
 
-## 目录
-
-```
+```text
 aiagent/
-├── README.md                 # 本说明
-├── SKILL.md                  # Agent 作战手册（每次 tick 必读）
-├── config.example.env        # 环境变量模板
-├── .env                      # 本地机密（勿提交）
+├── README.md                      # 使用与启动指南
+├── SKILL.md                       # AI Agent 作战手册（含权限门禁与安全红线）
+├── config.example.env             # 环境变量模板
+├── .env                           # 本地配置（含 MYSQL_DSN / LARK_WEBHOOK_URL，已 gitignore）
 ├── prompts/
-│   └── loop_tick.md          # 唤醒后执行的提示词正文
+│   └── loop_tick.md               # 每轮巡检/自愈闭环提示词
 ├── scripts/
-│   ├── watch_orders.sh       # 订单哨兵：新套利对 → 打印 wake 哨兵
-│   ├── snapshot.go           # 拉取最近订单/配置/WS 摘要（给 Agent 用）
-│   └── mark_processed.sh     # 标记已处理的 arb_opp_no（幂等）
-└── state/                    # 运行时状态（勿提交）
-    ├── last_order_id
-    └── processed_opps.jsonl
+│   ├── run_agent.sh               # 主启动入口（参数：IP=<ip> INTERVAL=<秒>）
+│   ├── collect_remote.sh          # 只读 SSH 采集远端主机/全系统进程/日志/全内存快照
+│   ├── inspect/main.go            # 全库+远端分析、P0/P1/P2/OK 定级、Lark 卡片推送
+│   ├── notify_lark.sh             # 阶段汇报（开始修复 / 推送部署完成）到同一 Lark 群
+│   ├── snapshot.go                # MySQL 订单与配置只读摘要
+│   ├── watch_orders.sh            # 轻量订单哨兵
+│   └── mark_processed.sh          # 幂等去重标记
+└── state/                         # 运行态文件（已 gitignore）
+    ├── latest_report_<IP>.md      # 最新全流程巡检报告（Markdown）
+    ├── latest_report_<IP>.json    # 最新全流程巡检报告（JSON）
+    ├── agent_<IP>.log / .pid      # 后台巡检日志与 PID
+    └── notes.md                   # 非阻塞 P2 优化备忘
 ```
 
-## 一次性配置
+## 监控范围（每轮巡检全量覆盖）
+
+1. **服务器主机 & 所有在跑脚本/进程（SSH 只读）**：CPU 负载、内存、磁盘、`arbopp-bot` / `arbopp-api` / `go-build` 等所有进程状态、Git 分支与 Commit、最近日志 `ERROR`/`PANIC`/`RECONNECT` 统计。
+2. **`maker_arb` 全内存实时体检（零热路径耗时）**：拉取远端 `maker_arb_runtime_snapshot.json`，汇总 8 项自动自检（WS 3 路、费率缓存、盘口新鲜度、PostOnly 校验、数学不等式校验、动态账本守恒、策略覆盖率、熔断防毒流）与 8 大套利策略矩阵。
+3. **数据库全系统脚本与数据**：`bot_schedule_config` 全部调度脚本活跃度、`config_strategy_marker` 策略开关、`orders` 24h 按 `strategy_mode`×`strategy_type`×`status` 分布与新成交检测、`maker_arb_profit` 盈亏汇总、`market_order_book_ws` 落库活跃度、`market` 同步鲜活度。
+4. **全流程 Lark 群通知**：每轮巡检自动向 `aiagent/.env` 中的 `LARK_WEBHOOK_URL` 推送富文本卡片（🔴 P0 / 🟠 P1 / 🟡 P2 / 🟢 OK）；修复/推送/部署各阶段也同步推送到同一个群。
+
+---
+
+## 启动方式
+
+### 方式一：终端一键启动全流程巡检 + Lark 群持续汇报（支持 `IP=`、`INTERVAL=`、`ALERT_INTERVAL=` 秒）
 
 ```bash
-cp aiagent/config.example.env aiagent/.env
-# 编辑 aiagent/.env，填入 MYSQL_DSN
+# 前台运行（正常每 300 秒巡检一轮；发现问题后自动加速为每 60 秒复检，Ctrl+C 停止）
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60
+
+# 后台常驻运行（BG=1，关掉终端也不会停）
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 BG=1
+
+# 先手动跑 1 轮立即看 Lark 群通知效果
+./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ALERT_INTERVAL=60 ONCE=1
+
+# 停止后台巡检（按 IP 对应 PID）
+kill $(cat aiagent/state/agent_54_170_28_253.pid)
 ```
 
-## 启动自迭代（Cursor 会话）
+> 兼容写法：`ERR_INTERVAL=60` 等同 `ALERT_INTERVAL=60`；也支持 `--ip 54.170.28.253 --interval 300 --alert-interval 60`。
 
-对 Agent 说：
+### 方式二：Cursor 内启动「监控 → 发现问题 → 改代码 → 推送 → 部署 → 循环」全自动自愈 Agent
 
-> 读取 `aiagent/SKILL.md`，启动 maker_arb 自迭代 loop。  
-> 允许：自动改代码、跑测、commit；部署执行 `./deploy/deploy-service.sh v3 deploy ALL`。  
-> 没有问题就等下一笔成交。
+在 Cursor 对话框里直接发下面这条 `/loop` 指令（把 `5m` 和 `IP` / `INTERVAL` 按需要改即可，例如 `300s` 对应 `5m`，`180s` 对应 `3m`）：
 
-Agent 会：
-
-1. 按 `SKILL.md` 立刻跑一轮审计（或确认基线）
-2. 后台启动 `scripts/watch_orders.sh`（新 `arb_opp` 才唤醒）
-3. 每次唤醒执行 `prompts/loop_tick.md`
-4. 有高置信 bug → 改代码 → test → commit → deploy → 继续监控
-5. 无问题 → `mark_processed` → 等下一笔
-
-停止：对 Agent 说「停止 maker_arb 自迭代」，它会杀掉哨兵 PID。
-
-## 手动试跑哨兵
-
-```bash
-# 前台看一眼（Ctrl+C 停）
-./aiagent/scripts/watch_orders.sh
-
-# 拉一份只读快照
-go run ./aiagent/scripts/snapshot.go
+```text
+/loop 5m 读取 aiagent/SKILL.md 和 aiagent/prompts/loop_tick.md，执行全流程巡检闭环（IP=54.170.28.253 INTERVAL=300 BRANCH=v3）：运行 ./aiagent/scripts/run_agent.sh IP=54.170.28.253 INTERVAL=300 ONCE=1 将全流程信息发到 Lark 群；读 aiagent/state/latest_report_54_170_28_253.md，如有 P0/P1 问题或新成交单，授权你直接分析根因、修改代码、跑 go test -race 与 go build、git commit && git push origin v3、执行 ./deploy/deploy-service.sh v3 deploy ALL 54.170.28.253 部署上线并复检，同时把修复与部署结果推送到 Lark 群；无问题则简短汇报等待下一轮。
 ```
 
-## 护栏（写死在 SKILL 里）
-
-- 仅高置信问题才改代码（有复现数据或单测能钉死）
-- `go test -race ./application/strategy/scripts/maker_arb/...` 不过 → 禁止 commit/deploy
-- 同一 `arb_opp_no` / 同一问题指纹只处理一次
-- 「可能优化」只记 `aiagent/state/notes.md`，不自动改
-- 省 token：空心跳零工具；有单才 snapshot；回复短
+> 监控另一台服务器（如 `18.176.194.218`）只需把 `IP=18.176.194.218` 替换即可；若该机连独立数据库，在 `aiagent/.env` 增加 `MYSQL_DSN_18_176_194_218='...'` 即可自动切换。
