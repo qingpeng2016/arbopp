@@ -1,0 +1,220 @@
+{
+  "generated_at": "2026-12-06T16:19:49Z",
+  "health_checks": [
+    {
+      "name": "ws_streams",
+      "status": "WARN",
+      "detail": "poly(ok=false,rx=0,age=-1ms), sx_pub(ok=false,rx=0,age=-1ms), sx_priv(want=false,ok=false,rx=0,age=-1ms), orders_dropped=0"
+    },
+    {
+      "name": "poly_fee_cache",
+      "status": "PASS",
+      "detail": "cached=0/0 (zero_fee=0, paid=0, fallback=0)"
+    },
+    {
+      "name": "book_freshness",
+      "status": "WARN",
+      "detail": "fresh_poly_pairs=0/0, fresh_sx_pairs=0/0"
+    },
+    {
+      "name": "postonly_safety",
+      "status": "PASS",
+      "detail": "active_quotes=0, clamped=0, violations=0"
+    },
+    {
+      "name": "arb_math_safety",
+      "status": "PASS",
+      "detail": "active_quotes=0, inverted_quotes=0"
+    },
+    {
+      "name": "ledger_conservation",
+      "status": "PASS",
+      "detail": "enabled=false, resting_sx=0.00 vs active_sum=0.00 (diff=0.00), pending_hedge_sx=0.00, free_sx=425.00, free_poly=425.00"
+    },
+    {
+      "name": "strategy_coverage",
+      "status": "PASS",
+      "detail": "strategies_with_routes=0/8, strategies_quoting=0/8, active_slots=0/0 (pre=0, live=0)"
+    },
+    {
+      "name": "risk_and_toxic_guard",
+      "status": "PASS",
+      "detail": "global_tripped=false(), consec_fail=0, halted_tokens=0, cooldown_markets=0"
+    }
+  ],
+  "summary": {
+    "mode": "模拟盘",
+    "pairs_count": 0,
+    "map_keys_count": 0,
+    "live_pairs_count": 0,
+    "total_slots": 0,
+    "active_quotes": 0,
+    "active_pre": 0,
+    "active_live": 0,
+    "clamped_quotes": 0,
+    "multi_level_quotes": 0,
+    "real_order_count": 0,
+    "sim_order_count": 0,
+    "total_exposure_usdc": 0,
+    "consecutive_hedge_fail": 0,
+    "global_tripped": false,
+    "halted_tokens_count": 0,
+    "cooldown_markets_count": 0,
+    "orders_written": 0,
+    "orders_dropped": 0,
+    "config": {
+      "enabled": true,
+      "sim_orders_enabled": true,
+      "dynamic_sizing": false,
+      "enable_half_handicap": true,
+      "enable_half_total": true,
+      "enable_cross_market": true,
+      "pre_target_margin": 0.025,
+      "live_target_margin": 0.035,
+      "max_groups": 20,
+      "max_poly_delay_sec": 1,
+      "poly_taker_fee_coef": 0.05,
+      "sx_maker_fee_rate": 0,
+      "live_max_poly_delay_sec": 0,
+      "live_min_poly_price": 0.08,
+      "live_max_poly_price": 0.92,
+      "live_jump_window_sec": 5,
+      "live_jump_threshold": 0.03,
+      "live_jump_cooldown_sec": 30,
+      "live_end_guard_minutes": 5
+    }
+  },
+  "ws": {
+    "poly_tokens_subscribed": 0,
+    "sx_markets_subscribed": 0,
+    "poly_ws": {
+      "healthy": false,
+      "connected": false,
+      "rx_count": 0,
+      "last_rx_age_ms": -1
+    },
+    "sx_public_ws": {
+      "healthy": false,
+      "connected": false,
+      "rx_count": 0,
+      "last_rx_age_ms": -1
+    },
+    "sx_private_want": false,
+    "sx_private_ws": {
+      "healthy": false,
+      "connected": false,
+      "rx_count": 0,
+      "last_rx_age_ms": -1
+    }
+  },
+  "metrics": {
+    "eval_count": 0,
+    "eval_avg_us": 0,
+    "eval_max_us": 0,
+    "sx_place_count": 0,
+    "sx_place_avg_ms": 0,
+    "sx_place_max_ms": 0,
+    "sx_cancel_count": 0,
+    "sx_cancel_avg_ms": 0,
+    "sx_cancel_max_ms": 0,
+    "hedge_count": 0,
+    "hedge_avg_ms": 0,
+    "hedge_max_ms": 0,
+    "urgent_cancel_count": 0,
+    "safe_reprice_count": 0,
+    "poly_updates_received": 0,
+    "poly_updates_dropped": 0,
+    "metrics_dropped": 0
+  },
+  "fee_cache": {
+    "monitored_tokens": 0,
+    "cached_tokens": 0,
+    "zero_fee_tokens": 0,
+    "paid_fee_tokens": 0,
+    "fallback_tokens": 0
+  },
+  "ledger": {
+    "enabled": false,
+    "sx_wallet_usdc": 500,
+    "poly_wallet_usdc": 500,
+    "pending_place_sx": 0,
+    "pending_place_poly": 0,
+    "resting_sx": 0,
+    "resting_poly": 0,
+    "pending_hedge_sx": 0,
+    "pending_hedge_poly": 0,
+    "normal_free_sx_usdc": 425,
+    "normal_free_poly_usdc": 425,
+    "emergency_buffer_poly": 500,
+    "active_quote_stake_sum": 0,
+    "resting_vs_active_diff": 0
+  },
+  "strategy_matrix": [
+    {
+      "strategy_type": "BINARY_YES_NO",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "HANDICAP_HALF_YES_NO",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "TOTAL_HALF_YES_NO",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "ONE_X2_YES_TRIPLE",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "ONE_X2_NO_TRIPLE",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "ONE_X2_VS_HALF_SPREAD_2LEG",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "ONE_X2_VS_HALF_SPREAD_3LEG",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    },
+    {
+      "strategy_type": "ONE_X2_NO_VS_HALF_SPREAD_3LEG",
+      "monitored_pairs": 0,
+      "route_slots_available": 0,
+      "active_quotes": 0,
+      "active_pre": 0,
+      "active_live": 0
+    }
+  ],
+  "unquoted_reasons": {},
+  "markets": []
+}

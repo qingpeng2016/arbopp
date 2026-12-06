@@ -182,7 +182,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	// 3. 旁路 WS 监听数量 Lark（与 strategy_entry 同：独立 2min ticker，异步发消息，不进热路径）
 	go r.wsNotifyHeartbeatLoop(ctx)
 
-	// 4. 定时热刷新配置/账号/监控场次
+	// 4. 旁路全内存运行态快照定时原子落盘（独立 select/case，默认 10s 覆盖写单文件，零热路径耗时与日志）
+	go r.runtimeSnapshotLoop(ctx)
+
+	// 5. 定时热刷新配置/账号/监控场次
 	interval := cfg.ReconcileInterval()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

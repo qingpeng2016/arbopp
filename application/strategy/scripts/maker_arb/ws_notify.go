@@ -20,10 +20,11 @@ const (
 	wsHeartbeatEvery = 2 * time.Minute
 )
 
-// wsLinkHealth 单路聚合 WS 的旁路健康快照（atomic 时间戳，热路径只 Store）。
+// wsLinkHealth 单路聚合 WS 的旁路健康快照（atomic 时间戳与计数，热路径只 Store/Add，无锁零分配）。
 type wsLinkHealth struct {
 	lastRxUnixNano atomic.Int64
 	connAtUnixNano atomic.Int64
+	rxCount        atomic.Int64
 }
 
 func (h *wsLinkHealth) markConn(now time.Time) {
@@ -41,6 +42,27 @@ func (h *wsLinkHealth) touch(now time.Time) {
 	ns := now.UnixNano()
 	h.lastRxUnixNano.Store(ns)
 	h.connAtUnixNano.Store(ns)
+	h.rxCount.Add(1)
+}
+
+func (h *wsLinkHealth) snapshot(now time.Time) WSStreamSnapshot {
+	if h == nil {
+		return WSStreamSnapshot{LastRxAgeMs: -1}
+	}
+	lastNs := h.lastRxUnixNano.Load()
+	ageMs := int64(-1)
+	if lastNs > 0 {
+		ageMs = now.Sub(time.Unix(0, lastNs)).Milliseconds()
+		if ageMs < 0 {
+			ageMs = 0
+		}
+	}
+	return WSStreamSnapshot{
+		Healthy:     h.healthy(now),
+		Connected:   h.connAtUnixNano.Load() > 0,
+		RxCount:     h.rxCount.Load(),
+		LastRxAgeMs: ageMs,
+	}
 }
 
 func (h *wsLinkHealth) healthy(now time.Time) bool {
