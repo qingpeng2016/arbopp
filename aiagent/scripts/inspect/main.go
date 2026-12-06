@@ -154,7 +154,28 @@ type ParsedRuntimeSnapshot struct {
 		ActivePre           int    `json:"active_pre"`
 		ActiveLive          int    `json:"active_live"`
 	} `json:"strategy_matrix"`
-	UnquotedReasons map[string]int `json:"unquoted_reasons"`
+	UnquotedReasons     map[string]int `json:"unquoted_reasons"`
+	QuoteCompetitiveness *struct {
+		WithSXAsk     int     `json:"with_sx_ask"`
+		SXAskUnknown  int     `json:"sx_ask_unknown"`
+		GapLE1Pct     int     `json:"gap_le_1pct"`
+		Gap1To3Pct    int     `json:"gap_1_to_3pct"`
+		GapGT3Pct     int     `json:"gap_gt_3pct"`
+		MinGap        float64 `json:"min_gap"`
+		MedianGap     float64 `json:"median_gap"`
+		MaxGap        float64 `json:"max_gap"`
+		AvgROI        float64 `json:"avg_roi"`
+		NearestQuotes []struct {
+			MapKey   string  `json:"map_key"`
+			Outcome  string  `json:"outcome"`
+			Side     string  `json:"side"`
+			Strategy string  `json:"strategy"`
+			Price    float64 `json:"price"`
+			SXAsk    float64 `json:"sx_ask"`
+			Gap      float64 `json:"gap"`
+			ROI      float64 `json:"roi"`
+		} `json:"nearest_quotes"`
+	} `json:"quote_competitiveness,omitempty"`
 }
 
 type ScheduleTaskView struct {
@@ -220,6 +241,14 @@ type Finding struct {
 	Action    string `json:"action"`
 }
 
+type NoFillAnalysis struct {
+	Triggered     bool     `json:"triggered"`
+	Verdict       string   `json:"verdict"` // 合理 / 需关注(瓶颈) / 疑似异常
+	Summary       string   `json:"summary"`
+	Reasons       []string `json:"reasons"`
+	NearestDetail []string `json:"nearest_detail,omitempty"`
+}
+
 type FullInspectionReport struct {
 	IP               string            `json:"ip"`
 	Round            int               `json:"round"`
@@ -232,6 +261,7 @@ type FullInspectionReport struct {
 	NeedsAgentWake   bool              `json:"needs_agent_wake"`
 	WakeReasons      []string          `json:"wake_reasons"`
 	Findings         []Finding         `json:"findings"`
+	NoFillAnalysis   *NoFillAnalysis   `json:"no_fill_analysis,omitempty"`
 	Host             *RemoteHostBundle `json:"host,omitempty"`
 	DB               *DBInspection     `json:"db,omitempty"`
 }
@@ -331,8 +361,9 @@ func main() {
 	dsn := resolveDSNForIP(targetIP)
 	report.DB = inspectDB(dsn, *lastOrderID, sinceTime, sinceStr, now)
 
-	// 3. 综合诊断定级（P0 / P1 / P2 / OK）与下次巡检间隔判定
+	// 3. 综合诊断定级（P0 / P1 / P2 / OK）、无成交合理性分析与下次巡检间隔判定
 	diagnose(report)
+	analyzeNoFill(report)
 	if report.NeedsAgentWake || report.OverallSeverity != "OK" {
 		report.NextIntervalSec = report.AlertIntervalSec
 	} else {
@@ -688,6 +719,99 @@ func diagnose(r *FullInspectionReport) {
 	}
 }
 
+func analyzeNoFill(r *FullInspectionReport) {
+	// 只要本轮无新成交且起点后尚无成交（或本轮无新成交），均执行一次“为什么没成交 & 是否合理”诊断
+	hasNewOpps := r.DB != nil && len(r.DB.NewOpps) > 0
+	if hasNewOpps {
+		return
+	}
+	nf := &NoFillAnalysis{
+		Triggered: true,
+		Verdict:   "合理（市场正常等待吃单）",
+	}
+	if r.Host == nil || r.Host.RuntimeSnapshot == nil {
+		nf.Verdict = "无法判断（缺少全内存快照）"
+		nf.Summary = "远端尚无 maker_arb_runtime_snapshot.json，无法评估在挂单距卖一价差与阻塞原因"
+		r.NoFillAnalysis = nf
+		return
+	}
+	rs := r.Host.RuntimeSnapshot
+
+	// 1. 盘口与挂单基础情况
+	if rs.Summary.PairsCount == 0 {
+		nf.Verdict = "疑似异常（0 监控盘口）"
+		nf.Reasons = append(nf.Reasons, "当前监控盘口为 0，无任何配对可供挂单，需核查 market_map / 筛选条件")
+	} else if rs.Summary.ActiveQuotes == 0 {
+		nf.Verdict = "疑似异常（有盘口但 0 挂单）"
+		nf.Reasons = append(nf.Reasons, fmt.Sprintf("监控 %d 个盘口但当前 0 挂单，主要拒绝原因：%s",
+			rs.Summary.PairsCount, formatTopMap(rs.UnquotedReasons, 4)))
+	}
+
+	// 2. 在挂单盘口竞争力（距 SX 卖一价差）
+	if qc := rs.QuoteCompetitiveness; qc != nil && rs.Summary.ActiveQuotes > 0 {
+		if qc.WithSXAsk > 0 {
+			nf.Reasons = append(nf.Reasons, fmt.Sprintf(
+				"在挂 %d 单（有 SX 卖一参考 %d 单）：距卖一 <=1%% 有 %d 单、1%%~3%% 有 %d 单、>3%% 有 %d 单（最近 %.2f%% / 中位 %.2f%%，均值理论ROI %.2f%%）",
+				rs.Summary.ActiveQuotes, qc.WithSXAsk, qc.GapLE1Pct, qc.Gap1To3Pct, qc.GapGT3Pct,
+				qc.MinGap*100, qc.MedianGap*100, qc.AvgROI*100))
+			for _, nq := range qc.NearestQuotes {
+				nf.NearestDetail = append(nf.NearestDetail, fmt.Sprintf(
+					"%s [%s %s] 挂%.4f vs SX卖一%.4f (差%.2f%%, ROI %.2f%%)",
+					nq.Outcome, nq.Side, nq.Strategy, nq.Price, nq.SXAsk, nq.Gap*100, nq.ROI*100))
+			}
+			if qc.GapLE1Pct == 0 && qc.Gap1To3Pct == 0 {
+				nf.Verdict = "需关注（所有挂单均离 SX 卖一 >3%，极难成交）"
+				nf.Reasons = append(nf.Reasons, "所有在挂单距离 SX 卖一均超过 3%，可能是 target_margin/费率保守或当前盘口价差本身不足，需评估是否合理")
+			} else if qc.GapLE1Pct == 0 && qc.MinGap > 0.015 {
+				nf.Verdict = "需关注（暂无贴近卖一 <=1% 的高竞争力挂单）"
+			}
+		} else {
+			nf.Reasons = append(nf.Reasons, fmt.Sprintf("在挂 %d 单均暂无 SX 卖一对手盘报价（盘口较冷清，等待对手挂单/扫单）", rs.Summary.ActiveQuotes))
+		}
+	}
+
+	// 3. 资金占用瓶颈检测（例如 poly_cash_low 占大头且 FreePoly 枯竭）
+	polyCashLow := rs.UnquotedReasons["poly_cash_low"]
+	if polyCashLow > 0 && rs.Ledger.Enabled && rs.Ledger.NormalFreePolyUSDC < 10 {
+		if nf.Verdict == "合理（市场正常等待吃单）" {
+			nf.Verdict = "需关注（Poly 可用余额占满，大量槽位挂不上去）"
+		}
+		nf.Reasons = append(nf.Reasons, fmt.Sprintf(
+			"资金瓶颈：poly_cash_low 阻塞 %d 个槽位（FreePoly=$%.2f, RestingSX=$%.2f），高成交概率盘口可能因资金被远价单占满而挂不上去",
+			polyCashLow, rs.Ledger.NormalFreePolyUSDC, rs.Ledger.RestingSX))
+	}
+
+	// 4. 滚球延迟防毒流过滤统计
+	liveDelayBlocked := 0
+	for k, v := range rs.UnquotedReasons {
+		if strings.HasPrefix(k, "live_poly_delay") {
+			liveDelayBlocked += v
+		}
+	}
+	if liveDelayBlocked > 0 {
+		nf.Reasons = append(nf.Reasons, fmt.Sprintf(
+			"防毒流策略生效：滚球延迟过滤 %d 个槽位（当前滚球 %d 挂单 / 赛前 %d 挂单），属主动避险而非故障",
+			liveDelayBlocked, rs.Summary.ActiveLive, rs.Summary.ActivePre))
+	}
+
+	// 5. 策略矩阵中“有路由但 0 挂单”说明
+	var zeroQuotingWithRoutes []string
+	for _, sm := range rs.StrategyMatrix {
+		if sm.RouteSlotsAvailable > 0 && sm.ActiveQuotes == 0 {
+			zeroQuotingWithRoutes = append(zeroQuotingWithRoutes, fmt.Sprintf("%s(路%d)", sm.StrategyType, sm.RouteSlotsAvailable))
+		}
+	}
+	if len(zeroQuotingWithRoutes) > 0 {
+		nf.Reasons = append(nf.Reasons, "已配出路由但当前未胜出报价的策略："+strings.Join(zeroQuotingWithRoutes, ", ")+"（2腿单边报价更优或3腿合计成本未优于目标利润）")
+	}
+
+	if len(nf.Reasons) == 0 {
+		nf.Reasons = append(nf.Reasons, "挂单、盘口与资金均健康，当前属于正常做市挂单等待对手盘吃单阶段")
+	}
+	nf.Summary = nf.Verdict
+	r.NoFillAnalysis = nf
+}
+
 func renderLarkMarkdown(r *FullInspectionReport) string {
 	var b strings.Builder
 
@@ -793,6 +917,21 @@ func renderLarkMarkdown(r *FullInspectionReport) string {
 			r.DB.WSRows10m, emptyDash(r.DB.WSLastCreated), r.DB.WSAgeSec, r.DB.MarketsUpdated1h)
 		if len(r.DB.NewOpps) > 0 {
 			fmt.Fprintf(&b, "- 🆕 新成交套利单 (%d): `%s`\n", len(r.DB.NewOpps), strings.Join(r.DB.NewOpps, ", "))
+		}
+	}
+
+	// 5. 若本轮无新成交，展示“为什么没成交 & 是否合理”思考结论
+	if r.NoFillAnalysis != nil && r.NoFillAnalysis.Triggered {
+		b.WriteString("\n**🤔 无成交原因与合理性思考**\n")
+		fmt.Fprintf(&b, "- 初步结论: **%s**\n", r.NoFillAnalysis.Verdict)
+		for _, reason := range r.NoFillAnalysis.Reasons {
+			fmt.Fprintf(&b, "- %s\n", reason)
+		}
+		if len(r.NoFillAnalysis.NearestDetail) > 0 {
+			b.WriteString("- 离成交最近的挂单 Top3:\n")
+			for _, d := range r.NoFillAnalysis.NearestDetail {
+				fmt.Fprintf(&b, "  - `%s`\n", d)
+			}
 		}
 	}
 

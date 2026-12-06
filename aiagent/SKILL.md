@@ -56,13 +56,22 @@ description: >-
 
 ## 每次唤醒（Tick）标准执行流程
 
-### 1. 快速读取本轮巡检报告（省 token）
+### 1. 快速读取本轮巡检报告 + 无成交必思考机制
 
-- 若本拍来自定时巡检且无 `P0/P1` 且无 `new_opps`：直接运行一次 `ONCE=1` 巡检发 Lark 即可，不做多余工具调用。
+- 每次巡检后先读 `aiagent/state/latest_report_<IP_UNDERSCORE>.md`。
+- **【强制规则】若本轮既没有发现 `P0/P1` 异常，也没有新的成交（`new_opps == []`）**：
+  - **禁止直接敷衍「一切正常」就跳过**，必须至少完成一次「**无成交原因与合理性思考**」：
+    1. 检查 `无成交原因与合理性思考` 区块：在挂单数量、距 SX 卖一价差分布（`<=1%` / `1~3%` / `>3%`）、离成交最近 Top3 挂单。
+    2. 检查未挂单 Top 原因与资金利用率（是否存在 `poly_cash_low` 导致高概率盘口被远价单挤占、是否 `live_poly_delay` 过多、是否 `max_poly_spread` / `target_margin` 偏严）。
+    3. 检查策略矩阵（8 大策略中哪些有路由但 0 挂单，是数学无优势的合理现象，还是配对/估价逻辑存在隐性 Bug）。
+    4. 检查模拟盘/实盘撮合路径（WS 公共盘口是否在持续更新、挂单是否真的可能被触发）。
+  - **给出明确两段结论**：
+    - **原因 + 是否合理**：若确认是市场正常等待（例如有多单贴近 SX 卖一且无阻塞），明确写清依据，不盲改代码。
+    - **若发现不合理或隐性问题**：
+      - 属于**明确代码 Bug（P1）**（如撮合条件写错、配对漏盘、资金释放泄漏导致死锁）→ 立即进入修复 → `go test -race` → 推送 → 部署 → 发 Lark 汇报闭环。
+      - 属于**资金分配/参数结构性瓶颈（P2）**（例如远价单占满 Poly 现金导致好盘口 `poly_cash_low`）→ 写入 `aiagent/state/notes.md` 并在 Lark 群（通过 `notify_lark.sh`）提出具体可落地的优化建议。
 - 若存在 `P0/P1` 或 `new_opps`：
-  1. 先读 `aiagent/state/latest_report_<IP_UNDERSCORE>.md`。
-  2. 如需核对具体盘口/挂单，可用只读 SSH 查看远端 `maker_arb_runtime_snapshot.json` 的局部 `jq` 切片，或跑 `go run ./aiagent/scripts/snapshot.go`。
-  3. 对新成交 `arb_opp_no` 做 8 项核查：
+  1. 对新成交 `arb_opp_no` 做 8 项核查：
      - 腿数与份额对齐、`strategy_mode` / `strategy_type`、`price` vs `trade_price`、`err_msg`
      - SX 与 Poly 方向是否严格互补（含 2 腿 / 3 腿路由）
      - `maker_arb_profit` 的 `cost / fee / min_profit / max_profit` 账务一致性

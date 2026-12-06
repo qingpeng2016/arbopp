@@ -237,7 +237,61 @@ for sp in snap_candidates:
         try:
             with open(sp, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            # 裁剪 markets 列表避免大 JSON 拖慢网络，仅保留体检与矩阵摘要给 inspect
+            # 在裁剪 markets 前，先统计所有在挂单的盘口竞争力（距 SX 卖一价差 & 最近 3 单），用于无成交合理性分析
+            markets = data.get("markets") or []
+            gaps = []
+            rois = []
+            nearest = []
+            gap_le_1 = 0
+            gap_1_3 = 0
+            gap_gt_3 = 0
+            sx_unknown = 0
+            for m in markets:
+                for side_key, sx_ask_key in (("yes_slot", "yes_ask"), ("no_slot", "no_ask")):
+                    slot = m.get(side_key) or {}
+                    if not slot.get("active"):
+                        continue
+                    roi = float(slot.get("expected_roi") or 0)
+                    if roi > 0:
+                        rois.append(roi)
+                    sx_ask = float((m.get("sx_book") or {}).get(sx_ask_key) or 0)
+                    q_px = float(slot.get("price") or 0)
+                    if sx_ask > 0 and sx_ask < 1 and q_px > 0:
+                        g = round(sx_ask - q_px, 4)
+                        gaps.append(g)
+                        if g <= 0.01 + 1e-9:
+                            gap_le_1 += 1
+                        elif g <= 0.03 + 1e-9:
+                            gap_1_3 += 1
+                        else:
+                            gap_gt_3 += 1
+                        nearest.append({
+                            "map_key": m.get("map_key", ""),
+                            "outcome": m.get("outcome_name", ""),
+                            "side": "YES" if side_key == "yes_slot" else "NO",
+                            "strategy": slot.get("bound_strategy", ""),
+                            "price": q_px,
+                            "sx_ask": sx_ask,
+                            "gap": g,
+                            "roi": roi,
+                        })
+                    else:
+                        sx_unknown += 1
+            gaps.sort()
+            nearest.sort(key=lambda x: x["gap"])
+            data["quote_competitiveness"] = {
+                "with_sx_ask": len(gaps),
+                "sx_ask_unknown": sx_unknown,
+                "gap_le_1pct": gap_le_1,
+                "gap_1_to_3pct": gap_1_3,
+                "gap_gt_3pct": gap_gt_3,
+                "min_gap": gaps[0] if gaps else -1,
+                "median_gap": gaps[len(gaps) // 2] if gaps else -1,
+                "max_gap": gaps[-1] if gaps else -1,
+                "avg_roi": round(sum(rois) / len(rois), 4) if rois else 0,
+                "nearest_quotes": nearest[:3],
+            }
+            # 裁剪 markets 列表避免大 JSON 拖慢网络，仅保留体检、矩阵与竞争力摘要给 inspect
             data.pop("markets", None)
             out["runtime_snapshot"] = data
         except Exception:

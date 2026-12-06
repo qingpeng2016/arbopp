@@ -17,9 +17,13 @@
    ./aiagent/scripts/run_agent.sh IP="$IP" INTERVAL="$INTERVAL" ONCE=1
    ```
 2. **读取最新诊断报告**：打开 `aiagent/state/latest_report_<IP_UNDERSCORE>.md`。
-3. **无 P0/P1 且无未处理 `new_opps`**：
-   - 不改代码、不部署。
-   - 用 **≤4 句**简报当前服务器、全系统脚本、策略挂单与盈亏健康状况，结束本轮。
+3. **无 P0/P1 且无未处理 `new_opps`（强制触发「无成交深度思考」）**：
+   - **禁止直接回复“一切正常”了事**！必须基于报告中的「无成交原因与合理性思考」、挂单距 SX 卖一价差（`gap`）、Top3 最近挂单、未挂单原因（如 `poly_cash_low` / `live_poly_delay` / `spread`）、资金空闲度（`FreeSX` / `FreePoly`）以及 8 大策略矩阵，至少深度思考一次：
+     1. **为什么本轮没有成交？**（具体数据归因）
+     2. **这是否合理？有没有隐藏问题？**
+        - 若**合理**（如贴近卖一挂单充足、仅正常等待市场吃单）：简明写出判断依据，不改代码、不部署。
+        - 若**不合理且发现明确代码 Bug（P1）**（如撮合/资金释放/配对逻辑漏洞导致挂不上单或永不成交）：立即转入第 4 步走完整「修复 → 跑测 → 推送 → 部署 → 复检 → Lark 汇报」闭环！
+        - 若**不合理但属策略/资金参数调优（P2）**（如远价低概率单占满资金导致好盘口 `poly_cash_low`）：记录到 `aiagent/state/notes.md`，必要时调用 `./aiagent/scripts/notify_lark.sh` 把优化建议推送到 Lark 群。
 4. **存在 P0/P1 问题或新成交 `arb_opp_no`**：
    - 核对具体代码、远端快照或订单明细，给出明确根因定级（`P0/P1/P2/OK`）。
    - 若为 `P2` 或 `OK`：写入 `aiagent/state/notes.md` / 调用 `mark_processed.sh`，不改代码。
