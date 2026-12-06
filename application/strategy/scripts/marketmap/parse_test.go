@@ -262,9 +262,9 @@ func TestLinkPredictPolyKalshiTogether(t *testing.T) {
 	scope := testMatchScope("Premier League")
 	slug := "epl-bre-eve-2026-11-23"
 	keys := map[string]struct{}{
-		scope + "|p:" + slug:                           {},
-		scope + "|f:" + slug:                           {},
-		scope + "|k:kxeplgame-26nov23breeve":           {},
+		scope + "|p:" + slug:                 {},
+		scope + "|f:" + slug:                 {},
+		scope + "|k:kxeplgame-26nov23breeve": {},
 	}
 	linked := linkPlatformFixtures(keys, nil, nil)
 	pK, fK, kK := scope+"|p:"+slug, scope+"|f:"+slug, scope+"|k:kxeplgame-26nov23breeve"
