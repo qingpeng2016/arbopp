@@ -216,10 +216,14 @@ func (h *Hedger) hedgeFillDynamic(
 		oid1 := "sim_poly_1_" + strconv.FormatInt(now.UnixNano(), 36)
 		orderIDs = append(orderIDs, oid1)
 		f1, notional1, fee1 := 0.0, 0.0, 0.0
+		var shot1Err string
 		if ok1 && len(asks1) > 0 {
 			f1, notional1, fee1 = simWalkBuyAsks(asks1, plan1.TargetLimitPrice, plan1.SignedPoly.RequestShares, feeCoef, dsCfg.WalkLevels())
 			if f1 <= 0 {
 				hedgeErr = fmt.Errorf("sim_fak1_slipped_ask_%.4f_gt_limit_%.4f", asks1[0].Price, plan1.TargetLimitPrice)
+				shot1Err = hedgeErr.Error()
+			} else if f1+1e-6 < plan1.SignedPoly.RequestShares*0.99 {
+				shot1Err = fmt.Sprintf("sim_fak1_partial_%.4f_of_%.4f", f1, plan1.SignedPoly.RequestShares)
 			}
 		} else {
 			f1 = plan1.SignedPoly.RequestShares
@@ -232,10 +236,12 @@ func (h *Hedger) hedgeFillDynamic(
 		}
 		shots = append(shots, PolyHedgeShot{
 			OrderID:       oid1,
+			LimitPrice:    plan1.TargetLimitPrice,
 			RequestShares: plan1.SignedPoly.RequestShares,
 			FilledShares:  f1,
 			AvgPrice:      avg1,
 			FeeUSDC:       fee1,
+			ErrMsg:        shot1Err,
 		})
 		totalPolyFilled += f1
 		polyWeightedNotional += notional1
@@ -257,13 +263,19 @@ func (h *Hedger) hedgeFillDynamic(
 				polyWeightedNotional += f1 * px1
 				totalPolyFee += fee1
 			}
+			shot1Err := errString(err1)
+			if shot1Err == "" && f1 <= 0 {
+				shot1Err = fmt.Sprintf("poly_fak1_zero_fill_limit_%.4f", plan1.TargetLimitPrice)
+			}
 			if oid1 != "" || f1 > 0 {
 				shots = append(shots, PolyHedgeShot{
 					OrderID:       oid1,
+					LimitPrice:    plan1.TargetLimitPrice,
 					RequestShares: plan1.SignedPoly.RequestShares,
 					FilledShares:  f1,
 					AvgPrice:      px1,
 					FeeUSDC:       fee1,
+					ErrMsg:        shot1Err,
 				})
 			}
 			hedgeErr = err1
@@ -345,18 +357,26 @@ func (h *Hedger) hedgeFillDynamic(
 						orderIDs = append(orderIDs, oid2)
 						f2, notional2, fee2 := simWalkBuyAsks(asks2, intent2.LimitPrice, intent2.RequestedShares, feeCoef, dsCfg.WalkLevels())
 						avg2 := 0.0
+						var shot2Err string
 						if f2 > 0 {
 							avg2 = notional2 / f2
 							totalPolyFilled += f2
 							polyWeightedNotional += notional2
 							totalPolyFee += fee2
+							if f2+1e-6 < intent2.RequestedShares*0.99 {
+								shot2Err = fmt.Sprintf("sim_fak2_partial_%.4f_of_%.4f", f2, intent2.RequestedShares)
+							}
+						} else {
+							shot2Err = fmt.Sprintf("sim_fak2_slipped_ask_%.4f_gt_limit_%.4f", retryAsk, intent2.LimitPrice)
 						}
 						shots = append(shots, PolyHedgeShot{
 							OrderID:       oid2,
+							LimitPrice:    intent2.LimitPrice,
 							RequestShares: intent2.RequestedShares,
 							FilledShares:  f2,
 							AvgPrice:      avg2,
 							FeeUSDC:       fee2,
+							ErrMsg:        shot2Err,
 						})
 						_ = tr.UpdateIntentResult(intent2.Fingerprint, oid2, dynamicsizing.IntentTerminal, f2, notional2, now)
 						if totalPolyFilled >= fill.NetShares*0.99 {
@@ -374,13 +394,19 @@ func (h *Hedger) hedgeFillDynamic(
 							polyWeightedNotional += f2 * px2
 							totalPolyFee += fee2
 						}
+						shot2Err := errString(err2)
+						if shot2Err == "" && f2 <= 0 {
+							shot2Err = fmt.Sprintf("poly_fak2_zero_fill_limit_%.4f", intent2.LimitPrice)
+						}
 						if oid2 != "" || f2 > 0 {
 							shots = append(shots, PolyHedgeShot{
 								OrderID:       oid2,
+								LimitPrice:    intent2.LimitPrice,
 								RequestShares: intent2.RequestedShares,
 								FilledShares:  f2,
 								AvgPrice:      px2,
 								FeeUSDC:       fee2,
+								ErrMsg:        shot2Err,
 							})
 						}
 						st2 := dynamicsizing.IntentTerminal

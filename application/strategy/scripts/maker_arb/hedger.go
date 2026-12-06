@@ -267,6 +267,7 @@ type PolyHedgeShot struct {
 	ConditionID   string // 可选：多腿对冲时该腿对应的 Polymarket condition_id
 	TokenID       string // 可选：多腿对冲时该腿对应的 token_id
 	Side          string // 可选：多腿对冲时该腿的 YES / NO
+	LimitPrice    float64 // 本枪委托限价（即便 NO_FILL 也保留，避免落库 price=0）
 	RequestShares float64
 	FilledShares  float64
 	AvgPrice      float64
@@ -295,6 +296,7 @@ type HedgeOutcome struct {
 	PolyShots       []PolyHedgeShot // 每枪/每腿独立成交明细（>1 条时逐行写入 orders 表）
 	PolyLegShares   []float64       // 3 腿合成套利时两条 Poly 腿各自成交份额
 	PolyShares      float64
+	PolyLimitPrice  float64 // 单枪委托限价（回退用，NO_FILL 时仍记录挂单价）
 	PolyAvgPrice    float64
 	PolyFeeUSDC     float64
 	TotalCostUSDC   float64
@@ -566,6 +568,7 @@ func (h *Hedger) HedgeFill(
 			}
 		}
 		limit1 := math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
+		out.PolyLimitPrice = limit1
 		if ok1 && snap1.BestAsk > 0 && snap1.BestAsk < 1 {
 			if snap1.BestAsk <= limit1+1e-9 {
 				f1 := fill.NetShares
@@ -618,6 +621,7 @@ func (h *Hedger) HedgeFill(
 		} else {
 			// 第 1 次尝试：当前卖一 + hedge_max_slippage
 			limit1 := math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
+			out.PolyLimitPrice = limit1
 			oid1, f1, px1, err1 := h.poly.PlaceBuyFAK(ctx, polyAcc, hedgeToken, limit1, fill.NetShares, pairForExec.PolyNegRisk)
 			polyOrderID = oid1
 			if f1 > 0 {
@@ -775,9 +779,13 @@ func (h *Hedger) persistPairOrders(
 			if strings.TrimSpace(shot.Side) != "" {
 				sideStr = shot.Side
 			}
-			shotErr := out.ErrMsg
-			if strings.TrimSpace(shot.ErrMsg) != "" {
-				shotErr = shot.ErrMsg
+			shotErr := strings.TrimSpace(shot.ErrMsg)
+			if shotErr == "" && st != "FILLED" {
+				shotErr = out.ErrMsg
+			}
+			orderPx := shot.LimitPrice
+			if orderPx <= 0 {
+				orderPx = shot.AvgPrice
 			}
 			rows = append(rows, &persistententity.ArbBinaryOrder{
 				StrategyType:            stratType,
@@ -792,7 +800,7 @@ func (h *Hedger) persistPairOrders(
 				PlatformOrderID:         shot.OrderID,
 				Side:                    sideStr,
 				Action:                  "BUY",
-				Price:                   decimal.NewFromFloat(shot.AvgPrice),
+				Price:                   decimal.NewFromFloat(orderPx),
 				Qty:                     decimal.NewFromFloat(shot.RequestShares),
 				TradeQty:                decimal.NewFromFloat(shot.FilledShares),
 				TradePrice:              decimal.NewFromFloat(shot.AvgPrice),
@@ -807,6 +815,23 @@ func (h *Hedger) persistPairOrders(
 			})
 		}
 	} else {
+		orderPx := out.PolyLimitPrice
+		shotErr := out.ErrMsg
+		reqQty := fill.NetShares
+		if len(out.PolyShots) == 1 {
+			if out.PolyShots[0].LimitPrice > 0 {
+				orderPx = out.PolyShots[0].LimitPrice
+			}
+			if out.PolyShots[0].RequestShares > 0 {
+				reqQty = out.PolyShots[0].RequestShares
+			}
+			if strings.TrimSpace(out.PolyShots[0].ErrMsg) != "" {
+				shotErr = out.PolyShots[0].ErrMsg
+			}
+		}
+		if orderPx <= 0 {
+			orderPx = out.PolyAvgPrice
+		}
 		polyRow := &persistententity.ArbBinaryOrder{
 			StrategyType:            stratType,
 			StrategyMode:            persistententity.StrategyModeMakerArb,
@@ -820,8 +845,8 @@ func (h *Hedger) persistPairOrders(
 			PlatformOrderID:         out.PolyOrderID,
 			Side:                    polySide,
 			Action:                  "BUY",
-			Price:                   decimal.NewFromFloat(out.PolyAvgPrice),
-			Qty:                     decimal.NewFromFloat(fill.NetShares),
+			Price:                   decimal.NewFromFloat(orderPx),
+			Qty:                     decimal.NewFromFloat(reqQty),
 			TradeQty:                decimal.NewFromFloat(out.PolyShares),
 			TradePrice:              decimal.NewFromFloat(out.PolyAvgPrice),
 			TradeAmount:             decimal.NewFromFloat(out.PolyShares * out.PolyAvgPrice),
@@ -830,7 +855,7 @@ func (h *Hedger) persistPairOrders(
 			OrderTrigger:            persistententity.OrderTriggerLocal,
 			IsSim:                   isSim,
 			Node:                    h.node,
-			ErrMsg:                  out.ErrMsg,
+			ErrMsg:                  shotErr,
 			SentAt:                  now,
 		}
 		rows = append(rows, polyRow)

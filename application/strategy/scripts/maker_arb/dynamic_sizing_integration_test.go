@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	dynamicsizing "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb/dynamic_sizing"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/shopspring/decimal"
 )
@@ -750,5 +752,101 @@ func TestDynamicSizing_PostOnlyClampAndDiagnostics(t *testing.T) {
 	ls := eng.DynamicLedgerSnapshot()
 	if ls.PendingHedgeSX > 1e-6 || ls.PendingHedgePoly > 1e-6 || ls.RestingSX > 1e-6 {
 		t.Fatalf("expected ledger clean after full sim fill+hedge, got %+v", ls)
+	}
+}
+
+type captureOrderRecorder struct {
+	mu   sync.Mutex
+	rows []*persistententity.ArbBinaryOrder
+}
+
+func (c *captureOrderRecorder) RecordOrders(_ context.Context, rows []*persistententity.ArbBinaryOrder) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rows = append(c.rows, rows...)
+	return nil
+}
+
+func TestHedgerDynamic_TwoShotNoFillPreservesLimitPriceAndErrMsg(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	rec := &captureOrderRecorder{}
+	hedger := NewHedger(nil, rec)
+	hedger.SetSimDelayWait(func(ctx context.Context, d time.Duration) {})
+
+	cfg := DefaultConfig()
+	cfg.DynamicSizing.Enabled = true
+	cfg.DynamicSizing.SecondLegMaxSlippage = 0.02
+	cfg.DynamicSizing.SecondLegMaxLossUSDC = 5.0
+
+	pair := QuotePair{
+		MapKey:          "v1|意甲|test-laz-ata",
+		SXMarketHash:    "0xsx_shot_test",
+		PolyConditionID: "7421669",
+		PolyYesTokenID:  "tok_yes",
+		PolyNoTokenID:   "tok_no",
+		StrategyType:    "BINARY_YES_NO",
+	}
+	fill := SXFillEvent{
+		FillID:                "fill_two_shot_1",
+		OrderID:               "sim_sx_1",
+		ClientOrderID:         "mk_1",
+		MarketHash:            pair.SXMarketHash,
+		IsBettingOutcomeOne:   true,
+		NetShares:             4.965,
+		StakeUSDC:             1.415,
+		AvgPrice:              0.285,
+		BoundPolyMaxSignPrice: 0.70,
+	}
+	// 最新 Poly NO 卖一已跳涨到 0.73（> 绑定限价 0.70），导致第 1 枪 NO_FILL，第 2 枪在 0.73 追平
+	slippedBook := PolyBookSnapshot{
+		TokenID:   pair.PolyNoTokenID,
+		BestBid:   0.71,
+		BestAsk:   0.73,
+		BestAskSz: 50,
+		Asks:      []dynamicsizing.PriceLevel{{Price: 0.73, Size: 50}},
+		UpdatedAt: now,
+	}
+
+	out := hedger.HedgeFill(
+		ctx, pair, fill,
+		httpentity.PolymarketAccount{}, false,
+		func(tokenID string) (PolyBookSnapshot, bool) { return slippedBook, true },
+		cfg, true, now,
+	)
+	if !out.FullyHedged {
+		t.Fatalf("expected second shot to complete hedge, got %+v", out)
+	}
+	if len(rec.rows) != 3 {
+		t.Fatalf("expected 3 order rows (SX + shot1 NO_FILL + shot2 FILLED), got %d", len(rec.rows))
+	}
+
+	shot1Row := rec.rows[1]
+	shot2Row := rec.rows[2]
+	if shot1Row.Status != "NO_FILL" {
+		t.Fatalf("expected shot1 NO_FILL, got %s", shot1Row.Status)
+	}
+	if px1, _ := shot1Row.Price.Float64(); math.Abs(px1-0.70) > 1e-6 {
+		t.Fatalf("expected shot1 Price=0.70 (limit price), got %.6f", px1)
+	}
+	if tpx1, _ := shot1Row.TradePrice.Float64(); tpx1 != 0 {
+		t.Fatalf("expected shot1 TradePrice=0, got %.6f", tpx1)
+	}
+	if !strings.Contains(shot1Row.ErrMsg, "sim_fak1_slipped_ask_0.7300_gt_limit_0.7000") {
+		t.Fatalf("expected shot1 ErrMsg to preserve slip reason, got %q", shot1Row.ErrMsg)
+	}
+
+	if shot2Row.Status != "FILLED" {
+		t.Fatalf("expected shot2 FILLED, got %s", shot2Row.Status)
+	}
+	if px2, _ := shot2Row.Price.Float64(); math.Abs(px2-0.75) > 1e-6 {
+		t.Fatalf("expected shot2 Price=0.75 (chase limit), got %.6f", px2)
+	}
+	if tpx2, _ := shot2Row.TradePrice.Float64(); math.Abs(tpx2-0.73) > 1e-6 {
+		t.Fatalf("expected shot2 TradePrice=0.73 (actual fill price), got %.6f", tpx2)
+	}
+	if shot2Row.ErrMsg != "" {
+		t.Fatalf("expected shot2 ErrMsg empty on full fill, got %q", shot2Row.ErrMsg)
 	}
 }

@@ -17,6 +17,7 @@ import (
 type singlePolyLegExec struct {
 	leg          PolyHedgeLeg
 	orderID      string
+	limitPrice   float64
 	filledShares float64
 	notionalUSDC float64
 	avgPrice     float64
@@ -104,6 +105,7 @@ func (h *Hedger) hedgeFillMultiLeg(
 			ConditionID:   res.leg.ConditionID,
 			TokenID:       res.leg.TokenID,
 			Side:          res.leg.Side,
+			LimitPrice:    res.limitPrice,
 			RequestShares: fill.NetShares,
 			FilledShares:  res.filledShares,
 			AvgPrice:      res.avgPrice,
@@ -188,6 +190,7 @@ func (h *Hedger) execSinglePolyLeg(
 	if !(limit1 > 0 && limit1 < 1) {
 		limit1 = math.Min(0.99, baseAsk+cfg.HedgeMaxSlippage)
 	}
+	out.limitPrice = limit1
 
 	if simMode {
 		out.orderID = fmt.Sprintf("sim_poly_%s_l%d", strconv.FormatInt(now.UnixNano(), 36), legIdx)
@@ -198,6 +201,8 @@ func (h *Hedger) execSinglePolyLeg(
 			out.feeUSDC = fee
 			if filled > 0 {
 				out.avgPrice = notional / filled
+			} else {
+				out.err = fmt.Errorf("sim_ask_%.4f_gt_limit_%.4f", snap.Asks[0].Price, limit1)
 			}
 		} else if hasSnap && snap.BestAsk > 0 && snap.BestAsk < 1 {
 			if snap.BestAsk <= limit1+1e-9 {
