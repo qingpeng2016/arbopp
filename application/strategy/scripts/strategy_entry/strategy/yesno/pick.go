@@ -94,6 +94,9 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				}
 			}
 			chk := CheckOrderSize(sizeInput)
+			if chk.OK {
+				chk = ApplyLegOrderGates(chk, yes, no, true, false, lim.FBMinStake)
+			}
 			qty := chk.Qty
 			if !chk.OK {
 				qty = math.Min(yesTopSz, noTopSz)

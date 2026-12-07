@@ -27,9 +27,9 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 		canTrade  bool
 		lock      bool
 	}{
-		{name: "fires both legs", minOrderQty: 1.2, canTrade: true, lock: true},
-		{name: "lock busy", reason: "map_key_lock_unavailable", minOrderQty: 1.2, canTrade: true},
-		{name: "account unavailable", reason: "account_unavailable", minOrderQty: 1.2, lock: true},
+		{name: "fires both legs", minOrderQty: 3, canTrade: true, lock: true},
+		{name: "lock busy", reason: "map_key_lock_unavailable", minOrderQty: 3, canTrade: true},
+		{name: "account unavailable", reason: "account_unavailable", minOrderQty: 3, lock: true},
 		{name: "size check failed", reason: "size_check_failed", minOrderQty: 1000, canTrade: true, lock: true},
 	}
 	for _, tt := range tests {

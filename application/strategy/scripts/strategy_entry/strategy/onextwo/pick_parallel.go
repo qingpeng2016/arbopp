@@ -65,6 +65,9 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		}
 	}
 	chk := yesno.CheckOrderSize(sizeInput)
+	if chk.OK {
+		chk = yesno.ApplyTripleLegOrderGates(chk, [3]yesno.ExecSide{a, b, c}, buyYes, lim.FBMinStake)
+	}
 	qty := chk.Qty
 	if !chk.OK {
 		qty = min(legs[0].topSize, legs[1].topSize, legs[2].topSize)

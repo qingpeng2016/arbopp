@@ -157,10 +157,20 @@ func main() {
 		fmt.Printf("  book %s id=%d ask=%.4f sz=%.4f name=%s\n", leg.platform, leg.oc.ID, px, sz, trunc(name, 80))
 	}
 
-	chk := yesno.CheckOrderSize(yesno.OrderSizeCheckInput{
+	sizeIn := yesno.OrderSizeCheckInput{
 		Platforms: platforms, BestAsks: asks, AskSizes: sizes,
 		MinOrderQty: params.MinOrderQty, MaxOrderQty: params.MaxOrderQty,
-	})
+	}
+	if len(sides) == 2 {
+		sizeIn.LegMinQty = []float64{
+			sides[0].FBMinPayoutQty(true, params.FBMinStake),
+			sides[1].FBMinPayoutQty(false, params.FBMinStake),
+		}
+	}
+	chk := yesno.CheckOrderSize(sizeIn)
+	if chk.OK && len(sides) >= 2 {
+		chk = yesno.ApplyLegOrderGates(chk, sides[0], sides[1], true, false, params.FBMinStake)
+	}
 	snap, _ := json.MarshalIndent(chk.Snapshot, "  ", "  ")
 	fmt.Printf("\nCheckOrderSize ok=%v qty=%.6f reason=%s\n  %s\n", chk.OK, chk.Qty, chk.FailReason, snap)
 	if !chk.OK {

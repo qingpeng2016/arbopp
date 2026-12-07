@@ -1,0 +1,200 @@
+package yesno
+
+import (
+	"math"
+	"strings"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+)
+
+// polyMinBuyNotionalUSDC 与 maker_arb 签名层一致：Poly 限价买单 makerAmount 须 ≥ $1。
+const polyMinBuyNotionalUSDC = 1.0
+
+// LegOrderGateResult 单腿在限价下的份额/金额预检（发单前）。
+type LegOrderGateResult struct {
+	OK         bool
+	FailReason string
+	Snapshot   map[string]any
+}
+
+func failLegGate(reason string, snap map[string]any) LegOrderGateResult {
+	if snap == nil {
+		snap = map[string]any{}
+	}
+	snap["ok"] = false
+	snap["fail_reason"] = reason
+	return LegOrderGateResult{FailReason: reason, Snapshot: snap}
+}
+
+func passLegGate(snap map[string]any) LegOrderGateResult {
+	snap["ok"] = true
+	return LegOrderGateResult{OK: true, Snapshot: snap}
+}
+
+// CheckLegOrderGate 按当前 best_ask（限价）预估该平台 order_qty / 支出金额是否满足规则。
+func (s ExecSide) CheckLegOrderGate(buyYes bool, netQty, fbMinStake float64) LegOrderGateResult {
+	plat := strings.ToUpper(strings.TrimSpace(s.Platform))
+	px := SidePx(s.Side, buyYes)
+	base := map[string]any{
+		"platform": plat, "buy_yes": buyYes, "net_qty": netQty,
+		"limit_px": px, "outcome_id": s.OutcomeID,
+	}
+	if !(netQty > 0) {
+		return failLegGate("net_qty_invalid", base)
+	}
+	if !book.ValidPrice(px) {
+		return failLegGate("limit_px_invalid", base)
+	}
+
+	orderQty := s.OrderShares(buyYes, netQty)
+	base["order_qty"] = orderQty
+	spend := polyBuyNotionalUSDC(px, orderQty)
+	if spend > 0 {
+		base["order_amount_usdc"] = spend
+	}
+
+	switch plat {
+	case appcommon.PlatformFB:
+		return s.checkFBOrderGate(buyYes, netQty, px, fbMinStake, base)
+	case appcommon.PlatformPolymarket:
+		return s.checkPolyOrderGate(buyYes, netQty, orderQty, px, base)
+	case appcommon.PlatformSxbet:
+		return s.checkSXOrderGate(orderQty, base)
+	default:
+		return s.checkShareMinOrderGate(buyYes, netQty, orderQty, base)
+	}
+}
+
+func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px, fbMinStake float64, base map[string]any) LegOrderGateResult {
+	if !buyYes {
+		return failLegGate("fb_buy_no_unsupported", base)
+	}
+	odds := 1 / px
+	if !(odds > 1) {
+		return failLegGate("fb_odds_invalid", base)
+	}
+	base["decimal_odds"] = odds
+
+	minPayout := s.FBMinPayoutQty(buyYes, fbMinStake)
+	base["min_payout_qty"] = minPayout
+	if minPayout > 0 && netQty+1e-12 < minPayout {
+		return failLegGate("below_platform_min_payout_qty", base)
+	}
+
+	minStake := fbMinStake
+	if minPayout > 0 && odds > 0 {
+		fromBook := math.Floor(minPayout/odds + 1e-12)
+		if fromBook > minStake {
+			minStake = fromBook
+		}
+	}
+	base["min_stake"] = minStake
+
+	stake := math.Floor(netQty / odds)
+	base["stake"] = stake
+	if stake <= 0 {
+		return failLegGate("fb_stake_zero", base)
+	}
+	if minStake > 0 && stake+1e-12 < minStake {
+		return failLegGate("fb_stake_below_min", base)
+	}
+	return passLegGate(base)
+}
+
+func (s ExecSide) checkPolyOrderGate(buyYes bool, netQty, orderQty, px float64, base map[string]any) LegOrderGateResult {
+	if r := s.checkShareMinOrderGate(buyYes, netQty, orderQty, base); !r.OK {
+		return r
+	}
+	if buyYes {
+		notional := polyBuyNotionalUSDC(px, orderQty)
+		base["order_amount_usdc"] = notional
+		if notional+1e-12 < polyMinBuyNotionalUSDC {
+			base["min_notional_usdc"] = polyMinBuyNotionalUSDC
+			return failLegGate("poly_notional_below_min", base)
+		}
+	}
+	return passLegGate(base)
+}
+
+func (s ExecSide) checkSXOrderGate(stakeUSDC float64, base map[string]any) LegOrderGateResult {
+	if !(stakeUSDC > 0) {
+		return failLegGate("sx_stake_zero", base)
+	}
+	return passLegGate(base)
+}
+
+func (s ExecSide) checkShareMinOrderGate(buyYes bool, netQty, orderQty float64, base map[string]any) LegOrderGateResult {
+	minSz := s.quote(buyYes).MinSize()
+	base["min_order_size"] = minSz
+	if minSz > 0 && orderQty+1e-12 < minSz {
+		return failLegGate("below_platform_min_order_size", base)
+	}
+	if minSz > 0 && netQty+1e-12 < minSz {
+		return failLegGate("below_platform_min_payout_qty", base)
+	}
+	return passLegGate(base)
+}
+
+func polyBuyNotionalUSDC(price, shares float64) float64 {
+	if !book.ValidPrice(price) || !(shares > 0) {
+		return 0
+	}
+	raw := price * shares
+	return math.Floor(raw*100+1e-9) / 100
+}
+
+type legGateSpec struct {
+	name   string
+	side   ExecSide
+	buyYes bool
+}
+
+// ApplyLegOrderGates 在两腿限价与 net_qty 上预检；失败时覆写 OrderSizeCheckResult。
+func ApplyLegOrderGates(chk OrderSizeCheckResult, yes, no ExecSide, yesBuyYes, noBuyYes bool, fbMinStake float64) OrderSizeCheckResult {
+	return applyLegOrderGates(chk, []legGateSpec{
+		{"yes", yes, yesBuyYes},
+		{"no", no, noBuyYes},
+	}, fbMinStake)
+}
+
+// ApplyTripleLegOrderGates 1X2 三路同质 buyYes 预检。
+func ApplyTripleLegOrderGates(chk OrderSizeCheckResult, legs [3]ExecSide, buyYes bool, fbMinStake float64) OrderSizeCheckResult {
+	specs := []legGateSpec{
+		{"leg1", legs[0], buyYes},
+		{"leg2", legs[1], buyYes},
+		{"leg3", legs[2], buyYes},
+	}
+	return applyLegOrderGates(chk, specs, fbMinStake)
+}
+
+func applyLegOrderGates(chk OrderSizeCheckResult, specs []legGateSpec, fbMinStake float64) OrderSizeCheckResult {
+	if !chk.OK || !(chk.Qty > 0) {
+		return chk
+	}
+	qty := chk.Qty
+	gateLegs := make([]map[string]any, 0, len(specs))
+	for _, leg := range specs {
+		r := leg.side.CheckLegOrderGate(leg.buyYes, qty, fbMinStake)
+		snap := r.Snapshot
+		if snap == nil {
+			snap = map[string]any{}
+		}
+		snap["leg"] = leg.name
+		gateLegs = append(gateLegs, snap)
+		if !r.OK {
+			chk.OK = false
+			chk.FailReason = r.FailReason
+			out := cloneMap(chk.Snapshot)
+			out["leg_order_gates"] = gateLegs
+			out["fail_reason"] = r.FailReason
+			out["ok"] = false
+			chk.Snapshot = out
+			return chk
+		}
+	}
+	out := cloneMap(chk.Snapshot)
+	out["leg_order_gates"] = gateLegs
+	chk.Snapshot = out
+	return chk
+}

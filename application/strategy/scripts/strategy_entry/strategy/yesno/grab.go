@@ -186,7 +186,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	openBlocked := r.blockingOpenOrders(mapKey)
 	simOn := SimOrdersEnabled(&r.w.Ops)
 
-	// 选一份可下单的最优（成本最低、份额检查通过、账号可用、Predict 费后份额盖得住内存簿）
+	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、账号可用、Predict 费后份额盖得住内存簿）
 	var tradePick FilledPick
 	var tradeOK, tradeMock bool
 	r.recent.Prune(all[0].At)
