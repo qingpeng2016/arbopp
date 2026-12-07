@@ -37,7 +37,7 @@ func (j *MarketSync) syncFB(ctx context.Context, rows []persistententity.ConfigM
 			bySub[prediction.SubMarketCategory(strings.TrimSpace(row.SubCategory))] = row
 		}
 	}
-	syncer := fb.Syncer{API: j.fb, Snapshots: j.fbSnapshots}
+	syncer := fb.Syncer{API: j.fb, Snapshots: j.fbSnapshots, Tune: j.resolveFBSyncTune(ctx)}
 	saved := j.syncPlatformCategoryRuns(ctx, appcommon.PlatformFB, rows, plan,
 		func(sub prediction.SubMarketCategory, concurrency int) (leagueopt.SaveStats, error) {
 			return syncer.SyncCategory(ctx, session, bySub[sub], concurrency)

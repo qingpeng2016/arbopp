@@ -49,6 +49,7 @@ type categoryConfig struct {
 type Syncer struct {
 	API       httprepo.FBRepo
 	Snapshots persistentrepo.FBMarketSnapshotRepo
+	Tune      SyncTune
 }
 
 func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, row persistententity.ConfigMarketCategory, concurrency int) (leagueopt.SaveStats, error) {
@@ -62,15 +63,58 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 		return leagueopt.SaveStats{}, err
 	}
 	sub := strings.TrimSpace(row.SubCategory)
+	tune := s.Tune.merged()
+	ids := make([]string, len(fixtures))
+	for i, f := range fixtures {
+		ids[i] = strconv.FormatInt(f.ID, 10)
+	}
+	meta, err := s.Snapshots.FixtureRefreshMeta(ctx, category, sub, ids)
+	if err != nil {
+		return leagueopt.SaveStats{}, fmt.Errorf("FB refresh meta: %w", err)
+	}
+	priority, err := s.Snapshots.PriorityFixtureIDs(ctx, category, sub, tune.PreEventPriorityMinutes)
+	if err != nil {
+		return leagueopt.SaveStats{}, fmt.Errorf("FB priority fixtures: %w", err)
+	}
+	nowMS := time.Now().UnixMilli()
+	plan := buildDetailPlan(fixtures, meta, priority, nowMS, tune)
+	logger.InfoZ(ctx, "market_sync-fb-detail-plan",
+		zap.Int("listed", len(fixtures)),
+		zap.Int("fetch", len(plan.FetchIndices)),
+		zap.Int("ttl_skip", plan.TTLSkipped),
+		zap.Int("priority_ids", len(priority)),
+		zap.String("sub_category", sub),
+	)
+
 	seen := leagueopt.NewSeen()
+	for _, id := range plan.TTLKeepIDs {
+		seen.Keep(id, "")
+	}
 	var skippedDetail atomic.Int64
+	if plan.TTLSkipped > 0 {
+		logger.InfoZ(ctx, "market_sync-fb-detail-ttl-skip",
+			zap.Int("count", plan.TTLSkipped),
+			zap.String("sub_category", sub),
+		)
+	}
+	if plan.ColdCapped > 0 {
+		logger.InfoZ(ctx, "market_sync-fb-detail-cold-capped",
+			zap.Int("deferred", plan.ColdCapped),
+			zap.String("sub_category", sub),
+		)
+	}
+
 	detailCtx, stopDetails := context.WithCancelCause(ctx)
 	defer stopDetails(nil)
-	leagueopt.Each(detailCtx, concurrency, len(fixtures), func(i int) {
+	leagueopt.Each(detailCtx, concurrency, len(plan.FetchIndices), func(j int) {
 		if detailCtx.Err() != nil {
 			return
 		}
+		i := plan.FetchIndices[j]
 		fixture := fixtures[i]
+		if tune.DetailMinInterval > 0 {
+			time.Sleep(tune.DetailMinInterval)
+		}
 		detail, err := s.API.GetMatchDetail(detailCtx, session, fixture.ID)
 		if err != nil {
 			if errors.Is(err, httprepo.ErrFBMatchNotAccessible) {
@@ -122,6 +166,17 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 	}
 	if err := seen.Err(); err != nil {
 		return stats, err
+	}
+	// Fail-closed: never mass-close ACTIVE FB rows when this round did not persist any fixture
+	// (empty list, session/detail outage, or all getMatchDetail skipped). Prevents map 96→0 flapping.
+	if stats.Fixtures == 0 {
+		logger.InfoZ(ctx, "market_sync-fb-skip-close-missing",
+			zap.String("sub_category", sub),
+			zap.Int("listed_fixtures", len(fixtures)),
+			zap.Int64("detail_skipped_403_404", skippedDetail.Load()),
+			zap.String("reason", "no fixtures saved this round"),
+		)
+		return stats, nil
 	}
 	err = s.Snapshots.CloseMissingFixtures(ctx, category, sub, seen.Fixtures(), startedAtMS)
 	return stats, err

@@ -206,3 +206,79 @@ func (r *fbMarketSnapshotRepo) CloseMissingFixtures(ctx context.Context, categor
 		return q.Update("status", prediction.MarketStatusClose).Error
 	})
 }
+
+const fbFixtureMetaChunk = 400
+
+func (r *fbMarketSnapshotRepo) FixtureRefreshMeta(ctx context.Context, category, subCategory string, platformMarketIDs []string) (map[string]repository.FixtureRefreshMeta, error) {
+	out := make(map[string]repository.FixtureRefreshMeta, len(platformMarketIDs))
+	if len(platformMarketIDs) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(platformMarketIDs); start += fbFixtureMetaChunk {
+		end := start + fbFixtureMetaChunk
+		if end > len(platformMarketIDs) {
+			end = len(platformMarketIDs)
+		}
+		chunk := platformMarketIDs[start:end]
+		var rows []struct {
+			PlatformMarketID string
+			Status           string
+			ObservedMS       int64
+		}
+		err := r.db.WithContext(ctx).Raw(`
+SELECT platform_market_id,
+       status,
+       COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(`+fbConfigObject+`, '$.fb_observed_at_ms')) AS SIGNED), 0) AS observed_ms
+FROM market
+WHERE platform = ? AND category = ? AND sub_category = ? AND platform_market_id IN ?`,
+			appcommon.PlatformFB, category, subCategory, chunk).Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.PlatformMarketID] = repository.FixtureRefreshMeta{
+				Status:       row.Status,
+				ObservedAtMS: row.ObservedMS,
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *fbMarketSnapshotRepo) PriorityFixtureIDs(ctx context.Context, category, subCategory string, preEventMinutes int) (map[string]struct{}, error) {
+	if preEventMinutes <= 0 {
+		preEventMinutes = 60
+	}
+	var ids []string
+	err := r.db.WithContext(ctx).Raw(`
+SELECT DISTINCT m.platform_market_id FROM (
+  SELECT m.platform_market_id
+  FROM market m
+  INNER JOIN market p ON p.map_key = m.map_key AND p.platform = ? AND p.status = ?
+  WHERE m.platform = ? AND m.status = ? AND m.map_verified = 1
+    AND m.map_key IS NOT NULL AND TRIM(m.map_key) <> ''
+    AND m.category = ? AND m.sub_category = ?
+  UNION
+  SELECT m.platform_market_id
+  FROM market m
+  WHERE m.platform = ? AND m.status = ?
+    AND m.category = ? AND m.sub_category = ?
+    AND m.event_start_time IS NOT NULL AND TRIM(m.event_start_time) <> ''
+    AND STR_TO_DATE(m.event_start_time, '%Y-%m-%d %H:%i:%s') <= DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? MINUTE)
+    AND STR_TO_DATE(m.event_start_time, '%Y-%m-%d %H:%i:%s') >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 180 MINUTE)
+) AS m`,
+		appcommon.PlatformPolymarket, prediction.MarketStatusActive,
+		appcommon.PlatformFB, prediction.MarketStatusActive, category, subCategory,
+		appcommon.PlatformFB, prediction.MarketStatusActive, category, subCategory, preEventMinutes,
+	).Scan(&ids).Error
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	return set, nil
+}

@@ -6,8 +6,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
@@ -19,6 +23,14 @@ import (
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (rt roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
+
+func TestMain(m *testing.M) {
+	dir, _ := os.MkdirTemp("", "fb_sync_test_log_*")
+	logger.NewLogger("fb_sync_test", dir, zapcore.InfoLevel)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 func jsonResponse(body string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
@@ -46,17 +58,27 @@ func (w *memoryWriter) CloseMissingFixtures(_ context.Context, category, sub str
 	return nil
 }
 
+func (w *memoryWriter) FixtureRefreshMeta(_ context.Context, _, _ string, platformMarketIDs []string) (map[string]persistentrepo.FixtureRefreshMeta, error) {
+	return map[string]persistentrepo.FixtureRefreshMeta{}, nil
+}
+
+func (w *memoryWriter) PriorityFixtureIDs(_ context.Context, _, _ string, _ int) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+
 func TestMarketSyncWithFBResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
-		detailError     bool
-		detailLimited   bool
-		missingSnapshot bool
+		detailError          bool
+		detailLimited        bool
+		missingSnapshot      bool
+		detailInaccessible   bool
 	}{
 		{name: "records fixtures and decimal odds"},
 		{name: "detail failure skips stale reconciliation", detailError: true},
 		{name: "rate limiting skips stale reconciliation", detailLimited: true},
 		{name: "omitted markets do not invalidate existing options", missingSnapshot: true},
+		{name: "inaccessible detail does not close stale markets", detailInaccessible: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const tokenURL = "https://token.example/splive/app/getProdFbToken"
@@ -100,6 +122,11 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 						resp.Header = http.Header{"Retry-After": {"120"}}
 						return resp, nil
 					}
+					if tc.detailInaccessible {
+						resp := jsonResponse("")
+						resp.StatusCode = http.StatusForbidden
+						return resp, nil
+					}
 					if tc.detailError {
 						return jsonResponse(`{"code":99,"success":false}`), nil
 					}
@@ -125,6 +152,13 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 			}, 1)
 			if len(requests) != 4 {
 				t.Fatalf("requests = %v, want one token, two list pages, one detail", requests)
+			}
+			if tc.detailInaccessible {
+				if err != nil || writer.closed || len(writer.batches) != 0 || stats.Fixtures != 0 {
+					t.Fatalf("inaccessible details must skip close: err=%v closed=%t batches=%d stats=%+v",
+						err, writer.closed, len(writer.batches), stats)
+				}
+				return
 			}
 			if tc.detailError || tc.detailLimited || tc.missingSnapshot {
 				if tc.detailLimited && !errors.Is(err, httprepo.ErrFBRateLimited) {

@@ -80,10 +80,15 @@ SET @fb_football_league_aliases = '[
 INSERT INTO market_category
   (sport_cn, sub_category, platform, concurrency, config_json, outcome_types_json, sort_no, is_enabled)
 VALUES
-  ('足球', 'Football', 'FB', 2,
-   JSON_SET('{"sport_id":1,"match_types":[1,3,4]}',
-            '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
+  ('足球', 'Football', 'FB', 1,
+   JSON_SET(
+     JSON_SET('{"sport_id":1,"match_types":[3,4]}',
+              '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
+     '$.items', CAST(@fb_football_league_aliases AS JSON)),
    '[]', 1, 1)
 ON DUPLICATE KEY UPDATE
-  config_json = JSON_SET(COALESCE(NULLIF(config_json, ''), '{"sport_id":1,"match_types":[1,3,4]}'),
-                         '$.league_aliases', CAST(@fb_football_league_aliases AS JSON));
+  concurrency = 1,
+  config_json = JSON_SET(
+    JSON_SET(COALESCE(NULLIF(config_json, ''), '{"sport_id":1,"match_types":[3,4]}'),
+             '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
+    '$.items', CAST(@fb_football_league_aliases AS JSON));
