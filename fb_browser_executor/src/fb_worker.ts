@@ -481,8 +481,10 @@ export class FBBrowserWorker {
         );
       }
 
-      // Stage 6A: Dry-Run stops right before clicking 确认投注, captures screenshot, then clears BetSlip
-      if (req.dry_run) {
+      // Stage 6A: Dry-run stops before submit — except on fb.vip (FB 自带模拟盘，策略 dry_run 仍点确认投注).
+      const pageUrl = this.page.url();
+      const deferSubmit = Boolean(req.dry_run) && !this.isFbVipHost(pageUrl);
+      if (deferSubmit) {
         await sleep(180);
         const screenshot = await this.forensics.captureScreenshot(this.page, req.client_order_id, "dryrun");
         await this.clearBetSlip();
@@ -495,6 +497,20 @@ export class FBBrowserWorker {
           betslip_verify: betSlipVerify,
           screenshot_path: screenshot,
         });
+      }
+
+      await this.refreshSessionState();
+      if (!this.loggedIn) {
+        await this.clearBetSlip();
+        return await this.failWithScreenshot(
+          req,
+          timing,
+          "REJECTED_PRECHECK",
+          "NOT_LOGGED_IN",
+          "FB session is not logged in (submit on fb.vip requires login)",
+          liveQuote,
+          betSlipVerify,
+        );
       }
 
       if (Date.now() > deadlineAt) {
@@ -653,10 +669,21 @@ export class FBBrowserWorker {
       timing,
     };
     resp.forensics_path = this.forensics.writeAuditJson(req.client_order_id, { req, resp });
-    if (!req.dry_run) {
+    const onFbVip = this.page ? this.isFbVipHost(this.page.url()) : false;
+    if (!req.dry_run || onFbVip) {
       this.idempotencyMap.set(req.client_order_id, resp);
     }
     return resp;
+  }
+
+  /** fb.vip 为 FB 模拟站：策略侧 dry_run 仍走真实点击提交，不在此处提前 return。 */
+  private isFbVipHost(url: string): boolean {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return host === "fb.vip" || host.endsWith(".fb.vip");
+    } catch {
+      return /fb\.vip/i.test(url);
+    }
   }
 
   private async refreshSessionState(): Promise<void> {
