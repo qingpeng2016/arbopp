@@ -29,32 +29,72 @@ type FootballPipelineAuditView struct {
 	SummaryLine          string   `json:"summary_line"`
 }
 
+// gormMySQLDSN ensures parseTime=True for gorm (aiagent .env often sets parseTime=false for database/sql).
+func gormMySQLDSN(dsn string) string {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return dsn
+	}
+	if strings.Contains(dsn, "parseTime=false") {
+		dsn = strings.ReplaceAll(dsn, "parseTime=false", "parseTime=true")
+	} else if !strings.Contains(dsn, "parseTime=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "parseTime=true"
+	}
+	if !strings.Contains(dsn, "loc=") {
+		dsn += "&loc=UTC"
+	}
+	return dsn
+}
+
 func inspectFootballPipeline(dsn string, now time.Time) *FootballPipelineAuditView {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
 		return nil
 	}
-	db, err := gorm.Open(mysqldriver.Open(dsn), &gorm.Config{})
-	if err != nil {
-		return &FootballPipelineAuditView{SummaryLine: "审计跳过: 无法连接 DB"}
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		return &FootballPipelineAuditView{SummaryLine: "审计跳过: 无法取得 sql.DB"}
-	}
-	defer sqlDB.Close()
+	gormDSN := gormMySQLDSN(dsn)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	marketRepo := mysql.NewMarketImpl(db)
-	outcomeRepo := mysql.NewMarketOutcomeImpl(db)
-	platformRepo := mysql.NewPlatformImpl(db)
-	configRepo := mysql.NewConfigStrategyMarkerImpl(db)
+	var audit makerarb.FootballPipelineAudit
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		db, err := gorm.Open(mysqldriver.Open(gormDSN), &gorm.Config{})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		marketRepo := mysql.NewMarketImpl(db)
+		outcomeRepo := mysql.NewMarketOutcomeImpl(db)
+		platformRepo := mysql.NewPlatformImpl(db)
+		configRepo := mysql.NewConfigStrategyMarkerImpl(db)
 
-	audit, err := makerarb.AuditFootballPipeline(ctx, marketRepo, outcomeRepo, platformRepo, configRepo, now)
-	if err != nil {
-		return &FootballPipelineAuditView{SummaryLine: "审计失败: " + sanitizeText(err.Error())}
+		audit, err = makerarb.AuditFootballPipeline(ctx, marketRepo, outcomeRepo, platformRepo, configRepo, now)
+		_ = sqlDB.Close()
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		return &FootballPipelineAuditView{SummaryLine: "审计失败: " + sanitizeText(lastErr.Error())}
 	}
 	v := &FootballPipelineAuditView{
 		EnableCrossMarket:    audit.EnableCrossMarket,

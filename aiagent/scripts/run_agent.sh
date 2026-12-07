@@ -209,7 +209,9 @@ if [[ "$RUN_BG" == "1" ]]; then
 fi
 
 # 预编译 inspect 二进制（每次巡检毫秒级启动，不重复 go run 编译）
-if [[ ! -x "$INSPECT_BIN" || "$AIAGENT/scripts/inspect/main.go" -nt "$INSPECT_BIN" ]]; then
+inspect_src_newest="$(find "$AIAGENT/scripts/inspect" -name '*.go' -print0 2>/dev/null | xargs -0 stat -f '%m' 2>/dev/null | sort -n | tail -1)"
+inspect_bin_mtime="$(stat -f '%m' "$INSPECT_BIN" 2>/dev/null || echo 0)"
+if [[ ! -x "$INSPECT_BIN" || -z "$inspect_src_newest" || "$inspect_src_newest" -gt "$inspect_bin_mtime" ]]; then
   echo "[aiagent] 编译巡检引擎 -> $INSPECT_BIN"
   (cd "$ROOT" && go build -o "$INSPECT_BIN" ./aiagent/scripts/inspect)
 fi
