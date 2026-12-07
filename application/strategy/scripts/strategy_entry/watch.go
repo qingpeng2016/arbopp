@@ -188,6 +188,24 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			w.entry.ReleaseMapKeyFire(mapKey)
 		},
+		GlobalFireLockEnabled: func() bool {
+			if w.entry == nil {
+				return false
+			}
+			return w.entry.Params().GlobalFireLockEnabled
+		},
+		TryAcquireGlobalFire: func() bool {
+			if w.entry == nil {
+				return false
+			}
+			return w.entry.TryAcquireGlobalFire()
+		},
+		ReleaseGlobalFire: func() {
+			if w.entry == nil {
+				return
+			}
+			w.entry.ReleaseGlobalFire()
+		},
 		NoteOpenOrdersWritten: func(mapKey string) {
 			if w.entry == nil {
 				return

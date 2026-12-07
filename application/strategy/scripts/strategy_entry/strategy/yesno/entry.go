@@ -143,6 +143,30 @@ func SimOrdersEnabled(ops *watchgroup.Ops) bool {
 	return ops.SimOrdersEnabled()
 }
 
+// GlobalFireLockEnabled 全进程 Fire 串行（config_strategy_threshold.strategy_global_fire_lock_enabled）。
+func GlobalFireLockEnabled(ops *watchgroup.Ops) bool {
+	if ops == nil || ops.GlobalFireLockEnabled == nil {
+		return false
+	}
+	return ops.GlobalFireLockEnabled()
+}
+
+// TryAcquireGlobalFire 开启配置时占全进程 Fire 锁；未开启恒 true。
+func TryAcquireGlobalFire(ops *watchgroup.Ops) bool {
+	if ops == nil || ops.TryAcquireGlobalFire == nil {
+		return true
+	}
+	return ops.TryAcquireGlobalFire()
+}
+
+// ReleaseGlobalFire 与 TryAcquireGlobalFire 配对。
+func ReleaseGlobalFire(ops *watchgroup.Ops) {
+	if ops == nil || ops.ReleaseGlobalFire == nil {
+		return
+	}
+	ops.ReleaseGlobalFire()
+}
+
 // HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。
 func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
 	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {

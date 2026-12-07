@@ -67,6 +67,7 @@ type Entry struct {
 	fireCooldown     map[string]time.Time // map_key → 冷却截止
 	mapKeyPinsMu     sync.Mutex
 	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
+	globalFireMu     sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
@@ -352,6 +353,22 @@ func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	}
 	_, ok := v.(map[string]struct{})[mapKey]
 	return ok
+}
+
+// TryAcquireGlobalFire 全进程 Fire 互斥；未开启配置时恒 true。
+func (e *Entry) TryAcquireGlobalFire() bool {
+	if e == nil || !e.Params().GlobalFireLockEnabled {
+		return true
+	}
+	return e.globalFireMu.TryLock()
+}
+
+// ReleaseGlobalFire 与 TryAcquireGlobalFire 配对。
+func (e *Entry) ReleaseGlobalFire() {
+	if e == nil || !e.Params().GlobalFireLockEnabled {
+		return
+	}
+	e.globalFireMu.Unlock()
 }
 
 // TryAcquireMapKeyFire Fire 前原子占住 map_key（防并发 WS 在落库前连打）。

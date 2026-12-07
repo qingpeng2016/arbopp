@@ -199,48 +199,58 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	ordered := false
 	orderCapHit := false
 	lockBlocked := false
+	globalFireBlocked := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && !openBlocked && ctx.Err() == nil {
-		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
-				ReleaseMapKeyFire(&r.w.Ops, mapKey)
-				orderCapHit = true
+		if GlobalFireLockEnabled(&r.w.Ops) {
+			if !TryAcquireGlobalFire(&r.w.Ops) {
+				globalFireBlocked = true
 			} else {
-				arbID = newArbID()
-				fireStart = time.Now()
-				sender := r.w.Ops.SendOnOutcome
-				if tradeMock {
-					sender = r.w.Ops.SendMockOnOutcome
-				}
-				fireFn := func() {
-					yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r: r, send: sender}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
-					if r.w.Ops.FireTimeListJSON != nil {
-						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
-					}
-				}
-				triggerMs := start.UnixMilli()
-				if triggerMs <= 0 {
-					triggerMs = time.Now().UnixMilli()
-				}
-				if r.w.Ops.WithFireArbID != nil {
-					r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
-				} else {
-					fireFn()
-				}
-				fireEnd = time.Now()
-				r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
-				if tradeMock {
-					r.recent[fbMockPairKey(tradePick)] = tradePick.At
-					r.w.ReleaseMockFire()
-				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
-					r.w.Ops.NoteOpenOrdersWritten(mapKey)
-				}
-				ordered = true
+				defer ReleaseGlobalFire(&r.w.Ops)
 			}
-		} else {
-			lockBlocked = true
+		}
+		if !globalFireBlocked {
+			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+				if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
+					ReleaseMapKeyFire(&r.w.Ops, mapKey)
+					orderCapHit = true
+				} else {
+					arbID = newArbID()
+					fireStart = time.Now()
+					sender := r.w.Ops.SendOnOutcome
+					if tradeMock {
+						sender = r.w.Ops.SendMockOnOutcome
+					}
+					fireFn := func() {
+						yesRes, noRes, yesErr, noErr = Fire(outcomeSender{r: r, send: sender}, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+						if r.w.Ops.FireTimeListJSON != nil {
+							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+						}
+					}
+					triggerMs := start.UnixMilli()
+					if triggerMs <= 0 {
+						triggerMs = time.Now().UnixMilli()
+					}
+					if r.w.Ops.WithFireArbID != nil {
+						r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
+					} else {
+						fireFn()
+					}
+					fireEnd = time.Now()
+					r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
+					if tradeMock {
+						r.recent[fbMockPairKey(tradePick)] = tradePick.At
+						r.w.ReleaseMockFire()
+					} else if r.w.Ops.NoteOpenOrdersWritten != nil {
+						r.w.Ops.NoteOpenOrdersWritten(mapKey)
+					}
+					ordered = true
+				}
+			} else {
+				lockBlocked = true
+			}
 		}
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
@@ -307,6 +317,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "predict_fee_shares_gt_book"
 		case openBlocked:
 			reason = "non_terminal_orders"
+		case globalFireBlocked:
+			reason = "global_fire_lock_held"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:

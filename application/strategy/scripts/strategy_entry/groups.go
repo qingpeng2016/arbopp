@@ -47,6 +47,7 @@ const (
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
 	thresholdMaxOrderCount       = "max_order_count"
 	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
+	thresholdGlobalFireLock      = "strategy_global_fire_lock_enabled"
 	defaultMaxCost               = 0.95
 	default1X2YesMax             = 0.95
 	default1X2NoMax              = 1.90
@@ -76,6 +77,7 @@ type Params struct {
 	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
 	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	GlobalFireLockEnabled bool   // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
 	fees                 map[string]float64
 }
 
@@ -161,6 +163,9 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	}
 	if row, ok := e.thresholdRow(ctx, thresholdStrategySimOrders); ok {
 		p.SimOrdersEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
+	}
+	if row, ok := e.thresholdRow(ctx, thresholdGlobalFireLock); ok {
+		p.GlobalFireLockEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
 	}
 	p.fees = e.loadFees(ctx, p.fees)
 	return p

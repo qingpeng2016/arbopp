@@ -43,6 +43,10 @@ type Ops struct {
 	TryAcquireMapKeyFire func(mapKey string) bool
 	// ReleaseMapKeyFire 占 map_key 后未发单时释放。
 	ReleaseMapKeyFire func(mapKey string)
+	// GlobalFireLockEnabled 全进程仅一笔 Fire（config strategy_global_fire_lock_enabled）。
+	GlobalFireLockEnabled func() bool
+	TryAcquireGlobalFire  func() bool
+	ReleaseGlobalFire     func()
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
