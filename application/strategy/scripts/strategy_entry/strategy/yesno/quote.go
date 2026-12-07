@@ -79,6 +79,31 @@ func (s ExecSide) MockMinQty(buyYes bool) float64 {
 	return 0
 }
 
+// FBMinPayoutQty 策略净兑付下限：盘口 min_payout_qty 或 fb_min_stake×欧赔。
+func (s ExecSide) FBMinPayoutQty(buyYes bool, minStake float64) float64 {
+	if s.Platform != appcommon.PlatformFB {
+		return 0
+	}
+	if m := s.MockMinQty(buyYes); m > 0 {
+		return m
+	}
+	if !(minStake > 0) {
+		return 0
+	}
+	px, _, ok := s.TopAskSz(buyYes)
+	if !ok || !(px > 0) {
+		if buyYes {
+			px, ok = s.YesPx, s.YesPx > 0 && s.YesPx < 1
+		} else {
+			px, ok = s.NoPx, s.NoPx > 0 && s.NoPx < 1
+		}
+	}
+	if !ok || px >= 1 {
+		return 0
+	}
+	return minStake / px
+}
+
 // TopAskSz 该腿选定方向卖一价与原始挂单量（leg_*_best_ask / arb_qty 口径）。
 func (s ExecSide) TopAskSz(buyYes bool) (px, sz float64, ok bool) {
 	return s.quote(buyYes).Top()

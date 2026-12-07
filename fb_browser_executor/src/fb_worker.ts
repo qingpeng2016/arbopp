@@ -1103,19 +1103,49 @@ export class FBBrowserWorker {
     return false;
   }
 
+  /** 注单栏默认可能是「串关」；未切到单注时金额输入框不出现。 */
+  private async ensureSingleBetTab(): Promise<void> {
+    if (!this.page) return;
+    const tabs = this.selectors.selectors.singleTab || [];
+    const tab = await this.firstVisible(tabs, 800);
+    if (!tab) return;
+    const ariaSelected = await tab.getAttribute("aria-selected").catch(() => null);
+    const cls = (await tab.getAttribute("class").catch(() => "")) || "";
+    if (ariaSelected === "true" || /active|selected|is-active/i.test(cls)) {
+      return;
+    }
+    await tab.click({ delay: jitter(15, 40) }).catch(() => {});
+    await sleep(220);
+  }
+
   private async fillStakeInput(stake: number): Promise<boolean> {
     if (!this.page) return false;
-    const input = await this.firstVisible(this.selectors.selectors.stakeInput, 2000);
+    const slip = this.page.locator(".menu-betting-box").first();
+    await slip.scrollIntoViewIfNeeded().catch(() => {});
+
+    const input = await this.firstVisible(this.selectors.selectors.stakeInput, 2500);
     if (!input) return false;
 
     const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
+    await input.scrollIntoViewIfNeeded().catch(() => {});
     await input.click({ delay: jitter(20, 45) });
     await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
     await this.page.keyboard.press("Backspace");
     await this.page.keyboard.type(stakeText, { delay: jitter(30, 65) });
     await sleep(120);
 
-    const actual = (await input.inputValue().catch(() => "")).trim();
-    return Number(actual) === Number(stakeText);
+    let actual = (await input.inputValue().catch(() => "")).trim();
+    if (!this.stakeInputMatches(stake, actual)) {
+      await input.fill(stakeText).catch(() => {});
+      await sleep(100);
+      actual = (await input.inputValue().catch(() => "")).trim();
+    }
+    return this.stakeInputMatches(stake, actual);
+  }
+
+  private stakeInputMatches(want: number, raw: string): boolean {
+    const got = Number(String(raw).replace(/,/g, ""));
+    if (!Number.isFinite(got)) return false;
+    return Math.abs(got - want) < 0.011;
   }
 }

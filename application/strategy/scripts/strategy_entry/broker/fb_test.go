@@ -9,7 +9,8 @@ import (
 )
 
 type stubFBExecutor struct {
-	last httpentity.FBPlaceBetReq
+	last    httpentity.FBPlaceBetReq
+	placeFn func(httpentity.FBPlaceBetReq) (httpentity.FBPlaceBetResp, error)
 }
 
 func (s *stubFBExecutor) Health(context.Context) (httpentity.FBExecutorHealthResp, error) {
@@ -18,6 +19,9 @@ func (s *stubFBExecutor) Health(context.Context) (httpentity.FBExecutorHealthRes
 
 func (s *stubFBExecutor) PlaceBet(_ context.Context, req httpentity.FBPlaceBetReq) (httpentity.FBPlaceBetResp, error) {
 	s.last = req
+	if s.placeFn != nil {
+		return s.placeFn(req)
+	}
 	return httpentity.FBPlaceBetResp{
 		ClientOrderID:   req.ClientOrderID,
 		Status:          "DRY_RUN_READY",
@@ -35,6 +39,28 @@ func (s *stubFBExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) 
 	return nil
 }
 
+func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
+	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
+	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
+	stub := &stubFBExecutor{}
+	// netQty 7.26 / 3.63 → stake 2; executor returns STAKE_BELOW_MIN style reject
+	stub.placeFn = func(req httpentity.FBPlaceBetReq) (httpentity.FBPlaceBetResp, error) {
+		if req.Stake < 10 {
+			return httpentity.FBPlaceBetResp{
+				ClientOrderID: req.ClientOrderID,
+				Status:        "REJECTED_PRECHECK",
+				RejectCode:    "STAKE_BELOW_MIN",
+				RejectReason:  "stake=2 < min_stake=10",
+			}, nil
+		}
+		return httpentity.FBPlaceBetResp{Status: "DRY_RUN_READY", AcceptedStake: req.Stake, AcceptedOdds: 3.63}, nil
+	}
+	_, err := SendFB(context.Background(), stub, oc, true, 7.26, 0.275, FBSendOpts{DryRun: true})
+	if err == nil || stub.last.Stake != 2 {
+		t.Fatalf("err=%v stake=%v", err, stub.last.Stake)
+	}
+}
+
 func TestSendFBDryRunMapsFill(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"4"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
@@ -45,5 +71,19 @@ func TestSendFBDryRunMapsFill(t *testing.T) {
 	}
 	if res.Fill != 8 || !stub.last.DryRun || stub.last.Stake != 2 || stub.last.MapKey != "mk" {
 		t.Fatalf("fill=%v req=%+v", res.Fill, stub.last)
+	}
+}
+
+func TestSendFBStakeMeetsMinForDryRun(t *testing.T) {
+	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
+	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
+	stub := &stubFBExecutor{}
+	netQty := 40.0 // floor(40/3.63)=11 >= min_stake 10
+	res, err := SendFB(context.Background(), stub, oc, true, netQty, 0.275, FBSendOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stub.last.Stake < 10 || res.Fill <= 0 {
+		t.Fatalf("stake=%v fill=%v", stub.last.Stake, res.Fill)
 	}
 }

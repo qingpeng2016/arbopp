@@ -12,6 +12,7 @@ type Limits struct {
 	MaxCost              float64
 	MinAmount            float64 // config min_amount（金额）
 	MaxAmount            float64 // config max_amount（金额）
+	FBMinStake           float64 // config fb_min_stake；FB 最小本金→最小兑付份额门禁
 	FillShareMismatchPct float64 // 下单结果：成交份额 (max-min)/max 上限
 }
 

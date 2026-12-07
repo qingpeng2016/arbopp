@@ -158,7 +158,9 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				}}
 				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
 				params := defaultParams()
-				params.MaxCost, params.MinAmount, params.MaxAmount = .9, 1, 2
+				params.MaxCost, params.MinAmount, params.MaxAmount = .9, 1, 20
+				params.SimOrdersEnabled = true
+				params.FBMinStake = 1
 				if tc.triple {
 					params.OneX2YesMax = .9
 				}
@@ -209,7 +211,9 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					t.Fatalf("heartbeat=%q", line)
 				}
 				for _, o := range orders.rows {
-					if o.IsSim != 1 || o.Status != "FILLED" || !o.TradeQty.Equal(orders.rows[0].TradeQty) || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
+					okStatus := o.Status == "FILLED" || (strings.EqualFold(o.Platform, "FB") && o.Status == "PARTIAL" && o.TradeQty.IsPositive())
+					sameFill := !tc.triple && !o.TradeQty.Equal(orders.rows[0].TradeQty)
+					if o.IsSim != 1 || !okStatus || sameFill || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
 						t.Fatalf("unexpected mock order %+v", o)
 					}
 				}

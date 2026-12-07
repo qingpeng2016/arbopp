@@ -225,6 +225,9 @@ func (r *Runner) limits() Limits {
 	}
 	maxCost, minAmount, maxAmount := r.w.Ops.StrategyParams()
 	lim := Limits{MaxCost: maxCost, MinAmount: minAmount, MaxAmount: maxAmount}
+	if r.w.Ops.FBMinStake != nil {
+		lim.FBMinStake = r.w.Ops.FBMinStake()
+	}
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
