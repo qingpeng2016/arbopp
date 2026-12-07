@@ -56,25 +56,10 @@ if ! ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" 'ss -lntp | grep -q "127.0.0.1:5900"
   exit 1
 fi
 
-VNC_PASS=$(ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" 'cat ~/.fb-browser-vnc.password 2>/dev/null' || true)
-
-# 推荐：macOS 自带「屏幕共享」（必须带密码，不能留空）
-if [[ -n "${VNC_PASS}" ]]; then
-  open "vnc://:${VNC_PASS}@127.0.0.1:${LOCAL_VNC_PORT}"
-else
-  open "vnc://127.0.0.1:${LOCAL_VNC_PORT}"
-fi
-
-PASS_QS=""
-if [[ -n "${VNC_PASS}" ]]; then
-  PASS_QS="&password=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.stdin.read().strip()))" <<<"${VNC_PASS}")"
-fi
+# x11vnc 仅本机 + SSH 隧道：当前使用 -nopw，noVNC 不要带 password 参数
+open "vnc://127.0.0.1:${LOCAL_VNC_PORT}"
 sleep 0.5
-open "http://127.0.0.1:${LOCAL_NOVNC_PORT}/vnc_lite.html?path=websockify&scale=1${PASS_QS}"
+open "http://127.0.0.1:${LOCAL_NOVNC_PORT}/vnc_lite.html?path=websockify&scale=1"
 
-echo "已打开屏幕共享（127.0.0.1:${LOCAL_VNC_PORT}）。"
-if [[ -n "${VNC_PASS}" ]]; then
-  echo "VNC 密码（本机）: ${VNC_PASS}"
-else
-  echo "未读到密码文件，请: ssh ${USER}@${HOST} cat ~/.fb-browser-vnc.password"
-fi
+echo "已打开 noVNC（无需 VNC 密码）与屏幕共享 127.0.0.1:${LOCAL_VNC_PORT}"
+echo "请在浏览器使用: http://127.0.0.1:${LOCAL_NOVNC_PORT}/vnc_lite.html?path=websockify&scale=1"

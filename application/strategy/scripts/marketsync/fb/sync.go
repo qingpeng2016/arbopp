@@ -8,9 +8,11 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leagueopt"
@@ -19,6 +21,7 @@ import (
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"go.uber.org/zap"
 )
 
 const (
@@ -60,6 +63,7 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 	}
 	sub := strings.TrimSpace(row.SubCategory)
 	seen := leagueopt.NewSeen()
+	var skippedDetail atomic.Int64
 	detailCtx, stopDetails := context.WithCancelCause(ctx)
 	defer stopDetails(nil)
 	leagueopt.Each(detailCtx, concurrency, len(fixtures), func(i int) {
@@ -69,6 +73,10 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 		fixture := fixtures[i]
 		detail, err := s.API.GetMatchDetail(detailCtx, session, fixture.ID)
 		if err != nil {
+			if errors.Is(err, httprepo.ErrFBMatchNotAccessible) {
+				skippedDetail.Add(1)
+				return
+			}
 			wrapped := fmt.Errorf("FB match %d: %w", fixture.ID, err)
 			if errors.Is(err, httprepo.ErrFBRateLimited) || errors.Is(err, httprepo.ErrFBSessionExpired) {
 				stopDetails(wrapped)
@@ -102,6 +110,13 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 		}
 	})
 	stats := seen.SaveStats()
+	if n := skippedDetail.Load(); n > 0 {
+		logger.InfoZ(ctx, "market_sync-fb-detail-skipped",
+			zap.Int64("count", n),
+			zap.String("sub_category", sub),
+			zap.String("reason", "getMatchDetail HTTP 403/404 or match not exposed to session"),
+		)
+	}
 	if err := context.Cause(detailCtx); err != nil {
 		return stats, err
 	}

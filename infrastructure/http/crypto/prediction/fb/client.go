@@ -212,6 +212,8 @@ func (c *Client) request(ctx context.Context, limits *rateLimitState, operation,
 		if token != "" {
 			return fmt.Errorf("FB %s: HTTP 401: %w", operation, repository.ErrFBSessionExpired)
 		}
+	case http.StatusForbidden, http.StatusNotFound:
+		return fmt.Errorf("FB %s: HTTP %d: %w", operation, resp.StatusCode, repository.ErrFBMatchNotAccessible)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("FB %s: HTTP %d", operation, resp.StatusCode)

@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	ErrFBRateLimited    = errors.New("FB HTTP 429 rate limited")
-	ErrFBSessionExpired = errors.New("FB session is no longer authenticated")
+	ErrFBRateLimited         = errors.New("FB HTTP 429 rate limited")
+	ErrFBSessionExpired      = errors.New("FB session is no longer authenticated")
+	ErrFBMatchNotAccessible  = errors.New("FB match detail not accessible")
 )
 
 // FBRepo exposes only the fixture and pricing methods required by market_sync.

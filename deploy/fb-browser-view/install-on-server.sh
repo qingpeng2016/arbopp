@@ -45,8 +45,8 @@ After=network.target
 
 [Service]
 Type=simple
-# VNC 仅 127.0.0.1；Mac「屏幕共享」需要非空密码，见 ubuntu:~/.fb-browser-vnc.password
-ExecStart=/usr/bin/x11vnc -display :99 -localhost -forever -shared -rfbport 5900 -rfbauth /root/.vnc/fbview.pass -noxdamage -alwaysshared
+# VNC 仅 127.0.0.1；经 SSH 隧道访问，-nopw 避免 noVNC/屏幕共享密码不同步
+ExecStart=/usr/bin/x11vnc -display :99 -localhost -forever -shared -rfbport 5900 -noxdamage -alwaysshared -nopw
 Restart=always
 RestartSec=3
 
