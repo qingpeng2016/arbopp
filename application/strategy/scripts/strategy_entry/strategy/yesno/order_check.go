@@ -10,15 +10,15 @@ import (
 // 口径：
 //   - BestAsks[i]：平台 i 下单限价（= 该腿 best_ask）
 //   - AskSizes[i]：该限价档挂单份额（平台原始份额）
-//   - MinAmount / MaxAmount：config_strategy_threshold.min_amount / max_amount（金额）
+//   - MinOrderQty / MaxOrderQty：config min_order_qty / max_order_qty（净兑付份额）
 type OrderSizeCheckInput struct {
-	Platforms []string
-	BestAsks  []float64
-	AskSizes  []float64
-	LegMinQty []float64
-	PriceOnly []bool // FB simulated legs with no upstream capacity data
-	MinAmount float64
-	MaxAmount float64
+	Platforms   []string
+	BestAsks    []float64
+	AskSizes    []float64
+	LegMinQty   []float64
+	PriceOnly   []bool // FB simulated legs with no upstream capacity data
+	MinOrderQty float64
+	MaxOrderQty float64
 }
 
 // OrderSizeCheckResult 下单前份额检查结果；FailReason/Snapshot 写入 arb_binary_opportunity.ext_data。
@@ -37,9 +37,8 @@ type OrderSizeCheckResult struct {
 // CheckOrderSize 多平台下单份额检查（完整函数，便于排查）。
 //
 // 步骤：
-//  1. platform_min_price = min(各平台 best_ask)
-//  2. min_qty = min_amount / platform_min_price
-//     max_qty = max_amount / platform_min_price
+//  1. platform_min_price = min(各平台 best_ask)（仅记录，不参与份额换算）
+//  2. min_qty = MinOrderQty，max_qty = MaxOrderQty
 //  3. platform_min_qty = min(各平台 best_ask 档挂单份额)
 //  4. platform_min_qty < min_qty → 不下单
 //     min_qty ≤ platform_min_qty ≤ max_qty → 下单份额 = platform_min_qty
@@ -72,10 +71,10 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		legs = append(legs, leg)
 	}
 	base := map[string]any{
-		"check":      "order_size",
-		"min_amount": in.MinAmount,
-		"max_amount": in.MaxAmount,
-		"legs":       legs,
+		"check":          "order_size",
+		"min_order_qty":  in.MinOrderQty,
+		"max_order_qty":  in.MaxOrderQty,
+		"legs":           legs,
 	}
 
 	fail := func(reason string, extra map[string]any) OrderSizeCheckResult {
@@ -94,11 +93,11 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			"ask_sizes_len": len(in.AskSizes),
 		})
 	}
-	if !(in.MinAmount > 0) || !(in.MaxAmount > 0) {
-		return fail("amount_config_invalid", nil)
+	if !(in.MinOrderQty > 0) || !(in.MaxOrderQty > 0) {
+		return fail("order_qty_config_invalid", nil)
 	}
-	if in.MaxAmount+1e-12 < in.MinAmount {
-		return fail("max_amount_lt_min_amount", nil)
+	if in.MaxOrderQty+1e-12 < in.MinOrderQty {
+		return fail("max_order_qty_lt_min_order_qty", nil)
 	}
 
 	minPrice := math.Inf(1)
@@ -125,8 +124,8 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	if math.IsInf(minQtyAtAsk, 1) {
 		return fail("missing_counterparty_depth", nil)
 	}
-	minQty := in.MinAmount / minPrice
-	maxQty := in.MaxAmount / minPrice
+	minQty := in.MinOrderQty
+	maxQty := in.MaxOrderQty
 	extra := map[string]any{
 		"platform_min_price": minPrice,
 		"min_qty":            minQty,

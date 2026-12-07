@@ -37,8 +37,8 @@ const (
 	TaskName           = "strategy_entry"
 	defaultMaxGroups   = 50
 	thresholdMaxCost   = "binary_yes_no_max_cost"
-	thresholdMinAmount = "min_amount"
-	thresholdMaxAmount = "max_amount"
+	thresholdMinOrderQty = "min_order_qty"
+	thresholdMaxOrderQty = "max_order_qty"
 	threshold1X2YesMax = "1x2_yes_triple_max_cost"
 	threshold1X2NoMax  = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
@@ -53,8 +53,8 @@ const (
 	defaultMaxCost               = 0.95
 	default1X2YesMax             = 0.95
 	default1X2NoMax              = 1.90
-	defaultMinAmount             = 5.0
-	defaultMaxAmount             = 5.0
+	defaultMinOrderQty             = 5.0
+	defaultMaxOrderQty             = 5.0
 	defaultPredictSlippage       = 0.03 // 绝对价格上浮（0.50→0.53）
 	defaultFillShareMismatchPct  = 0.01
 	defaultMaxOrderCount         = 0 // 0=不限制
@@ -71,8 +71,8 @@ const (
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
 	MaxCost              float64
-	MinAmount            float64
-	MaxAmount            float64
+	MinOrderQty          float64
+	MaxOrderQty          float64
 	OneX2YesMax          float64
 	OneX2NoMax           float64
 	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
@@ -89,8 +89,8 @@ type Params struct {
 func defaultParams() Params {
 	return Params{
 		MaxCost:              defaultMaxCost,
-		MinAmount:            defaultMinAmount,
-		MaxAmount:            defaultMaxAmount,
+		MinOrderQty:          defaultMinOrderQty,
+		MaxOrderQty:          defaultMaxOrderQty,
 		OneX2YesMax:          default1X2YesMax,
 		OneX2NoMax:           default1X2NoMax,
 		PredictSlippage:      defaultPredictSlippage,
@@ -145,8 +145,8 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p := defaultParams()
 	// 门槛仅 config_strategy_threshold；读不到保持 0，不回填代码默认
 	p.MaxCost = e.threshold(ctx, thresholdMaxCost)
-	p.MinAmount = e.threshold(ctx, thresholdMinAmount)
-	p.MaxAmount = e.threshold(ctx, thresholdMaxAmount)
+	p.MinOrderQty = e.threshold(ctx, thresholdMinOrderQty)
+	p.MaxOrderQty = e.threshold(ctx, thresholdMaxOrderQty)
 	p.OneX2YesMax = e.threshold(ctx, threshold1X2YesMax)
 	p.OneX2NoMax = e.threshold(ctx, threshold1X2NoMax)
 	if v := e.threshold(ctx, thresholdPredictSlippage); v > 0 {

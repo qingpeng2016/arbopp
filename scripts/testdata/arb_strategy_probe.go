@@ -21,7 +21,7 @@ func probeLevels(price float64) []book.Level {
 
 func TestOpportunityAuditProbes(t *testing.T) {
 	t.Run("binary_order_depth", func(t *testing.T) {
-		qty, _, hit := yesno.TopHit(.4, 60, .4, 60, 0, 0, 90, 2, .95)
+		qty, _, hit := yesno.TopHit(.4, 60, .4, 60, 0, 0, 2, 90, .95)
 		if !hit || qty != 60 {
 			t.Fatalf("expected depth-capped 60 shares, qty=%v hit=%v", qty, hit)
 		}
@@ -121,7 +121,7 @@ func TestOpportunityAuditProbes(t *testing.T) {
 		store.ApplyPredictBook("team2", nil, probeLevels(.4), now)
 		w.Ops.TradeFee = func(string, string, string) float64 { return .02 }
 		r := Runner{w: w}
-		lim := Limits{YesTripleMax: .95, MinAmount: 5, MaxAmount: 90}
+		lim := Limits{YesTripleMax: .95, MinOrderQty: 5, MaxOrderQty: 90}
 		view, at := w.StrategySnapshot()
 		var legs [3]pricedLeg
 		for i := range legs {

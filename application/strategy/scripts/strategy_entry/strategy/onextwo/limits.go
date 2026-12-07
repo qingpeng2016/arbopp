@@ -9,12 +9,12 @@ const (
 	StrategyTypeNoTriple  = "ONE_X2_NO_TRIPLE"
 )
 
-// Limits 1X2 三路全覆盖阈值与下单量（与 yesno 共用 min_amount / max_amount）。
+// Limits 1X2 三路全覆盖阈值与下单量（与 yesno 共用 min_order_qty / max_order_qty）。
 type Limits struct {
 	YesTripleMax         float64
 	NoTripleMax          float64
-	MinAmount            float64
-	MaxAmount            float64
+	MinOrderQty          float64
+	MaxOrderQty          float64
 	FBMinStake           float64
 	FillShareMismatchPct float64
 }

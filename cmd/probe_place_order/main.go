@@ -112,7 +112,7 @@ func main() {
 		Ctx: mkCtx(ctx), MapKey: mk, Outcomes: picked.outcomes(), Books: store,
 		Ops: watchgroup.Ops{
 			StrategyParams: func() (float64, float64, float64) {
-				return params.MaxCost, params.MinAmount, params.MaxAmount
+				return params.MaxCost, params.MinOrderQty, params.MaxOrderQty
 			},
 			TradeFee: func(platform, category, sub string) float64 {
 				return params.Fee(platform, category, sub)
@@ -159,19 +159,19 @@ func main() {
 
 	chk := yesno.CheckOrderSize(yesno.OrderSizeCheckInput{
 		Platforms: platforms, BestAsks: asks, AskSizes: sizes,
-		MinAmount: params.MinAmount, MaxAmount: params.MaxAmount,
+		MinOrderQty: params.MinOrderQty, MaxOrderQty: params.MaxOrderQty,
 	})
 	snap, _ := json.MarshalIndent(chk.Snapshot, "  ", "  ")
 	fmt.Printf("\nCheckOrderSize ok=%v qty=%.6f reason=%s\n  %s\n", chk.OK, chk.Qty, chk.FailReason, snap)
 	if !chk.OK {
 		os.Exit(1)
 	}
-	if params.MinAmount <= 0 || params.MaxAmount <= 0 {
-		fmt.Fprintln(os.Stderr, "min_amount/max_amount 未配置，拒绝发单")
+	if params.MinOrderQty <= 0 || params.MaxOrderQty <= 0 {
+		fmt.Fprintln(os.Stderr, "min_order_qty/max_order_qty 未配置，拒绝发单")
 		os.Exit(1)
 	}
 
-	fmt.Printf("\ndry_run=%v live=%v net_qty=%.6f min_amount=%.4f max_amount=%.4f\n", !*live, *live, chk.Qty, params.MinAmount, params.MaxAmount)
+	fmt.Printf("\ndry_run=%v live=%v net_qty=%.6f min_order_qty=%.4f max_order_qty=%.4f\n", !*live, *live, chk.Qty, params.MinOrderQty, params.MaxOrderQty)
 	if !*live {
 		fmt.Println("未发单（加 -live 才会调用 broker.SendOnOutcome）")
 		return

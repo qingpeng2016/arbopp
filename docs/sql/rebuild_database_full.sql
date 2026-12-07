@@ -574,8 +574,8 @@ SET FOREIGN_KEY_CHECKS = 1;
 
 INSERT INTO `config_strategy_threshold` (`config_key`, `config_value`, `value_type`, `description`) VALUES
   ('binary_yes_no_max_cost', 0.95000000, 'DECIMAL', '二元 YES+NO 最大总成本'),
-  ('min_amount', 5.00000000, 'DECIMAL', '最小下单份额金额（÷各平台最低 best_ask → min_qty）'),
-  ('max_amount', 5.00000000, 'DECIMAL', '最大下单份额金额（÷各平台最低 best_ask → max_qty）'),
+  ('min_order_qty', 5.00000000, 'DECIMAL', '最小下单份额（净兑付，两腿对齐）'),
+  ('max_order_qty', 5.00000000, 'DECIMAL', '最大下单份额（卖一不足时截断）'),
   ('1x2_yes_triple_max_cost', 0.95000000, 'DECIMAL', '1X2 三路 YES'),
   ('1x2_no_triple_max_cost', 1.90000000, 'DECIMAL', '1X2 三路 NO'),
   ('predict_polymarket_sxbet_slippage_bps', 0.03000000, 'DECIMAL', 'Predict+Poly+SX 绝对价格滑点（0.03：卖一 0.50→最差 0.53；键名 _bps 为历史命名）'),

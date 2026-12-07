@@ -77,7 +77,7 @@ func (r *Runner) limits() Limits {
 		lim.YesTripleMax, lim.NoTripleMax = r.w.Ops.OneX2Limits()
 	}
 	if r.w.Ops.StrategyParams != nil {
-		_, lim.MinAmount, lim.MaxAmount = r.w.Ops.StrategyParams()
+		_, lim.MinOrderQty, lim.MaxOrderQty = r.w.Ops.StrategyParams()
 	}
 	if r.w.Ops.FBMinStake != nil {
 		lim.FBMinStake = r.w.Ops.FBMinStake()

@@ -83,7 +83,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				Platforms: []string{yes.Platform, no.Platform},
 				BestAsks:  []float64{yesAsk, noAsk},
 				AskSizes:  []float64{yesTopSz, noTopSz},
-				MinAmount: lim.MinAmount, MaxAmount: lim.MaxAmount,
+				MinOrderQty: lim.MinOrderQty, MaxOrderQty: lim.MaxOrderQty,
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
 				sizeInput.AskSizes = []float64{yesSize, noSize}

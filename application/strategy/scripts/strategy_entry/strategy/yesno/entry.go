@@ -223,8 +223,8 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.StrategyParams == nil {
 		return Limits{}
 	}
-	maxCost, minAmount, maxAmount := r.w.Ops.StrategyParams()
-	lim := Limits{MaxCost: maxCost, MinAmount: minAmount, MaxAmount: maxAmount}
+	maxCost, minOrderQty, maxOrderQty := r.w.Ops.StrategyParams()
+	lim := Limits{MaxCost: maxCost, MinOrderQty: minOrderQty, MaxOrderQty: maxOrderQty}
 	if r.w.Ops.FBMinStake != nil {
 		lim.FBMinStake = r.w.Ops.FBMinStake()
 	}

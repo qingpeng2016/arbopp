@@ -112,7 +112,7 @@ func newStrategyEntrySession(
 			return time.Now().UTC().UnixMilli()
 		},
 		StrategyParams: func() (float64, float64, float64) {
-			return params.MaxCost, params.MinAmount, params.MaxAmount
+			return params.MaxCost, params.MinOrderQty, params.MaxOrderQty
 		},
 		OneX2Limits: func() (float64, float64) {
 			return params.OneX2YesMax, params.OneX2NoMax
