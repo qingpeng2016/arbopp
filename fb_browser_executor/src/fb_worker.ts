@@ -317,6 +317,8 @@ export class FBBrowserWorker {
         .waitFor({ state: "visible", timeout: 3000 })
         .catch(() => {});
 
+      await this.ensureSingleBetTab();
+
       const [quoteRec, betSlipVerify] = await Promise.all([
         Promise.race([quotePromise, sleep(200).then(() => null)]),
         this.readBetSlipVerify(),

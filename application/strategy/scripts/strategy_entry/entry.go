@@ -68,6 +68,8 @@ type Entry struct {
 	mapKeyPinsMu     sync.Mutex
 	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
 	globalFireMu     sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
+	fireIntervalMu   sync.Mutex
+	lastFireAt       time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
@@ -369,6 +371,38 @@ func (e *Entry) ReleaseGlobalFire() {
 		return
 	}
 	e.globalFireMu.Unlock()
+}
+
+func (e *Entry) fireMinInterval() time.Duration {
+	if e == nil {
+		return 0
+	}
+	sec := e.Params().FireMinIntervalSec
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec * float64(time.Second))
+}
+
+// TryReserveFireInterval 距上次 Fire 是否已满配置间隔；通过则更新内存中的上次 Fire 时刻。
+func (e *Entry) TryReserveFireInterval(now time.Time) bool {
+	if e == nil {
+		return true
+	}
+	d := e.fireMinInterval()
+	if d <= 0 {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	e.fireIntervalMu.Lock()
+	defer e.fireIntervalMu.Unlock()
+	if !e.lastFireAt.IsZero() && now.Sub(e.lastFireAt) < d {
+		return false
+	}
+	e.lastFireAt = now
+	return true
 }
 
 // TryAcquireMapKeyFire Fire 前原子占住 map_key（防并发 WS 在落库前连打）。

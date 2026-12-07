@@ -206,6 +206,12 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			w.entry.ReleaseGlobalFire()
 		},
+		TryReserveFireInterval: func() bool {
+			if w.entry == nil {
+				return true
+			}
+			return w.entry.TryReserveFireInterval(time.Now())
+		},
 		NoteOpenOrdersWritten: func(mapKey string) {
 			if w.entry == nil {
 				return

@@ -48,6 +48,7 @@ const (
 	thresholdMaxOrderCount       = "max_order_count"
 	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
 	thresholdGlobalFireLock      = "strategy_global_fire_lock_enabled"
+	thresholdFireMinIntervalSec  = "strategy_fire_min_interval_sec"
 	defaultMaxCost               = 0.95
 	default1X2YesMax             = 0.95
 	default1X2NoMax              = 1.90
@@ -78,6 +79,7 @@ type Params struct {
 	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
 	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
 	GlobalFireLockEnabled bool   // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
+	FireMinIntervalSec    float64 // 两次 Fire 最小间隔（秒）；0=不限制
 	fees                 map[string]float64
 }
 
@@ -166,6 +168,9 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	}
 	if row, ok := e.thresholdRow(ctx, thresholdGlobalFireLock); ok {
 		p.GlobalFireLockEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
+	}
+	if row, ok := e.thresholdRow(ctx, thresholdFireMinIntervalSec); ok {
+		p.FireMinIntervalSec = thresholdNonNegative(row.ConfigValue)
 	}
 	p.fees = e.loadFees(ctx, p.fees)
 	return p

@@ -200,6 +200,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	orderCapHit := false
 	lockBlocked := false
 	globalFireBlocked := false
+	fireIntervalBlocked := false
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -216,6 +217,13 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 					ReleaseMapKeyFire(&r.w.Ops, mapKey)
 					orderCapHit = true
+				} else if !TryReserveFireInterval(&r.w.Ops) {
+					fireIntervalBlocked = true
+					if tradeMock {
+						r.w.ReleaseMockFire()
+					} else {
+						ReleaseMapKeyFire(&r.w.Ops, mapKey)
+					}
 				} else {
 					arbID = newArbID()
 					fireStart = time.Now()
@@ -319,6 +327,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "non_terminal_orders"
 		case globalFireBlocked:
 			reason = "global_fire_lock_held"
+		case fireIntervalBlocked:
+			reason = "fire_min_interval"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:

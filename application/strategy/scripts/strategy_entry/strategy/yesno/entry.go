@@ -167,6 +167,14 @@ func ReleaseGlobalFire(ops *watchgroup.Ops) {
 	ops.ReleaseGlobalFire()
 }
 
+// TryReserveFireInterval 两次 Fire 最小间隔；未注入或未配置间隔时恒 true。
+func TryReserveFireInterval(ops *watchgroup.Ops) bool {
+	if ops == nil || ops.TryReserveFireInterval == nil {
+		return true
+	}
+	return ops.TryReserveFireInterval()
+}
+
 // HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。
 func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
 	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {

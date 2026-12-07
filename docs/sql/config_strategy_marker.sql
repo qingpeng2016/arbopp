@@ -22,6 +22,7 @@ INSERT INTO `config_strategy_marker` (`config_key`, `config_value`, `config_text
   ('max_order_count',             20.00000000, NULL,                                     'DECIMAL', '进程实盘成交对冲次数上限（达限后撤单停发实盘；<=0=不限制；热路径只读内存）', 1),
   ('strategy_sim_orders_enabled',  1.00000000, NULL,                                     'DECIMAL', '是否开启模拟盘（1=模拟盘不发实盘单落库is_sim=1；0=实盘）', 1),
   ('strategy_global_fire_lock_enabled', 0.00000000, NULL,                                 'DECIMAL', '全进程 Fire 全局锁（≥0.5 启用）：避免多场次抢 FB executor', 1),
+  ('strategy_fire_min_interval_sec',    0.00000000, NULL,                                 'DECIMAL', '两次 Fire 最小间隔秒（0=不限制）', 1),
   ('strategy_watch_categories',    0.00000000, '{"sports":["basketball","football"]}',   'JSON',    '监控类目过滤JSON，与strategy_entry格式完全一致；空文本表示不过滤', 1),
   ('max_groups',                  20.00000000, NULL,                                     'DECIMAL', '最多同时监控并挂单的map_key场次数（按成交额倒序）', 1),
   ('pre_event_scan_minutes',     180.00000000, NULL,                                     'DECIMAL', '开赛前纳入扫描的分钟数（0=不限制开赛时间）', 1),

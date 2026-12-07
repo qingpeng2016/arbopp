@@ -47,6 +47,8 @@ type Ops struct {
 	GlobalFireLockEnabled func() bool
 	TryAcquireGlobalFire  func() bool
 	ReleaseGlobalFire     func()
+	// TryReserveFireInterval 全进程两次 Fire 最小间隔（秒）；false=冷却中。
+	TryReserveFireInterval func() bool
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
