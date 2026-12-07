@@ -135,6 +135,14 @@ func (r *Runner) blockingOpenOrders(mapKey string) bool {
 	return HasBlockingOpenOrders(&r.w.Ops, mapKey)
 }
 
+// SimOrdersEnabled 是否开启模拟盘（config_strategy_threshold.strategy_sim_orders_enabled）。
+func SimOrdersEnabled(ops *watchgroup.Ops) bool {
+	if ops == nil || ops.SimOrdersEnabled == nil {
+		return false
+	}
+	return ops.SimOrdersEnabled()
+}
+
 // HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。
 func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
 	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {

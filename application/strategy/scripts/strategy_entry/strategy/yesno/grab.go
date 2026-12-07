@@ -159,6 +159,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	mapKey := r.w.MapKey
 	persist := r.grabPersist()
 	openBlocked := r.blockingOpenOrders(mapKey)
+	simOn := SimOrdersEnabled(&r.w.Ops)
 
 	// 选一份可下单的最优（成本最低、份额检查通过、账号可用、Predict 费后份额盖得住内存簿）
 	var tradePick FilledPick
@@ -166,6 +167,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	r.recent.Prune(all[0].At)
 	for _, fp := range all {
 		mock := fp.mockOnly()
+		// 模拟盘总开关：含 FB 的组合必须 strategy_sim_orders_enabled=1 才允许 Fire。
+		if mock && !simOn {
+			continue
+		}
 		if !fp.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
 			continue
 		}
@@ -271,10 +276,14 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				"order_count": placedN, "max_order_count": maxN,
 			}
 			orderPersist := persist
-			if tradeMock {
-				execution["execution_mode"] = "fb_mock"
+			if simOn {
 				orderPersist.SimOrders = true
-				orderPersist.OnOrdersWritten = nil
+				if tradeMock {
+					execution["execution_mode"] = "fb_mock"
+					orderPersist.OnOrdersWritten = nil
+				} else {
+					execution["execution_mode"] = "sim"
+				}
 			}
 			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, trace, execution)
 			SaveGrabHitAsync(orderPersist, mapKey, hit)
@@ -286,6 +295,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		switch {
 		case !fp.SizeCheckOK:
 			reason = "size_check_failed"
+		case fp.mockOnly() && !simOn:
+			reason = "strategy_sim_disabled"
 		case fp.mockOnly() && r.w.Ops.SendMockOnOutcome == nil:
 			reason = "mock_execution_unavailable"
 		case fp.mockOnly() && !r.recent[fbMockPairKey(fp)].IsZero():

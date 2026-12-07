@@ -83,12 +83,16 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	mapKey := r.w.MapKey
 	deps := r.persistDeps()
 	openBlocked := yesno.HasBlockingOpenOrders(&r.w.Ops, mapKey)
+	simOn := yesno.SimOrdersEnabled(&r.w.Ops)
 
 	var tradePick TriplePick
 	var tradeOK, tradeMock bool
 	r.recent.Prune(all[0].At)
 	for _, p := range all {
 		mock := p.mockOnly()
+		if mock && !simOn {
+			continue
+		}
 		if !p.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
 			continue
 		}
@@ -184,10 +188,14 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				"order_count": placedN, "max_order_count": maxN,
 			}
 			orderDeps := deps
-			if tradeMock {
-				execution["execution_mode"] = "fb_mock"
+			if simOn {
 				orderDeps.simOrders = true
-				orderDeps.onOrdersWritten = nil
+				if tradeMock {
+					execution["execution_mode"] = "fb_mock"
+					orderDeps.onOrdersWritten = nil
+				} else {
+					execution["execution_mode"] = "sim"
+				}
 			}
 			hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, trace, execution)
 			SaveGrabHitAsync(orderDeps, mapKey, hit)
@@ -199,6 +207,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		switch {
 		case !p.SizeCheckOK:
 			reason = "size_check_failed"
+		case p.mockOnly() && !simOn:
+			reason = "strategy_sim_disabled"
 		case p.mockOnly() && r.w.Ops.SendMockOnOutcome == nil:
 			reason = "mock_execution_unavailable"
 		case p.mockOnly() && !r.recent[fbMockTripleKey(p)].IsZero():
