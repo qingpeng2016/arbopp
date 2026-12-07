@@ -32,6 +32,26 @@ function splitMatchTeams(matchName?: string): [string, string] {
   return [matchName.trim(), ""];
 }
 
+function hasCJK(text: string): boolean {
+  return /[\u4e00-\u9fff]/.test(text);
+}
+
+function leagueNamesCompatible(want: string, got: string): boolean {
+  const a = want.trim();
+  const b = got.trim();
+  if (!a || !b) return true;
+  if (b.includes(a) || a.includes(b)) return true;
+  if (hasCJK(a)) {
+    const chars = new Set(a.replace(/\s/g, ""));
+    let overlap = 0;
+    for (const ch of b) {
+      if (chars.has(ch)) overlap++;
+    }
+    if (overlap >= 2) return true;
+  }
+  return false;
+}
+
 function expectedOptionKeywords(selectionType: number): string[] {
   if (selectionType === 1) return ["主", "Home", "1"];
   if (selectionType === 2) return ["客", "Away", "2"];
@@ -118,7 +138,7 @@ export class FBBrowserWorker {
       "--no-default-browser-check",
     ];
     if (process.platform === "linux") {
-      launchArgs.push("--disable-dev-shm-usage");
+      launchArgs.push("--disable-dev-shm-usage", "--disable-gpu", "--disable-gpu-compositing");
       if (process.getuid?.() === 0 || process.env.FB_NO_SANDBOX === "true") {
         launchArgs.push("--no-sandbox", "--disable-setuid-sandbox");
       }
@@ -264,9 +284,10 @@ export class FBBrowserWorker {
       }
 
       await this.clearBetSlip();
+      await this.dismissBlockingOverlays();
 
       // Stage 3: Fast navigate to league/match list containing this match
-      const matchRow = await this.navigateToMatch(req.match_id, req.league_id, req.match_name);
+      const matchRow = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
       timing.nav_done_ms = Date.now();
 
       if (Date.now() > deadlineAt) {
@@ -332,8 +353,15 @@ export class FBBrowserWorker {
         );
       }
 
-      const [homeTeam, awayTeam] = splitMatchTeams(req.match_name);
-      if (homeTeam && !betSlipVerify.match_text.includes(homeTeam) && (!awayTeam || !betSlipVerify.match_text.includes(awayTeam))) {
+      const [homeTeam, awayTeam] = this.resolveTeamPair(req.match_id, req.match_name);
+      const [enHome, enAway] = splitMatchTeams(req.match_name);
+      const matchOk =
+        !betSlipVerify.match_text ||
+        (homeTeam && betSlipVerify.match_text.includes(homeTeam)) ||
+        (awayTeam && betSlipVerify.match_text.includes(awayTeam)) ||
+        (enHome && betSlipVerify.match_text.includes(enHome)) ||
+        (enAway && betSlipVerify.match_text.includes(enAway));
+      if (homeTeam && !matchOk) {
         await this.clearBetSlip();
         return await this.failWithScreenshot(
           req,
@@ -346,14 +374,12 @@ export class FBBrowserWorker {
         );
       }
 
-      // Guard against Esports / Virtual Soccer (e.g. "VS-FB 独家 EAFC25 英格兰超级联赛") colliding with real league names!
+      // Guard against Esports / Virtual Soccer colliding with real leagues (abbrev vs full name is OK).
       if (req.league_name && betSlipVerify.league_text) {
         const wantLeague = req.league_name.trim();
         const gotLeague = betSlipVerify.league_text.trim();
         const virtualRe = /EAFC|FIFA|电竞|虚拟|VS-FB|eSoccer/i;
-        const leagueConflict =
-          (virtualRe.test(gotLeague) && !virtualRe.test(wantLeague)) ||
-          (!gotLeague.includes(wantLeague) && !wantLeague.includes(gotLeague));
+        const leagueConflict = virtualRe.test(gotLeague) && !virtualRe.test(wantLeague);
         if (leagueConflict) {
           await this.clearBetSlip();
           return await this.failWithScreenshot(
@@ -674,6 +700,25 @@ export class FBBrowserWorker {
     return null;
   }
 
+  private async dismissBlockingOverlays(): Promise<void> {
+    if (!this.page) return;
+    await this.page.keyboard.press("Escape").catch(() => {});
+    await sleep(120);
+    const closeSelectors = [
+      ".search-content .close-btn",
+      ".menu-search-bar .close",
+      ".q-drawer .q-btn",
+      "[class*='search'] [class*='close']",
+    ];
+    for (const sel of closeSelectors) {
+      const btn = this.page.locator(sel).first();
+      if (await btn.isVisible({ timeout: 120 }).catch(() => false)) {
+        await btn.click({ delay: jitter(10, 25) }).catch(() => {});
+        await sleep(100);
+      }
+    }
+  }
+
   private async clearBetSlip(): Promise<void> {
     if (!this.page) return;
     // Close any open bet receipt overlay (.betting-receipt .receipt-title-close-btn) first
@@ -782,28 +827,103 @@ export class FBBrowserWorker {
     });
   }
 
-  private findMatchRowLocator(matchName?: string): Locator | null {
-    if (!this.page || !matchName) return null;
-    const [home, away] = splitMatchTeams(matchName);
-    if (!home) return null;
-    let loc = this.page.locator(".match-main", { hasText: home });
-    if (away) {
-      loc = loc.filter({ hasText: away });
+  private teamsFromRecentMatchDetail(matchId: number): [string, string] | null {
+    for (const rec of this.sniffer.getRecent(100, "match_detail").reverse()) {
+      const body = rec.response_body as {
+        data?: { id?: number; mg?: Array<{ mty?: number; pe?: number; mks?: Array<{ op?: Array<{ ty?: number; na?: string }> }> }> };
+      };
+      const data = body?.data;
+      if (!data || Number(data.id) !== matchId) continue;
+      for (const mg of data.mg || []) {
+        if (mg.mty !== 1005 || mg.pe !== 1001) continue;
+        const op = mg.mks?.[0]?.op || [];
+        const home = op.find((o) => o.ty === 1)?.na?.trim() || "";
+        const away = op.find((o) => o.ty === 2)?.na?.trim() || "";
+        if (home && away) return [home, away];
+      }
     }
-    return loc.first();
+    return null;
   }
 
-  private async navigateToMatch(matchId: number, leagueId?: number, matchName?: string): Promise<Locator | null> {
+  private resolveTeamPair(matchId: number, matchName?: string): [string, string] {
+    return this.teamsFromRecentMatchDetail(matchId) || splitMatchTeams(matchName);
+  }
+
+  private searchKeywords(matchId: number, matchName?: string, outcomeName?: string): string[] {
+    const [home, away] = this.resolveTeamPair(matchId, matchName);
+    const [enHome, enAway] = splitMatchTeams(matchName);
+    const raw = [home, away, enHome, enAway, outcomeName?.trim() || ""];
+    const out = new Set<string>();
+    for (const s of raw) {
+      if (!s) continue;
+      out.add(s);
+      const tok = s.split(/\s+/)[0];
+      if (tok && tok.length >= 2) out.add(tok);
+    }
+    return [...out].sort((a, b) => (hasCJK(b) ? 1 : 0) - (hasCJK(a) ? 1 : 0));
+  }
+
+  private async findMatchRowLocator(
+    matchId: number,
+    matchName?: string,
+    outcomeName?: string,
+  ): Promise<Locator | null> {
+    if (!this.page) return null;
+    const [home, away] = this.resolveTeamPair(matchId, matchName);
+    for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
+      let loc = this.page.locator(".match-main", { hasText: kw });
+      if (away && kw !== away) {
+        loc = loc.filter({ hasText: away });
+      } else if (home && kw !== home && away) {
+        loc = loc.filter({ hasText: home });
+      }
+      if ((await loc.count().catch(() => 0)) > 0) return loc.first();
+    }
+    return null;
+  }
+
+  private async openMatchFromList(matchId: number, matchName?: string, outcomeName?: string): Promise<Locator | null> {
+    const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
+    if (!row) return null;
+    if (await row.isVisible({ timeout: 500 }).catch(() => false)) {
+      await row.scrollIntoViewIfNeeded().catch(() => {});
+      const nameHit = row.locator(".mach-info-name, .match-name, .team-name").first();
+      if (await nameHit.isVisible({ timeout: 400 }).catch(() => false)) {
+        await nameHit.click({ delay: jitter(20, 45) });
+      } else {
+        await row.click({ delay: jitter(20, 45), position: { x: 14, y: 14 } });
+      }
+      await sleep(500);
+      await this.sniffer
+        .waitFor(
+          "match_detail",
+          5000,
+          (rec) => Number((rec.response_body as { data?: { id?: number } })?.data?.id) === matchId,
+        )
+        .catch(() => null);
+    }
+    return row;
+  }
+
+  private async navigateToMatch(
+    matchId: number,
+    leagueId?: number,
+    matchName?: string,
+    outcomeName?: string,
+  ): Promise<Locator | null> {
     if (!this.page) throw new Error("page not initialized");
 
     const onExpectedLeague = !leagueId || leagueId <= 0 || this.page.url().includes(`leagueId=${leagueId}`);
 
     // Hot-page hit: ONLY reuse current page when we are already on the target league!
     if (onExpectedLeague) {
-      const existingRow = this.findMatchRowLocator(matchName);
+      const existingRow = await this.findMatchRowLocator(matchId, matchName, outcomeName);
       if (existingRow && (await existingRow.isVisible({ timeout: 350 }).catch(() => false))) {
         this.activeMatchId = matchId;
         return existingRow;
+      }
+      if (this.activeMatchId === matchId) {
+        return null;
       }
     }
 
@@ -818,15 +938,15 @@ export class FBBrowserWorker {
               (resp) =>
                 resp.url().includes("/v1/match/getList") &&
                 (resp.request().postData() || "").includes(String(leagueId)),
-              { timeout: 8000 },
+              { timeout: 6000 },
             )
             .catch(() => null);
           await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
           await listLoaded;
           await sleep(250);
         }
-        const row = this.findMatchRowLocator(matchName);
-        if (row && (await row.waitFor({ state: "visible", timeout: 8000 }).then(() => true).catch(() => false))) {
+        const row = await this.openMatchFromList(matchId, matchName, outcomeName);
+        if (row) {
           this.activeMatchId = matchId;
           return row;
         }
@@ -834,53 +954,137 @@ export class FBBrowserWorker {
     }
 
     // Strategy 2: Open left sidebar search (.menu-search-bar -> .search-content-input)
-    const [home] = splitMatchTeams(matchName);
-    if (home) {
+    for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
       const trigger = await this.firstVisible(this.selectors.selectors.searchTrigger || [".menu-search-bar"], 800);
       if (trigger) {
         await trigger.click({ delay: jitter(15, 35) }).catch(() => {});
         await sleep(300);
       }
       const searchInput = await this.firstVisible(this.selectors.selectors.searchInput, 1200);
-      if (searchInput) {
-        await searchInput.click();
-        await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-        await this.page.keyboard.type(home, { delay: jitter(20, 45) });
-        await sleep(1000);
-        const resultItem = this.page.locator(".search-content", { hasText: home }).locator("li, [class*='item'], [class*='match']").filter({ hasText: home }).first();
-        if (await resultItem.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await resultItem.click({ delay: jitter(20, 45) });
-          await sleep(800);
-        }
+      if (!searchInput) break;
+      await searchInput.click();
+      await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+      await this.page.keyboard.type(kw, { delay: jitter(20, 45) });
+      await sleep(900);
+      const resultItem = this.page
+        .locator(".search-content", { hasText: kw })
+        .locator("li, [class*='item'], [class*='match']")
+        .filter({ hasText: kw })
+        .first();
+      if (await resultItem.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await resultItem.click({ delay: jitter(20, 45) });
+        await sleep(800);
+        break;
       }
     }
 
     this.activeMatchId = matchId;
-    const row = this.findMatchRowLocator(matchName);
+    const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
     if (row && (await row.isVisible({ timeout: 2000 }).catch(() => false))) {
       return row;
     }
     return null;
   }
 
+  private async betSlipItemCount(): Promise<number> {
+    if (!this.page) return 0;
+    return await this.page.locator(".menu-betting-box .straight-bet-item-info").count().catch(() => 0);
+  }
+
+  private async click1X2OnDetailPage(req: FBPlaceBetReq): Promise<boolean> {
+    if (!this.page) return false;
+    const idx = req.selection_type === 1 ? 0 : req.selection_type === 3 ? 1 : req.selection_type === 2 ? 2 : -1;
+    if (idx < 0) return false;
+
+    const keywords =
+      this.selectors.selectors.market1X2HeadingKeywords?.length > 0
+        ? this.selectors.selectors.market1X2HeadingKeywords
+        : ["独赢", "全场独赢", "胜平负", "1X2"];
+
+    const [homeTeam] = this.resolveTeamPair(req.match_id, req.match_name);
+    const scopes = [
+      ".match-detail",
+      ".match-info-wrap",
+      ".right-content",
+      ".match-content-right",
+      ".match-play",
+      ".match-main-wrap",
+    ];
+
+    for (let scrollRound = 0; scrollRound < 5; scrollRound++) {
+      for (const scopeSel of scopes) {
+        const scope = this.page.locator(scopeSel).first();
+        if (!(await scope.isVisible({ timeout: 200 }).catch(() => false))) continue;
+
+        for (const kw of keywords) {
+          const marketBlocks = scope.locator("[class*='market'], [class*='play'], section, .collapse-item").filter({
+            hasText: kw,
+          });
+          const blockCount = await marketBlocks.count().catch(() => 0);
+          for (let bi = 0; bi < blockCount; bi++) {
+            const block = marketBlocks.nth(bi);
+            await block.scrollIntoViewIfNeeded().catch(() => {});
+            const cells = block.locator(".team-odds-item, .match-odd-item, [class*='team-odds'], [class*='odd-item']");
+            if ((await cells.count().catch(() => 0)) < 3) continue;
+            const cell = cells.nth(idx);
+            if (!(await cell.isVisible({ timeout: 600 }).catch(() => false))) continue;
+            await cell.click({ delay: jitter(25, 60), force: true });
+            await sleep(350);
+            if ((await this.betSlipItemCount()) > 0) return true;
+          }
+        }
+
+        if (homeTeam && req.expected_odds > 1) {
+          const oddsText = req.expected_odds.toFixed(2);
+          const byOdds = scope
+            .locator(".team-odds-item, .match-odd-item, [class*='odd-item']")
+            .filter({ hasText: new RegExp(`\\b${oddsText.replace(".", "\\.")}\\b`) });
+          const oddsCount = await byOdds.count().catch(() => 0);
+          for (let oi = 0; oi < oddsCount; oi++) {
+            const cell = byOdds.nth(oi);
+            const containerText = await cell
+              .locator("xpath=ancestor::*[contains(@class,'market') or contains(@class,'play')][1]")
+              .innerText()
+              .catch(() => "");
+            if (!keywords.some((kw) => containerText.includes(kw))) continue;
+            await cell.scrollIntoViewIfNeeded().catch(() => {});
+            await cell.click({ delay: jitter(25, 60), force: true });
+            await sleep(350);
+            if ((await this.betSlipItemCount()) > 0) return true;
+          }
+        }
+      }
+
+      await this.page.mouse.wheel(0, 520);
+      await sleep(220);
+    }
+    return false;
+  }
+
   private async clickSelectionOdds(req: FBPlaceBetReq, matchRow: Locator | null): Promise<boolean> {
     if (!this.page) return false;
 
-    // Strategy 1: Calibrated .match-main row 1X2 columns:
-    // Verified on fb.vip: [0]=Home(ty=1), [1]=Draw(ty=3), [2]=Away(ty=2)
+    await this.dismissBlockingOverlays();
+
+    // Strategy 1: Match detail panel — 独赢 (1X2); avoids list rows blocked by search drawer overlays
+    if (await this.click1X2OnDetailPage(req)) {
+      return true;
+    }
+
+    // Strategy 2: .match-main row 1X2 columns: [0]=Home, [1]=Draw, [2]=Away
     if (matchRow && (await matchRow.isVisible({ timeout: 1000 }).catch(() => false))) {
       const idx = req.selection_type === 1 ? 0 : req.selection_type === 3 ? 1 : req.selection_type === 2 ? 2 : -1;
       if (idx >= 0) {
         const cell = matchRow.locator(".team-odds-item").nth(idx);
         if (await cell.isVisible({ timeout: 1500 }).catch(() => false)) {
           await cell.scrollIntoViewIfNeeded().catch(() => {});
-          await cell.click({ delay: jitter(25, 60) });
+          await cell.click({ delay: jitter(25, 60), force: true });
           return true;
         }
       }
     }
 
-    // Strategy 2: Calibrated custom selector template in config/selectors.json
+    // Strategy 3: Calibrated custom selector template in config/selectors.json
     const customTpl = this.selectors.selectors.customOddsButtonTemplate.trim();
     if (customTpl) {
       const sel = customTpl

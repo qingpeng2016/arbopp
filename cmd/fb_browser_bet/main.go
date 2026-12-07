@@ -71,7 +71,7 @@ func main() {
 	minOdds := flag.Float64("min_odds", 0, "最低可接受欧赔（默认 0=按页面实时赔率放行，实盘可显式指定）")
 	buyYes := flag.Bool("buy_yes", true, "FB 仅支持买该选项赢（必须为 true）")
 	dryRun := flag.Bool("dry_run", true, "true=填完金额停住截屏不点提交；false=真实点击提交")
-	deadlineMS := flag.Int64("deadline_ms", 10000, "浏览器单笔超时毫秒")
+	deadlineMS := flag.Int64("deadline_ms", 35000, "浏览器单笔超时毫秒")
 	executorURL := flag.String("executor", envOr("FB_EXECUTOR_URL", "http://127.0.0.1:18080"), "fb_browser_executor 地址")
 	secret := flag.String("secret", os.Getenv("FB_EXECUTOR_SECRET"), "X-FB-Secret 鉴权密钥")
 	clientOrderID := flag.String("client_order_id", "", "自定义幂等单号（默认自动生成）")
@@ -79,7 +79,7 @@ func main() {
 	flag.Parse()
 
 	execClient, err := fb.NewExecutorClient(*executorURL, *secret, &http.Client{
-		Timeout: time.Duration(*deadlineMS+8000) * time.Millisecond,
+		Timeout: time.Duration(*deadlineMS+20000) * time.Millisecond,
 	})
 	if err != nil {
 		fatalf("init executor client: %v", err)
