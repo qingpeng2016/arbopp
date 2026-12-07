@@ -1,6 +1,7 @@
 package strategyentry
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -36,7 +37,8 @@ func (w *watch) canTradeLocal(platform string) bool {
 func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 	oc := &w.Outcomes[outcomeIndex]
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return watchgroup.SendResult{}, errors.New("FB execution requires a simulated combination")
+		dryRun := w.entry != nil && w.entry.Params().SimOrdersEnabled
+		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, dryRun)
 	}
 	if w.entry.Params().SimOrdersEnabled {
 		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
@@ -73,8 +75,37 @@ func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px,
 	return res, err
 }
 
-func (w *watch) sendMockLeg(outcomeIndex int, _ bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
+func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun bool) (watchgroup.SendResult, error) {
+	if w.entry == nil || w.entry.fbExecutor == nil {
+		return watchgroup.SendResult{}, errors.New("FB browser executor is not configured")
+	}
 	platform := strings.ToUpper(strings.TrimSpace(w.Outcomes[outcomeIndex].Platform))
+	w.recordPreAPI(platform)
+	res, err := broker.SendFB(
+		context.Background(),
+		w.entry.fbExecutor,
+		&w.Outcomes[outcomeIndex],
+		buyYes,
+		qty,
+		px,
+		broker.FBSendOpts{MapKey: w.MapKey, DryRun: dryRun},
+	)
+	if res.Timing.KnownMS == 0 && err == nil {
+		now := time.Now().UnixMilli()
+		res.Timing.KnownMS = now
+		if res.Timing.ExchangeMS == 0 {
+			res.Timing.ExchangeMS = now
+		}
+	}
+	w.mergeSendTiming(platform, res.Timing)
+	return res, err
+}
+
+func (w *watch) sendMockLeg(outcomeIndex int, buyYes bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
+	platform := strings.ToUpper(strings.TrimSpace(w.Outcomes[outcomeIndex].Platform))
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, true)
+	}
 	w.recordPreAPI(platform)
 	res := broker.SimulateSend(px, qty)
 	now := time.Now().UnixMilli()

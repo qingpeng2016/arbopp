@@ -102,6 +102,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(NewPredictRepoFromPlatform)
 	_ = c.Provide(NewSxbetRepoFromPlatform)
 	_ = c.Provide(NewFBRepoFromPlatform)
+	_ = c.Provide(NewFBExecutorFromPlatform)
 
 	_ = c.Provide(notification.NewLarkClient)
 	_ = c.Provide(notification.NewNotificationManager)

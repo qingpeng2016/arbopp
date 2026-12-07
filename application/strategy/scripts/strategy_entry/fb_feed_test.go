@@ -48,6 +48,30 @@ func (f *fbStrategyAPI) GetSelectionQuotes(_ context.Context, _ httpentity.FBSes
 	return f.quotes, f.err
 }
 
+type fbTestExecutor struct{}
+
+func (fbTestExecutor) Health(context.Context) (httpentity.FBExecutorHealthResp, error) {
+	return httpentity.FBExecutorHealthResp{OK: true}, nil
+}
+
+func (fbTestExecutor) PlaceBet(_ context.Context, req httpentity.FBPlaceBetReq) (httpentity.FBPlaceBetResp, error) {
+	now := time.Now().UnixMilli()
+	return httpentity.FBPlaceBetResp{
+		ClientOrderID:   req.ClientOrderID,
+		Status:          "DRY_RUN_READY",
+		AcceptedOdds:    req.ExpectedOdds,
+		AcceptedStake:   req.Stake,
+		PotentialPayout: req.Stake * req.ExpectedOdds,
+		Timing:          httpentity.FBPlaceBetTiming{RecvMS: now, KnownMS: now, ExchangeMS: now},
+	}, nil
+}
+
+func (fbTestExecutor) GetOrderStatus(context.Context, string) (httpentity.FBOrderStatusResp, error) {
+	return httpentity.FBOrderStatusResp{}, nil
+}
+
+func (fbTestExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) error { return nil }
+
 type fbStrategyOrders struct {
 	repository.ArbBinaryOrderRepo
 	rows []*entity.ArbBinaryOrder
@@ -107,11 +131,11 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				}, Outcomes: []entity.MarketOutcome{
 					peer(1, "Will Arsenal win?", "ars"), peer(2, "Will Sunderland win?", "sun"), peer(3, "Will the match end in a draw?", "draw"),
 					{ID: 4, MarketRowID: 2, Platform: "FB", PlatformMarketID: "42", PlatformMarketOutcomeID: "321:1", OutcomeType: "fb_odds", MapKey: &mk,
-						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1}`)},
+						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"4"}`)},
 					{ID: 5, MarketRowID: 2, Platform: "FB", PlatformMarketID: "42", PlatformMarketOutcomeID: "321:2", OutcomeType: "fb_odds", MapKey: &mk,
-						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":2}`)},
+						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":2,"decimal_odds":"3"}`)},
 					{ID: 6, MarketRowID: 2, Platform: "FB", PlatformMarketID: "42", PlatformMarketOutcomeID: "321:3", OutcomeType: "fb_odds", MapKey: &mk,
-						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":3}`)},
+						Config: ptr(`{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":3,"decimal_odds":"3"}`)},
 					{ID: 7, MarketRowID: 2, Platform: "FB", PlatformMarketID: "42", PlatformMarketOutcomeID: "322:1", OutcomeType: "fb_odds", MapKey: &mk,
 						Config: ptr(`{"match_id":42,"market_id":322,"market_type":1005,"period":1002,"selection_type":1}`)},
 				}}
@@ -132,7 +156,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 						{ID: 321, SaleStatus: &open, Options: []httpentity.FBOption{{Type: 3, Odds: "1.5"}}},
 					}},
 				}}
-				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api)
+				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
 				params := defaultParams()
 				params.MaxCost, params.MinAmount, params.MaxAmount = .9, 1, 2
 				if tc.triple {

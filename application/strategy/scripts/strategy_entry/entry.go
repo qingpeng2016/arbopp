@@ -43,6 +43,7 @@ type Entry struct {
 	predict            httprepo.PredictRepo
 	sxbet              httprepo.SxbetRepo
 	fb                 httprepo.FBRepo
+	fbExecutor         httprepo.FBExecutorRepo
 	distributed        *distributed.Runtime
 
 	mu      sync.Mutex
@@ -102,6 +103,7 @@ func NewEntry(
 	nodeCfgRepo persistentrepo.NodeConfigRepo,
 	nodeRouteRepo persistentrepo.NodeRouteRepo,
 	fb httprepo.FBRepo,
+	fbExecutor httprepo.FBExecutorRepo,
 ) *Entry {
 	e := &Entry{
 		marketRepo:         marketRepo,
@@ -121,6 +123,7 @@ func NewEntry(
 		predict:            predict,
 		sxbet:              sxbet,
 		fb:                 fb,
+		fbExecutor:         fbExecutor,
 		watches:            map[string]*running{},
 		detectLatYesno:     NewDetectLatency(),
 		detectLatOnextwo:   NewDetectLatency(),
@@ -179,6 +182,9 @@ func (e *Entry) canTradeLocalCreds(platform string) bool {
 	}
 	if strings.EqualFold(platform, appcommon.PlatformSxbet) {
 		return c.sxbetOK && e.sxbet != nil
+	}
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		return e.fbExecutor != nil
 	}
 	return c.polyOK && e.poly != nil
 }

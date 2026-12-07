@@ -1,0 +1,167 @@
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+)
+
+// FBOutcomeConfig is the market_outcome.config JSON for FB legs.
+type FBOutcomeConfig struct {
+	MatchID     int64       `json:"match_id"`
+	LeagueID    int64       `json:"league_id"`
+	MarketID    int64       `json:"market_id"`
+	MarketType  int         `json:"market_type"`
+	Period      int         `json:"period"`
+	Selection   int         `json:"selection_type"`
+	Line        string      `json:"line"`
+	DecimalOdds json.Number `json:"decimal_odds"`
+}
+
+// FBSendOpts tunes a single fb_browser_executor place-bet call.
+type FBSendOpts struct {
+	ArbOppNo   string
+	MapKey     string
+	DryRun     bool
+	DeadlineMS int64
+	MinOdds    float64
+}
+
+// ParseFBOutcomeConfig reads FB routing fields from market_outcome.config.
+func ParseFBOutcomeConfig(oc *persistententity.MarketOutcome) (FBOutcomeConfig, error) {
+	if oc == nil || oc.Config == nil || strings.TrimSpace(*oc.Config) == "" {
+		return FBOutcomeConfig{}, errors.New("fb outcome config is empty")
+	}
+	var cfg FBOutcomeConfig
+	if err := json.Unmarshal([]byte(*oc.Config), &cfg); err != nil {
+		return FBOutcomeConfig{}, err
+	}
+	if cfg.MatchID <= 0 || cfg.MarketID <= 0 || cfg.Selection <= 0 {
+		return FBOutcomeConfig{}, fmt.Errorf("fb config missing match_id/market_id/selection_type")
+	}
+	if cfg.MarketType <= 0 {
+		cfg.MarketType = 1005
+	}
+	if cfg.Period <= 0 {
+		cfg.Period = 1001
+	}
+	return cfg, nil
+}
+
+// SendFB places an FB bet via the persistent browser executor (sim uses dry_run=true).
+func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistententity.MarketOutcome, buyYes bool, netQty, impliedProbPx float64, opts FBSendOpts) (watchgroup.SendResult, error) {
+	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
+	if exec == nil {
+		return out, errors.New("fb browser executor is not configured")
+	}
+	if !buyYes {
+		return out, errors.New("fb legs only support buyYes")
+	}
+	if netQty <= 0 {
+		return out, errors.New("fb net qty must be positive")
+	}
+	fbCfg, err := ParseFBOutcomeConfig(oc)
+	if err != nil {
+		return out, err
+	}
+	expectedOdds, _ := fbCfg.DecimalOdds.Float64()
+	if !(expectedOdds > 1) && impliedProbPx > 0 && impliedProbPx < 1 {
+		expectedOdds = 1 / impliedProbPx
+	}
+	if !(expectedOdds > 1) {
+		return out, errors.New("fb expected decimal odds unknown")
+	}
+	stake := math.Floor(netQty / expectedOdds)
+	if stake <= 0 {
+		return out, fmt.Errorf("fb stake from netQty=%.4f / odds=%.4f is zero", netQty, expectedOdds)
+	}
+	minOdds := opts.MinOdds
+	if minOdds <= 0 {
+		minOdds = math.Floor(expectedOdds*0.98*100) / 100
+	}
+	deadline := opts.DeadlineMS
+	if deadline <= 0 {
+		deadline = 10_000
+	}
+	req := httpentity.FBPlaceBetReq{
+		ClientOrderID:    out.ClientOrderID,
+		ArbOppNo:         strings.TrimSpace(opts.ArbOppNo),
+		MapKey:           strings.TrimSpace(opts.MapKey),
+		LeagueID:         fbCfg.LeagueID,
+		MatchID:          fbCfg.MatchID,
+		MarketID:         fbCfg.MarketID,
+		MarketType:       fbCfg.MarketType,
+		Period:           fbCfg.Period,
+		SelectionType:    fbCfg.Selection,
+		Stake:            stake,
+		ExpectedOdds:     expectedOdds,
+		MinOdds:          minOdds,
+		OddsAcceptPolicy: "HIGHER_ONLY",
+		DeadlineMS:       deadline,
+		DryRun:           opts.DryRun,
+		MatchName:        derefStr(oc.MarketName),
+		OutcomeName:      derefStr(oc.OutcomeName),
+		LeagueName:       derefStr(oc.Competition),
+	}
+	resp, err := exec.PlaceBet(ctx, req)
+	if cid := strings.TrimSpace(resp.ClientOrderID); cid != "" {
+		out.ClientOrderID = cid
+	} else if cid := strings.TrimSpace(req.ClientOrderID); cid != "" {
+		out.ClientOrderID = cid
+	}
+	out.PlatformOrderID = strings.TrimSpace(resp.PlatformOrderID)
+	out.Timing = watchgroup.LegTiming{
+		PreAPIMS:   resp.Timing.RecvMS,
+		ExchangeMS: resp.Timing.ExchangeMS,
+		KnownMS:    resp.Timing.KnownMS,
+	}
+	if err != nil {
+		return out, err
+	}
+	switch strings.ToUpper(strings.TrimSpace(resp.Status)) {
+	case "CONFIRMED", "DRY_RUN_READY":
+		odds := resp.AcceptedOdds
+		if !(odds > 1) {
+			odds = expectedOdds
+		}
+		stakeFill := resp.AcceptedStake
+		if stakeFill <= 0 {
+			stakeFill = stake
+		}
+		fill := stakeFill * odds
+		if resp.PotentialPayout > 0 {
+			fill = resp.PotentialPayout
+		}
+		if fill > netQty {
+			fill = netQty
+		}
+		out.Fill = fill
+		return out, nil
+	case "PENDING_CONFIRM":
+		return out, fmt.Errorf("fb order pending confirm: %s", strings.TrimSpace(resp.RejectReason))
+	default:
+		reason := strings.TrimSpace(resp.RejectReason)
+		if reason == "" {
+			reason = strings.TrimSpace(resp.RejectCode)
+		}
+		if reason == "" {
+			reason = resp.Status
+		}
+		return out, fmt.Errorf("fb bet rejected: %s", reason)
+	}
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
