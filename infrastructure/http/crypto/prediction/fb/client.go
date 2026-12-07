@@ -106,7 +106,10 @@ func (c *Client) GetSession(ctx context.Context) (entity.FBSession, error) {
 	}
 	base := strings.TrimRight(app.String(), "/")
 	if _, allowed := c.appBases[base]; !allowed {
-		return entity.FBSession{}, fmt.Errorf("FB session APP API address is not allowed (returned host %s)", app.Hostname())
+		return entity.FBSession{}, fmt.Errorf(
+			"FB session APP API address is not allowed (returned %s); add HTTPS base to platform FB extra_config app_api_base_url or app_api_base_urls",
+			base,
+		)
 	}
 	session.ServerInfo.APIServerAddress = base
 	c.session = session

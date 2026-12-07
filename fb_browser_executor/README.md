@@ -29,6 +29,28 @@ npm run start
 
 ---
 
+## 1.1 从 Mac 查看东京机上的 Chrome（18.176.194.218）
+
+服务器上 Chrome 跑在 **Xvfb `:99`**，通过 **noVNC** 导出（仅 `127.0.0.1`，需 SSH 隧道）。
+
+**首次在服务器安装 noVNC（一次性）：**
+
+```bash
+scp -i ~/aws/arb-aws-key-jd.pem deploy/fb-browser-view/install-on-server.sh ubuntu@18.176.194.218:/tmp/
+ssh -i ~/aws/arb-aws-key-jd.pem ubuntu@18.176.194.218 'sudo bash /tmp/install-on-server.sh'
+```
+
+**Mac 一键打开浏览器画面：**
+
+```bash
+chmod +x scripts/fb-view-jp.sh
+./scripts/fb-view-jp.sh
+```
+
+会转发 `localhost:16080` → 远端 noVNC、`18080` → 执行器 API。VNC 密码见服务器 `~/.fb-browser-vnc.password`（仅首次生成脚本时创建）。
+
+---
+
 ## 2. 快速标定 `fb.vip` 真实接口与选择器（首次必看）
 
 1. 在弹出的 Chrome 窗口里，手动随便点进一场足球赛事，点一下主胜/平/客胜赔率。
