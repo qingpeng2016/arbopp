@@ -70,6 +70,22 @@ func (g *liveToxicGuard) recordSXAsk(slotKey string, ask float64, now time.Time,
 	return false, maxDrop
 }
 
+// resetPoly 触发跳价冷静期后将历史窗重置为当前新基准价，避免同一跳变在 5s 窗口内被毫秒级反复重触、无限续期冷静期。
+func (g *liveToxicGuard) resetPoly(tokenID string, ask float64, now time.Time) {
+	if g == nil || tokenID == "" {
+		return
+	}
+	g.polyHist[tokenID] = []priceSample{{at: now, price: ask}}
+}
+
+// resetSX 触发 SX 急跌急撤后将历史窗重置为当前新基准价，防止同一次急跌反复重触。
+func (g *liveToxicGuard) resetSX(slotKey string, ask float64, now time.Time) {
+	if g == nil || slotKey == "" {
+		return
+	}
+	g.sxHist[slotKey] = []priceSample{{at: now, price: ask}}
+}
+
 func pruneSamples(hist []priceSample, cutoff time.Time) []priceSample {
 	if len(hist) == 0 {
 		return hist

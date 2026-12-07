@@ -83,9 +83,11 @@ type Engine struct {
 	globalTripped        bool
 	globalTripReason     string
 
-	realOrderCount atomic.Int64 // 进程实盘成交对冲次数（对应 max_order_count）
-	simOrderCount  atomic.Int64 // 进程模拟盘成交对冲次数
-	seq            atomic.Int64
+	realOrderCount    atomic.Int64 // 进程实盘成交对冲次数（对应 max_order_count）
+	simOrderCount     atomic.Int64 // 进程模拟盘成交对冲次数
+	livePolyJumpCount atomic.Int64 // 滚球 Poly 跳价触发冷静期次数（纯内存，热路径零日志）
+	liveSXDropCount   atomic.Int64 // 滚球 SX 急跌触发急撤次数（纯内存，热路径零日志）
+	seq               atomic.Int64
 	simHedgeAsync  bool // 仅模拟盘使用：滚球延迟模拟对冲是否异步执行，避免阻塞 SX WS 读协程
 	journal        *quoteJournal
 
@@ -338,25 +340,32 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 	e.polyBooks[tokenID] = snap
 	e.polyFeedAlive[tokenID] = now
 	slots := append([]quoteSlotKey(nil), e.tokenToSlots[tokenID]...)
-	// 滚球防毒流：5 秒内 Poly 卖一剧烈跳变 >= 3% -> 立刻拉入短冷静期，随后 evaluateSlot 0 延迟急撤
+	// 滚球防毒流：5 秒内 Poly 卖一剧烈跳变 >= 3% -> 拉入单次短冷静期，随后 evaluateSlot 0 延迟急撤。
+	// 热路径严格纯内存零日志；且仅在市场尚未处于冷静期时才设置冷静期并重置采样基准，杜绝毫秒级无限续期与日志风暴。
 	if e.toxic != nil && e.cfg.LiveJumpWindowSec > 0 && e.cfg.LiveJumpThreshold > 0 && snap.BestAsk > 0 && snap.BestAsk < 1 {
-		if jumped, delta := e.toxic.recordPolyAsk(tokenID, snap.BestAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold); jumped {
-			cdSec := e.cfg.LiveJumpCooldownSec
-			if cdSec <= 0 {
-				cdSec = 30
+		hasLiveSlot := false
+		for _, slot := range slots {
+			if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
+				hasLiveSlot = true
+				break
 			}
-			until := now.Add(time.Duration(cdSec) * time.Second)
-			for _, slot := range slots {
-				if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
-					if cur := e.marketCooldownUntil[pair.MapKey]; until.After(cur) {
-						e.marketCooldownUntil[pair.MapKey] = until
-						logger.InfoZ(ctx, "maker_arb-live-poly-jump-cooldown",
-							zap.String("map_key", pair.MapKey),
-							zap.String("token_id", tokenID),
-							zap.Float64("jump_delta", delta),
-							zap.Int("cooldown_sec", cdSec))
+		}
+		if hasLiveSlot {
+			if jumped, _ := e.toxic.recordPolyAsk(tokenID, snap.BestAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold); jumped {
+				cdSec := e.cfg.LiveJumpCooldownSec
+				if cdSec <= 0 {
+					cdSec = 30
+				}
+				until := now.Add(time.Duration(cdSec) * time.Second)
+				for _, slot := range slots {
+					if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
+						if cur := e.marketCooldownUntil[pair.MapKey]; !cur.After(now) {
+							e.marketCooldownUntil[pair.MapKey] = until
+							e.livePolyJumpCount.Add(1)
+						}
 					}
 				}
+				e.toxic.resetPoly(tokenID, snap.BestAsk, now)
 			}
 		}
 	}
@@ -1315,18 +1324,26 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 	pair, hasPair := e.pairsByHash[marketHash]
 	creds := e.creds
 	// 滚球防毒流：SX 卖一 5 秒内急跌 >= 3%（聪明钱猛砸 SX）-> 无论实盘还是模拟盘，立刻 0 延迟急撤该场挂单并冷静期！
+	// 热路径严格纯内存零日志；触发后重置采样基准，且已处于冷静期时不无限续期。
 	var toxicCancels []*ActiveQuote
 	if hasPair && pair.IsLive(now) && e.toxic != nil && e.cfg.LiveJumpWindowSec > 0 && e.cfg.LiveJumpThreshold > 0 {
-		dropYes, dy := e.toxic.recordSXAsk(marketHash+":YES", bestYesAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
-		dropNo, dn := e.toxic.recordSXAsk(marketHash+":NO", bestNoAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
+		dropYes, _ := e.toxic.recordSXAsk(marketHash+":YES", bestYesAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
+		dropNo, _ := e.toxic.recordSXAsk(marketHash+":NO", bestNoAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold)
 		if dropYes || dropNo {
 			cdSec := e.cfg.LiveJumpCooldownSec
 			if cdSec <= 0 {
 				cdSec = 30
 			}
 			until := now.Add(time.Duration(cdSec) * time.Second)
-			if cur := e.marketCooldownUntil[pair.MapKey]; until.After(cur) {
+			if cur := e.marketCooldownUntil[pair.MapKey]; !cur.After(now) {
 				e.marketCooldownUntil[pair.MapKey] = until
+				e.liveSXDropCount.Add(1)
+			}
+			if dropYes {
+				e.toxic.resetSX(marketHash+":YES", bestYesAsk, now)
+			}
+			if dropNo {
+				e.toxic.resetSX(marketHash+":NO", bestNoAsk, now)
 			}
 			for _, buyYes := range []bool{true, false} {
 				sl := quoteSlotKey{MarketHash: marketHash, BuyYes: buyYes}
@@ -1340,12 +1357,6 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 					e.lastSlotReason[sl] = "live_sx_rapid_drop"
 				}
 			}
-			logger.InfoZ(ctx, "maker_arb-live-sx-rapid-drop-cancel",
-				zap.String("map_key", pair.MapKey),
-				zap.String("market_hash", marketHash),
-				zap.Float64("drop_yes", dy),
-				zap.Float64("drop_no", dn),
-				zap.Int("cancelled", len(toxicCancels)))
 		}
 	}
 	if len(toxicCancels) > 0 {

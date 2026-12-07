@@ -134,6 +134,31 @@ func TestLiveToxicFlowGuards(t *testing.T) {
 	if _, ok := eng2.ActiveQuoteFor("0xsx_lal", true); ok {
 		t.Fatalf("live >=3%% jump within 5s must urgent-cancel quote and cool down")
 	}
+	// 回归验证：冷静期内继续收到高频 tick 绝不无限续期冷静期，且跳价计数只增 1 次
+	eng2.mu.Lock()
+	firstCooldownUntil := eng2.marketCooldownUntil[livePair.MapKey]
+	eng2.mu.Unlock()
+	for i := 1; i <= 10; i++ {
+		ts := now.Add(time.Duration(12+i) * time.Second)
+		eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+			TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: ts,
+		}, ts)
+	}
+	eng2.mu.Lock()
+	afterCooldownUntil := eng2.marketCooldownUntil[livePair.MapKey]
+	eng2.mu.Unlock()
+	if !afterCooldownUntil.Equal(firstCooldownUntil) || eng2.livePolyJumpCount.Load() != 1 {
+		t.Fatalf("cooldown must not extend infinitely during cooldown window: first=%v after=%v count=%d",
+			firstCooldownUntil, afterCooldownUntil, eng2.livePolyJumpCount.Load())
+	}
+	// 冷静期结束后行情平稳应恢复正常挂单
+	resumeTs := firstCooldownUntil.Add(time.Second)
+	eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: resumeTs,
+	}, resumeTs)
+	if _, ok := eng2.ActiveQuoteFor("0xsx_lal", true); !ok {
+		t.Fatalf("live market should resume quoting cleanly once cooldown expires")
+	}
 
 	// 4. 滚球 SX 卖一 5 秒内急跌 >=3%（聪明钱扫 SX）-> 立刻 0 延迟急撤
 	eng3 := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
