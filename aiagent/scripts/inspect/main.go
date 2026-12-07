@@ -758,9 +758,21 @@ func analyzeNoFill(r *FullInspectionReport) {
 		nf.Verdict = "疑似异常（0 监控盘口）"
 		nf.Reasons = append(nf.Reasons, "当前监控盘口为 0，无任何配对可供挂单，需核查 market_map / 筛选条件")
 	} else if rs.Summary.ActiveQuotes == 0 {
-		nf.Verdict = "疑似异常（有盘口但 0 挂单）"
-		nf.Reasons = append(nf.Reasons, fmt.Sprintf("监控 %d 个盘口但当前 0 挂单，主要拒绝原因：%s",
-			rs.Summary.PairsCount, formatTopMap(rs.UnquotedReasons, 4)))
+		cd := rs.UnquotedReasons["market_in_cooldown"]
+		totalUnquoted := 0
+		for _, v := range rs.UnquotedReasons {
+			totalUnquoted += v
+		}
+		if cd > 0 && cd >= totalUnquoted*9/10 && rs.Summary.Config.SimOrdersEnabled {
+			nf.Verdict = "滚球防毒流冷静期占主导（模拟盘）"
+			nf.Reasons = append(nf.Reasons, fmt.Sprintf(
+				"监控 %d 个盘口、%d 槽位几乎全部处于 market_in_cooldown（滚球 Poly 跳价/SX 急跌触发）；模拟盘改版后冷静期不再阻塞重新挂单",
+				rs.Summary.PairsCount, cd))
+		} else {
+			nf.Verdict = "疑似异常（有盘口但 0 挂单）"
+			nf.Reasons = append(nf.Reasons, fmt.Sprintf("监控 %d 个盘口但当前 0 挂单，主要拒绝原因：%s",
+				rs.Summary.PairsCount, formatTopMap(rs.UnquotedReasons, 4)))
+		}
 	}
 
 	// 2. 在挂单盘口竞争力（距 SX 卖一价差）

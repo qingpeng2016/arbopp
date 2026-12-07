@@ -78,7 +78,8 @@ type Engine struct {
 	cancelEpoch          uint64                     // 全局撤单版本号，防 in-flight 落簿变成孤儿单
 	marketExposureUSDC   map[string]float64         // map_key → 累计已成交敞口
 	totalExposureUSDC    float64
-	marketCooldownUntil  map[string]time.Time // map_key → 冷却截止
+	marketCooldownUntil    map[string]time.Time // map_key → 冷却截止
+	marketToxicRearmAfter  map[string]time.Time // map_key → 冷静期结束后再武装防毒流的最晚时刻（防止高频误触整场长期 0 挂单）
 	consecutiveHedgeFail int
 	globalTripped        bool
 	globalTripReason     string
@@ -207,7 +208,8 @@ func NewEngine(sx SXQuoteClient, hedger *Hedger, cfg Config) *Engine {
 		inFlightSlots:       make(map[quoteSlotKey]bool),
 		dirtySlots:          make(map[quoteSlotKey]time.Time),
 		marketExposureUSDC:  make(map[string]float64),
-		marketCooldownUntil: make(map[string]time.Time),
+		marketCooldownUntil:   make(map[string]time.Time),
+		marketToxicRearmAfter: make(map[string]time.Time),
 		dynOrders:           make(map[string]*dynamicsizing.OrderStateMachine),
 		toxic:               newLiveToxicGuard(),
 		haltedTokens:        make(map[string]bool),
@@ -340,9 +342,11 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 	e.polyBooks[tokenID] = snap
 	e.polyFeedAlive[tokenID] = now
 	slots := append([]quoteSlotKey(nil), e.tokenToSlots[tokenID]...)
-	// 滚球防毒流：5 秒内 Poly 卖一剧烈跳变 >= 3% -> 拉入单次短冷静期，随后 evaluateSlot 0 延迟急撤。
-	// 热路径严格纯内存零日志；且仅在市场尚未处于冷静期时才设置冷静期并重置采样基准，杜绝毫秒级无限续期与日志风暴。
-	if e.toxic != nil && e.cfg.LiveJumpWindowSec > 0 && e.cfg.LiveJumpThreshold > 0 && snap.BestAsk > 0 && snap.BestAsk < 1 {
+	cfg := e.cfg
+	creds := e.creds
+	var polyJumpCancels []*ActiveQuote
+	// 滚球防毒流：5 秒内 Poly 卖一剧烈跳变 >= 3% -> 0 延迟急撤；实盘另加单场冷静期阻断重新挂单。
+	if e.toxic != nil && cfg.LiveJumpWindowSec > 0 && cfg.LiveJumpThreshold > 0 && snap.BestAsk > 0 && snap.BestAsk < 1 {
 		hasLiveSlot := false
 		for _, slot := range slots {
 			if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
@@ -351,19 +355,36 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 			}
 		}
 		if hasLiveSlot {
-			if jumped, _ := e.toxic.recordPolyAsk(tokenID, snap.BestAsk, now, e.cfg.LiveJumpWindowSec, e.cfg.LiveJumpThreshold); jumped {
-				cdSec := e.cfg.LiveJumpCooldownSec
+			if jumped, _ := e.toxic.recordPolyAsk(tokenID, snap.BestAsk, now, cfg.LiveJumpWindowSec, cfg.LiveJumpThreshold); jumped {
+				cdSec := cfg.LiveJumpCooldownSec
 				if cdSec <= 0 {
 					cdSec = 30
 				}
 				until := now.Add(time.Duration(cdSec) * time.Second)
+				jumpApplied := false
 				for _, slot := range slots {
-					if pair, ok := e.pairsByHash[slot.MarketHash]; ok && pair.IsLive(now) {
-						if cur := e.marketCooldownUntil[pair.MapKey]; !cur.After(now) {
-							e.marketCooldownUntil[pair.MapKey] = until
-							e.livePolyJumpCount.Add(1)
+					pair, ok := e.pairsByHash[slot.MarketHash]
+					if !ok || !pair.IsLive(now) {
+						continue
+					}
+					if !cfg.SimOrdersEnabled {
+						if e.trySetLiveToxicCooldownLocked(pair.MapKey, until, now) {
+							jumpApplied = true
 						}
 					}
+					if q := e.activeQuotes[slot]; q != nil {
+						jumpApplied = true
+						polyJumpCancels = append(polyJumpCancels, q)
+						delete(e.activeQuotes, slot)
+						delete(e.orderIDToSlot, q.OrderID)
+						if cfg.DynamicSizing.Enabled {
+							e.dynMarkCancelInFlightLocked(q.OrderID)
+						}
+						e.lastSlotReason[slot] = "live_poly_rapid_jump"
+					}
+				}
+				if jumpApplied {
+					e.livePolyJumpCount.Add(1)
 				}
 				e.toxic.resetPoly(tokenID, snap.BestAsk, now)
 			}
@@ -371,6 +392,9 @@ func (e *Engine) OnPolyBookUpdate(ctx context.Context, snap PolyBookSnapshot, no
 	}
 	e.mu.Unlock()
 
+	for _, q := range polyJumpCancels {
+		e.cancelTracked(ctx, creds, q, "live_poly_rapid_jump")
+	}
 	for _, slot := range slots {
 		e.evaluateSlot(ctx, slot, now)
 	}
@@ -551,9 +575,33 @@ func (e *Engine) checkTradeGateLocked(pair QuotePair, cfg Config, creds AccountC
 		return reason
 	}
 	if until, ok := e.marketCooldownUntil[pair.MapKey]; ok && now.Before(until) {
-		return "market_in_cooldown"
+		// 模拟盘：仍会在毒流路径急撤在挂单，但不阻止冷静期后重新挂单（否则滚球高频 tick 易把全场打哑）。
+		if !cfg.SimOrdersEnabled {
+			return "market_in_cooldown"
+		}
 	}
 	return ""
+}
+
+// trySetLiveToxicCooldownLocked 滚球防毒流冷静期：进行中不续期；结束后需过 rearm 窗口才可再次触发。
+func (e *Engine) trySetLiveToxicCooldownLocked(mapKey string, until, now time.Time) bool {
+	mapKey = strings.TrimSpace(mapKey)
+	if mapKey == "" || !until.After(now) {
+		return false
+	}
+	if cur, ok := e.marketCooldownUntil[mapKey]; ok && cur.After(now) {
+		return false
+	}
+	if rearm, ok := e.marketToxicRearmAfter[mapKey]; ok && now.Before(rearm) {
+		return false
+	}
+	e.marketCooldownUntil[mapKey] = until
+	rearmGap := time.Duration(e.cfg.LiveJumpCooldownSec) * time.Second / 2
+	if rearmGap < 5*time.Second {
+		rearmGap = 5 * time.Second
+	}
+	e.marketToxicRearmAfter[mapKey] = until.Add(rearmGap)
+	return true
 }
 
 func (e *Engine) remainingBudgetLocked(mapKey string, cfg Config) float64 {
@@ -1335,8 +1383,11 @@ func (e *Engine) OnSXPublicBookUpdate(ctx context.Context, marketHash string, be
 				cdSec = 30
 			}
 			until := now.Add(time.Duration(cdSec) * time.Second)
-			if cur := e.marketCooldownUntil[pair.MapKey]; !cur.After(now) {
-				e.marketCooldownUntil[pair.MapKey] = until
+			if !e.cfg.SimOrdersEnabled {
+				if e.trySetLiveToxicCooldownLocked(pair.MapKey, until, now) {
+					e.liveSXDropCount.Add(1)
+				}
+			} else {
 				e.liveSXDropCount.Add(1)
 			}
 			if dropYes {

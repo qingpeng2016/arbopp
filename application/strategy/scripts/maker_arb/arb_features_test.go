@@ -121,43 +121,66 @@ func TestLiveToxicFlowGuards(t *testing.T) {
 		t.Fatalf("live extreme low price 0.05 must be rejected")
 	}
 
-	// 3. 滚球正常价格可挂单，随后 5 秒内 Poly 急跳 >=3% 触发 0 延迟急撤 + 冷静期
-	eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+	// 3. 滚球正常价格可挂单，随后 5 秒内 Poly 急跳 >=3% 触发 0 延迟急撤 + 冷静期（实盘）
+	liveCfg := cfg
+	liveCfg.SimOrdersEnabled = false
+	engLive := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, &mockRecorder{}), liveCfg)
+	engLive.UpdateCreds(sampleLiveCreds())
+	engLive.SetPairs(ctx, []QuotePair{livePair})
+	engLive.OnPolyBookUpdate(ctx, PolyBookSnapshot{
 		TokenID: "poly_no_bos", BestBid: 0.44, BestBidSz: 500, BestAsk: 0.45, BestAskSz: 500, UpdatedAt: now.Add(10 * time.Second),
 	}, now.Add(10*time.Second))
-	if _, ok := eng2.ActiveQuoteFor("0xsx_lal", true); !ok {
+	if _, ok := engLive.ActiveQuoteFor("0xsx_lal", true); !ok {
 		t.Fatalf("normal live price 0.45 should quote")
 	}
-	eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+	engLive.OnPolyBookUpdate(ctx, PolyBookSnapshot{
 		TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: now.Add(12 * time.Second),
 	}, now.Add(12*time.Second))
-	if _, ok := eng2.ActiveQuoteFor("0xsx_lal", true); ok {
+	if _, ok := engLive.ActiveQuoteFor("0xsx_lal", true); ok {
 		t.Fatalf("live >=3%% jump within 5s must urgent-cancel quote and cool down")
 	}
 	// 回归验证：冷静期内继续收到高频 tick 绝不无限续期冷静期，且跳价计数只增 1 次
-	eng2.mu.Lock()
-	firstCooldownUntil := eng2.marketCooldownUntil[livePair.MapKey]
-	eng2.mu.Unlock()
+	engLive.mu.Lock()
+	firstCooldownUntil := engLive.marketCooldownUntil[livePair.MapKey]
+	engLive.mu.Unlock()
 	for i := 1; i <= 10; i++ {
 		ts := now.Add(time.Duration(12+i) * time.Second)
-		eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		engLive.OnPolyBookUpdate(ctx, PolyBookSnapshot{
 			TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: ts,
 		}, ts)
 	}
-	eng2.mu.Lock()
-	afterCooldownUntil := eng2.marketCooldownUntil[livePair.MapKey]
-	eng2.mu.Unlock()
-	if !afterCooldownUntil.Equal(firstCooldownUntil) || eng2.livePolyJumpCount.Load() != 1 {
+	engLive.mu.Lock()
+	afterCooldownUntil := engLive.marketCooldownUntil[livePair.MapKey]
+	engLive.mu.Unlock()
+	if !afterCooldownUntil.Equal(firstCooldownUntil) || engLive.livePolyJumpCount.Load() != 1 {
 		t.Fatalf("cooldown must not extend infinitely during cooldown window: first=%v after=%v count=%d",
-			firstCooldownUntil, afterCooldownUntil, eng2.livePolyJumpCount.Load())
+			firstCooldownUntil, afterCooldownUntil, engLive.livePolyJumpCount.Load())
 	}
 	// 冷静期结束后行情平稳应恢复正常挂单
 	resumeTs := firstCooldownUntil.Add(time.Second)
-	eng2.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+	engLive.OnPolyBookUpdate(ctx, PolyBookSnapshot{
 		TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: resumeTs,
 	}, resumeTs)
-	if _, ok := eng2.ActiveQuoteFor("0xsx_lal", true); !ok {
+	if _, ok := engLive.ActiveQuoteFor("0xsx_lal", true); !ok {
 		t.Fatalf("live market should resume quoting cleanly once cooldown expires")
+	}
+
+	// 模拟盘：跳价急撤后无需等冷静期即可重新挂单（实盘仍受 market_in_cooldown 约束）
+	engSim := NewEngine(&mockSXClient{}, NewHedger(&mockPolyClient{}, &mockRecorder{}), cfg)
+	engSim.SetPairs(ctx, []QuotePair{livePair})
+	engSim.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.44, BestBidSz: 500, BestAsk: 0.45, BestAskSz: 500, UpdatedAt: now,
+	}, now)
+	engSim.OnPolyBookUpdate(ctx, PolyBookSnapshot{
+		TokenID: "poly_no_bos", BestBid: 0.48, BestBidSz: 500, BestAsk: 0.49, BestAskSz: 500, UpdatedAt: now.Add(12 * time.Second),
+	}, now.Add(12*time.Second))
+	engSim.mu.Lock()
+	if until, ok := engSim.marketCooldownUntil[livePair.MapKey]; ok && until.After(now) {
+		t.Fatalf("sim must not use market_in_cooldown on poly jump, until=%v", until)
+	}
+	engSim.mu.Unlock()
+	if _, ok := engSim.ActiveQuoteFor("0xsx_lal", true); !ok {
+		t.Fatalf("sim must re-quote immediately without live_jump_cooldown_sec (same or next tick)")
 	}
 
 	// 4. 滚球 SX 卖一 5 秒内急跌 >=3%（聪明钱扫 SX）-> 立刻 0 延迟急撤
