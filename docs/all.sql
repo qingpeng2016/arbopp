@@ -1,7 +1,7 @@
 -- =============================================================================
 -- 体育预测市场套利（docs/套利文档.pdf）
 -- 配置类表：config_strategy（键值）、config_strategy_threshold（阈值）；调度 bot_schedule_config
--- 平台 platform、账户 account、市场 market
+-- 平台 pla1tform、账户 account、市场 market
 -- platform.platform_type：PREDICTION（预测市场）| ODDS（赔率/BC）
 -- 业务数据表：market、market_outcome、market_order_book、arb_binary_opportunity
 -- 执行：mysql -u... -p... <dbname> < docs/all.sql
