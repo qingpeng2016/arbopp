@@ -89,7 +89,7 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 	}
 	deadline := opts.DeadlineMS
 	if deadline <= 0 {
-		deadline = 10_000
+		deadline = 35_000
 	}
 	req := httpentity.FBPlaceBetReq{
 		ClientOrderID:    out.ClientOrderID,
