@@ -727,17 +727,25 @@ func BuildQuotePairs(
 	return pairs
 }
 
-// LoadQuotePairsFromDB 从数据库加载已核对的 SXBET↔POLYMARKET 配对列表（仅拉 SXBET+POLYMARKET，低延迟）。
-func LoadQuotePairsFromDB(
+// quotePairsBundle 与 LoadQuotePairsFromDB 同源加载结果，供 FootballPipeline 审计复用。
+type quotePairsBundle struct {
+	Pairs    []QuotePair
+	Selected map[string]selectedKeyMeta
+	Fixtures map[uint]persistententity.Market
+	Outcomes []persistententity.MarketOutcome
+}
+
+func loadQuotePairsBundle(
 	ctx context.Context,
 	marketRepo persistentrepo.MarketRepo,
 	outcomeRepo persistentrepo.MarketOutcomeRepo,
 	platformRepo persistentrepo.PlatformRepo,
 	cfg Config,
 	now time.Time,
-) ([]QuotePair, error) {
+) (quotePairsBundle, error) {
+	var empty quotePairsBundle
 	if marketRepo == nil || outcomeRepo == nil {
-		return nil, nil
+		return empty, nil
 	}
 	if platformRepo != nil {
 		_, plats, err := platformRepo.List(ctx, nil, map[string]interface{}{
@@ -745,7 +753,7 @@ func LoadQuotePairsFromDB(
 			"slug IN ?":  []string{appcommon.PlatformSxbet, appcommon.PlatformPolymarket},
 		}, "id asc", "")
 		if err != nil {
-			return nil, err
+			return empty, err
 		}
 		hasSX, hasPoly := false, false
 		for _, p := range plats {
@@ -757,7 +765,7 @@ func LoadQuotePairsFromDB(
 			}
 		}
 		if !hasSX || !hasPoly {
-			return nil, nil
+			return empty, nil
 		}
 	}
 	_, marketRows, err := marketRepo.List(ctx, nil, map[string]interface{}{
@@ -767,7 +775,7 @@ func LoadQuotePairsFromDB(
 		"platform IN ?":    []string{appcommon.PlatformSxbet, appcommon.PlatformPolymarket},
 	}, "map_key asc, platform asc, id asc", "")
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
 	fixtures := make(map[uint]persistententity.Market, len(marketRows))
 	for i := range marketRows {
@@ -778,7 +786,7 @@ func LoadQuotePairsFromDB(
 	}
 	selected := selectEligibleKeys(fixtures, cfg, now)
 	if len(selected) == 0 {
-		return nil, nil
+		return empty, nil
 	}
 	rowIDs := make([]uint, 0, len(selected)*2)
 	for _, m := range selected {
@@ -803,11 +811,32 @@ func LoadQuotePairsFromDB(
 			"outcome_type IN ?":  outcomeTypes,
 		}, "id asc", "")
 		if err != nil {
-			return nil, err
+			return empty, err
 		}
 		allOutcomes = append(allOutcomes, list...)
 	}
-	return BuildQuotePairs(fixtures, allOutcomes, cfg, now), nil
+	return quotePairsBundle{
+		Pairs:    BuildQuotePairs(fixtures, allOutcomes, cfg, now),
+		Selected: selected,
+		Fixtures: fixtures,
+		Outcomes: allOutcomes,
+	}, nil
+}
+
+// LoadQuotePairsFromDB 从数据库加载已核对的 SXBET↔POLYMARKET 配对列表（仅拉 SXBET+POLYMARKET，低延迟）。
+func LoadQuotePairsFromDB(
+	ctx context.Context,
+	marketRepo persistentrepo.MarketRepo,
+	outcomeRepo persistentrepo.MarketOutcomeRepo,
+	platformRepo persistentrepo.PlatformRepo,
+	cfg Config,
+	now time.Time,
+) ([]QuotePair, error) {
+	bundle, err := loadQuotePairsBundle(ctx, marketRepo, outcomeRepo, platformRepo, cfg, now)
+	if err != nil {
+		return nil, err
+	}
+	return bundle.Pairs, nil
 }
 
 // LoadAccountCreds 加载 ACTIVE 的 SX Bet 与 Polymarket 账号凭据（与 strategy_entry 字段口径一致）。

@@ -232,6 +232,7 @@ type DBInspection struct {
 	WSLastCreated   string             `json:"ws_last_created"`
 	WSAgeSec        int64              `json:"ws_age_sec"`
 	MarketsUpdated1h int               `json:"markets_updated_1h"`
+	FootballPipeline *FootballPipelineAuditView `json:"football_pipeline,omitempty"`
 }
 
 type Finding struct {
@@ -628,6 +629,8 @@ GROUP BY strategy_mode, strategy_type ORDER BY COUNT(*) DESC`, sinceStr); err ==
 	}
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market WHERE updated_at >= ?`, mktWindowStart.Format("2006-01-02 15:04:05")).Scan(&res.MarketsUpdated1h)
 
+	res.FootballPipeline = inspectFootballPipeline(dsn, now)
+
 	return res
 }
 
@@ -715,6 +718,19 @@ func diagnose(r *FullInspectionReport) {
 		if len(r.DB.NewOpps) > 0 {
 			r.NeedsAgentWake = true
 			r.WakeReasons = append(r.WakeReasons, fmt.Sprintf("NEW_OPPS:%d(%s)", len(r.DB.NewOpps), strings.Join(r.DB.NewOpps, ",")))
+		}
+		if fp := r.DB.FootballPipeline; fp != nil && fp.EnableCrossMarket {
+			if fp.FootballWatchMapKeys > 0 && fp.Ready53Keys == 0 {
+				add("P2", "football_53_pipeline",
+					fmt.Sprintf("监控窗口内足球 %d 场，§5.3 数据就绪 0 场（Poly三路齐 %d / SX±0.5让分 %d）；§5.1 可合成 %d 场",
+						fp.FootballWatchMapKeys, fp.Poly1X2CompleteKeys, fp.SXHalf05LineKeys, fp.Ready51Keys),
+					"核查 market_sync 是否拉全足球 moneyline+handicap、market_map 是否同 map_key；样本缺三路: "+strings.Join(fp.SampleIncompleteKeys, ", "))
+			} else if fp.FootballWatchMapKeys > 0 && fp.Poly1X2CompleteKeys*2 < fp.FootballWatchMapKeys {
+				add("P2", "football_1x2_poly",
+					fmt.Sprintf("足球场次 %d 中仅 %d 场 Poly 主/平/客三路齐（§5.1/§5.3 依赖）",
+						fp.FootballWatchMapKeys, fp.Poly1X2CompleteKeys),
+					"检查 Polymarket 足球 sync 与 market_map 对平局盘的 map_key")
+			}
 		}
 	}
 }
@@ -918,6 +934,13 @@ func renderLarkMarkdown(r *FullInspectionReport) string {
 		if len(r.DB.NewOpps) > 0 {
 			fmt.Fprintf(&b, "- 🆕 新成交套利单 (%d): `%s`\n", len(r.DB.NewOpps), strings.Join(r.DB.NewOpps, ", "))
 		}
+		if fp := r.DB.FootballPipeline; fp != nil && fp.SummaryLine != "" {
+			b.WriteString("\n**⚽ 足球 §5.1 / §5.3 数据管道（market_sync + market_map → maker_arb）**\n")
+			fmt.Fprintf(&b, "- cross_market=%v | %s\n", fp.EnableCrossMarket, fp.SummaryLine)
+			if len(fp.SampleIncompleteKeys) > 0 {
+				fmt.Fprintf(&b, "- 缺 Poly 三路样本: `%s`\n", strings.Join(fp.SampleIncompleteKeys, "`, `"))
+			}
+		}
 	}
 
 	// 5. 若本轮无新成交，展示“为什么没成交 & 是否合理”思考结论
@@ -936,7 +959,7 @@ func renderLarkMarkdown(r *FullInspectionReport) string {
 	}
 
 	if r.NeedsAgentWake {
-		fmt.Fprintf(&b, "\n⚡ **闭环状态**: 已触发 AI Agent 深度审计/修复唤醒 (`%d` 项原因)，修复验证通过后将自动推送并部署至 `%s`；`%ds` 后进入快速复检\n",
+		fmt.Fprintf(&b, "\n⚡ **闭环状态**: 已输出异常唤醒信号 (`%d` 项原因，需在 Cursor 会话内运行 `/loop` 才会自动改代码/推送/部署至 `%s`)；`%ds` 后进入快速复检\n",
 			len(r.WakeReasons), r.IP, r.NextIntervalSec)
 	} else if r.OverallSeverity != "OK" {
 		fmt.Fprintf(&b, "\n🟡 **闭环状态**: 发现关注项 (`%s`)，暂不改代码，`%ds` 后进入快速复检\n",
