@@ -82,8 +82,13 @@ func fbPrewarmReqFromWatch(w *watch) (httpentity.FBPrewarmReq, bool) {
 	return req, req.MatchID > 0
 }
 
-// pickFBPrewarmSelection 预热时固定点选一场里最常作为套利腿的主胜选项；实盘 place-bet 仍会校验并按需重点盘。
+// pickFBPrewarmSelection 预热时点选本场套利腿的 1X2 选项，便于 place-bet 走注单快路径。
 func pickFBPrewarmSelection(w *watch, matchID int64) int {
+	for _, fs := range w.fbSelections {
+		if fs.selection.MatchID == matchID && fs.selection.Type >= 1 && fs.selection.Type <= 3 {
+			return fs.selection.Type
+		}
+	}
 	for i := range w.Outcomes {
 		if w.Outcomes[i].Platform != appcommon.PlatformFB {
 			continue
@@ -92,13 +97,8 @@ func pickFBPrewarmSelection(w *watch, matchID int64) int {
 		if !ok || s.MatchID != matchID {
 			continue
 		}
-		if s.Type == 1 {
-			return 1
-		}
-	}
-	for _, fs := range w.fbSelections {
-		if fs.selection.MatchID == matchID {
-			return fs.selection.Type
+		if s.Type >= 1 && s.Type <= 3 {
+			return s.Type
 		}
 	}
 	return 1

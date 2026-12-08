@@ -36,6 +36,19 @@ function hasCJK(text: string): boolean {
   return /[\u4e00-\u9fff]/.test(text);
 }
 
+/** FB 页面上队名经常是 DB 全名的前缀或缩写。 */
+function teamNameInText(team: string, haystack: string): boolean {
+  const t = team.trim();
+  if (!t || !haystack) return false;
+  if (haystack.includes(t)) return true;
+  const firstTok = t.split(/\s+/)[0];
+  if (firstTok.length >= 3 && haystack.includes(firstTok)) return true;
+  for (const part of t.split(/\s+/)) {
+    if (part.length >= 4 && haystack.includes(part)) return true;
+  }
+  return false;
+}
+
 function leagueNamesCompatible(want: string, got: string): boolean {
   const a = want.trim();
   const b = got.trim();
@@ -69,6 +82,17 @@ export class FBBrowserWorker {
 
   private state: WorkerState = "BOOTING";
   private busy = false;
+  /** 串行化 prewarm / place-bet，避免多场比赛同时操作同一 Chrome profile。 */
+  private opTail: Promise<void> = Promise.resolve();
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opTail.then(() => fn());
+    this.opTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
   private loggedIn = false;
   private accountName = "";
   private balanceText = "";
@@ -228,7 +252,28 @@ export class FBBrowserWorker {
     }
     const page = await this.context.newPage();
     await this.bindPageRoutes(page);
-    await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+    let opened = false;
+    if (leagueId > 0) {
+      const tpl = this.selectors.matchUrlTemplates.find((t) => t.includes("{matchId}") && t.includes("{leagueId}"));
+      if (tpl) {
+        const targetUrl = tpl.replace("{leagueId}", String(leagueId)).replace("{matchId}", String(matchId));
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+        const ok = await this.waitForMatchDetailApi(matchId, 8000);
+        opened = ok;
+      }
+      if (!opened) {
+        const listTpl = this.selectors.matchUrlTemplates.find((t) => t.includes("{leagueId}") && !t.includes("{matchId}"));
+        if (listTpl) {
+          const targetUrl = listTpl.replace("{leagueId}", String(leagueId));
+          await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+          await sleep(800);
+          opened = true;
+        }
+      }
+    }
+    if (!opened) {
+      await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+    }
     slot = { page, leagueId, lastUsedMs: Date.now() };
     this.matchTabs.set(matchId, slot);
     return page;
@@ -318,6 +363,10 @@ export class FBBrowserWorker {
   }
 
   async prewarm(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
+    return this.runSerialized(() => this.prewarmInner(req));
+  }
+
+  private async prewarmInner(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
     if (this.busy) {
       return { ok: false, url: this.page?.url() || "", reason: "worker busy (place-bet in progress)" };
     }
@@ -331,13 +380,21 @@ export class FBBrowserWorker {
         };
       }
       await this.activateMatchTab(req.match_id, req.league_id);
-      const row = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
-      if (!row) {
+      let row = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
+      const detailOk = await this.isOnMatchDetail(req.match_id, req.match_name);
+      const urlOk = (this.page?.url() || "").includes(`matchId=${req.match_id}`);
+      if (!detailOk && !urlOk) {
         return {
           ok: false,
           url: this.page?.url() || "",
-          reason: `match ${req.match_id} not visible after navigation (league=${req.league_id || 0})`,
+          reason: `match ${req.match_id} detail not open after navigation (league=${req.league_id || 0})`,
         };
+      }
+      if (!row) {
+        row = (await this.matchDetailLocator()) || (this.page ? this.page.locator("body") : null);
+      }
+      if (!row) {
+        return { ok: false, url: "", reason: "page not initialized after navigation" };
       }
       let pinSel = req.selection_type;
       if (!pinSel || pinSel < 1 || pinSel > 3) {
@@ -417,18 +474,19 @@ export class FBBrowserWorker {
       });
     }
 
-    if (this.busy) {
-      return this.finish(req, timing, {
-        status: "REJECTED_PRECHECK",
-        platform_order_id: "",
-        accepted_odds: 0,
-        accepted_stake: 0,
-        reject_code: "WORKER_BUSY",
-        reject_reason: "single-account betslip lock is held by another order",
-      });
-    }
+    return this.runSerialized(async () => {
+      if (this.busy) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "WORKER_BUSY",
+          reject_reason: "single-account betslip lock is held by another order",
+        });
+      }
 
-    this.busy = true;
+      this.busy = true;
     const prevState = this.state;
     this.state = "BUSY";
     const deadlineAt = recvMs + Math.max(4000, req.deadline_ms || this.cfg.defaultDeadlineMs);
@@ -805,6 +863,7 @@ export class FBBrowserWorker {
       this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
       this.updatedAtMs = Date.now();
     }
+    });
   }
 
   private async failWithScreenshot(
@@ -962,7 +1021,7 @@ export class FBBrowserWorker {
       if (items === 0) break;
       const clearBtn = await this.firstVisible(this.selectors.selectors.betSlipClearAll, 300);
       if (!clearBtn) break;
-      await clearBtn.click({ delay: jitter(15, 35) }).catch(() => {});
+      await clearBtn.click({ delay: jitter(15, 35), timeout: 2500 }).catch(() => {});
       await sleep(180);
     }
     // If BetSlip panel is open and empty, return to league nav cleanly
@@ -1089,7 +1148,8 @@ export class FBBrowserWorker {
         data?: { id?: number; mg?: Array<{ mty?: number; pe?: number; mks?: Array<{ op?: Array<{ ty?: number; na?: string }> }> }> };
       };
       const data = body?.data;
-      if (!data || Number(data.id) !== matchId) continue;
+      const dataId = Number((data as { id?: unknown; mid?: unknown }).id ?? (data as { mid?: unknown }).mid ?? 0);
+      if (!data || dataId !== matchId) continue;
       for (const mg of data.mg || []) {
         if (mg.mty !== 1005 || mg.pe !== 1001) continue;
         const op = mg.mks?.[0]?.op || [];
@@ -1145,20 +1205,190 @@ export class FBBrowserWorker {
       await row.scrollIntoViewIfNeeded().catch(() => {});
       const nameHit = row.locator(".mach-info-name, .match-name, .team-name").first();
       if (await nameHit.isVisible({ timeout: 400 }).catch(() => false)) {
-        await nameHit.click({ delay: jitter(20, 45) });
+        await nameHit.click({ delay: jitter(20, 45), timeout: 4000 });
       } else {
-        await row.click({ delay: jitter(20, 45), position: { x: 14, y: 14 } });
+        await row.click({ delay: jitter(20, 45), position: { x: 14, y: 14 }, timeout: 4000 });
       }
       await sleep(500);
-      await this.sniffer
-        .waitFor(
-          "match_detail",
-          5000,
-          (rec) => Number((rec.response_body as { data?: { id?: number } })?.data?.id) === matchId,
-        )
-        .catch(() => null);
+      await this.waitForMatchDetailApi(matchId, 6000);
+    }
+    if (await this.isOnMatchDetail(matchId, matchName)) {
+      return (await this.matchDetailLocator()) || row;
     }
     return row;
+  }
+
+  private async waitForMatchDetailApi(matchId: number, timeoutMs: number): Promise<boolean> {
+    const rec = await this.sniffer
+      .waitFor(
+        "match_detail",
+        timeoutMs,
+        (r) => {
+          const data = (r.response_body as { data?: { id?: unknown; mid?: unknown } })?.data;
+          const rid = Number(data?.id ?? data?.mid ?? 0);
+          return rid === matchId;
+        },
+      )
+      .catch(() => null);
+    return rec != null;
+  }
+
+  private async matchDetailLocator(): Promise<Locator | null> {
+    if (!this.page) return null;
+    const loc = this.page.locator(".match-detail, .match-info-wrap, .match-content-right, .match-play").first();
+    if (await loc.isVisible({ timeout: 600 }).catch(() => false)) return loc;
+    return null;
+  }
+
+  private async hasMatchOddsPanel(): Promise<boolean> {
+    if (!this.page) return false;
+    const n = await this.page.locator(".team-odds-item, .match-odd-item").count().catch(() => 0);
+    return n >= 3;
+  }
+
+  private async isOnMatchDetail(matchId: number, matchName?: string): Promise<boolean> {
+    if (await this.waitForMatchDetailApi(matchId, 600)) return true;
+    const url = this.page?.url() || "";
+    const onMatchUrl = url.includes(`matchId=${matchId}`);
+    if (onMatchUrl) {
+      if (await this.waitForMatchDetailApi(matchId, 2500)) return true;
+      if (await this.hasMatchOddsPanel()) return true;
+    }
+    const detail = await this.matchDetailLocator();
+    if (!detail) return onMatchUrl && (await this.waitForMatchDetailApi(matchId, 1500));
+    const [home, away] = this.resolveTeamPair(matchId, matchName);
+    if (!home && !away) return true;
+    const text = await detail.innerText().catch(() => "");
+    if (teamNameInText(home, text) || teamNameInText(away, text)) return true;
+    return onMatchUrl && (await this.waitForMatchDetailApi(matchId, 1200));
+  }
+
+  private async scrollLeagueListFindMatch(
+    matchId: number,
+    matchName?: string,
+    outcomeName?: string,
+  ): Promise<Locator | null> {
+    if (!this.page) return null;
+    for (let i = 0; i < 14; i++) {
+      const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
+      if (row && (await row.isVisible({ timeout: 300 }).catch(() => false))) {
+        return row;
+      }
+      await this.page.mouse.wheel(0, 720);
+      await sleep(280);
+    }
+    return null;
+  }
+
+  private async openViaSidebarSearch(matchId: number, matchName?: string, outcomeName?: string): Promise<boolean> {
+    if (!this.page) return false;
+    for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
+      await this.dismissBlockingOverlays();
+      const trigger = await this.firstVisible(this.selectors.selectors.searchTrigger || [".menu-search-bar"], 800);
+      if (trigger) {
+        await trigger.click({ delay: jitter(15, 35) }).catch(() => {});
+        await sleep(280);
+      }
+      const searchInput = await this.firstVisible(this.selectors.selectors.searchInput, 1500);
+      if (!searchInput) continue;
+      try {
+        await searchInput.click({ timeout: 2500 });
+      } catch {
+        continue;
+      }
+      await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+      await this.page.keyboard.press("Backspace");
+      await this.page.keyboard.type(kw, { delay: jitter(18, 40) });
+      await sleep(1100);
+      const [home, away] = this.resolveTeamPair(matchId, matchName);
+      const baseResults = this.page.locator(
+        ".search-content li, .search-content [class*='item'], .search-content [class*='match']",
+      );
+      let resultItem = baseResults.filter({ hasText: kw }).first();
+      if (away) {
+        const withAway = baseResults.filter({ hasText: away }).first();
+        if (await withAway.isVisible({ timeout: 800 }).catch(() => false)) {
+          resultItem = withAway;
+        }
+      }
+      if (home && away) {
+        const both = baseResults
+          .filter({ hasText: home.split(/\s+/)[0] })
+          .filter({ hasText: away.split(/\s+/)[0] })
+          .first();
+        if (await both.isVisible({ timeout: 600 }).catch(() => false)) {
+          resultItem = both;
+        }
+      }
+      if (!(await resultItem.isVisible({ timeout: 2500 }).catch(() => false))) continue;
+      await resultItem.scrollIntoViewIfNeeded().catch(() => {});
+      await resultItem.click({ delay: jitter(20, 45), timeout: 8000 });
+      await sleep(900);
+      await this.dismissBlockingOverlays();
+      if (await this.waitForMatchDetailApi(matchId, 5000)) return true;
+      const row = await this.scrollLeagueListFindMatch(matchId, matchName, outcomeName);
+      if (row) {
+        await this.openMatchFromList(matchId, matchName, outcomeName);
+        return await this.isOnMatchDetail(matchId, matchName);
+      }
+      if (await this.isOnMatchDetail(matchId, matchName)) return true;
+    }
+    return false;
+  }
+
+  private async navigateToMatchViaLeagueUrls(
+    matchId: number,
+    leagueId: number,
+    matchName?: string,
+    outcomeName?: string,
+  ): Promise<Locator | null> {
+    if (!this.page) return null;
+
+    const deepTpls = this.selectors.matchUrlTemplates.filter((t) => t.includes("{matchId}") && t.includes("{leagueId}"));
+    for (const tpl of deepTpls) {
+      const targetUrl = tpl.replace("{leagueId}", String(leagueId)).replace("{matchId}", String(matchId));
+      const hashPart = targetUrl.split("#")[1] || targetUrl;
+      if (!this.page.url().includes(hashPart)) {
+        const waiter = this.waitForMatchDetailApi(matchId, 10000);
+        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+        await waiter;
+        await sleep(500);
+      } else {
+        await this.waitForMatchDetailApi(matchId, 3000);
+      }
+      if (await this.waitForMatchDetailApi(matchId, 500)) {
+        this.activeMatchId = matchId;
+        if (await this.isOnMatchDetail(matchId, matchName)) {
+          return (await this.matchDetailLocator()) || this.page.locator("body");
+        }
+      }
+    }
+
+    const listTpls = this.selectors.matchUrlTemplates.filter((t) => t.includes("{leagueId}") && !t.includes("{matchId}"));
+    for (const tpl of listTpls) {
+      const targetUrl = tpl.replace("{leagueId}", String(leagueId));
+      const hashPart = targetUrl.split("#")[1] || targetUrl;
+      if (!this.page.url().includes(hashPart) || this.page.url().includes("matchId=")) {
+        const waiter = this.page
+          .waitForResponse(
+            (resp) =>
+              resp.url().includes("/v1/match/getList") &&
+              (resp.request().postData() || "").includes(String(leagueId)),
+            { timeout: 8000 },
+          )
+          .catch(() => null);
+        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+        await waiter;
+        await sleep(600);
+      }
+      const row = await this.scrollLeagueListFindMatch(matchId, matchName, outcomeName);
+      const opened = row ? await this.openMatchFromList(matchId, matchName, outcomeName) : null;
+      if (opened || (await this.isOnMatchDetail(matchId, matchName))) {
+        this.activeMatchId = matchId;
+        return opened || (await this.matchDetailLocator()) || row;
+      }
+    }
+    return null;
   }
 
   private async navigateToMatch(
@@ -1169,76 +1399,35 @@ export class FBBrowserWorker {
   ): Promise<Locator | null> {
     if (!this.page) throw new Error("page not initialized");
 
-    const onExpectedLeague = !leagueId || leagueId <= 0 || this.page.url().includes(`leagueId=${leagueId}`);
-
-    // Hot-page hit: ONLY reuse current page when we are already on the target league!
-    if (onExpectedLeague) {
-      const existingRow = await this.findMatchRowLocator(matchId, matchName, outcomeName);
-      if (existingRow && (await existingRow.isVisible({ timeout: 350 }).catch(() => false))) {
-        this.activeMatchId = matchId;
-        return existingRow;
-      }
-      if (this.activeMatchId === matchId) {
-        return null;
-      }
+    if (await this.isOnMatchDetail(matchId, matchName)) {
+      this.activeMatchId = matchId;
+      return (await this.matchDetailLocator()) || this.page.locator("body");
     }
 
-    // Strategy 1: Direct league hash route (#/?type=5&leagueId={leagueId})
     if (leagueId && leagueId > 0) {
-      for (const tpl of this.selectors.matchUrlTemplates) {
-        if (!tpl.includes("{leagueId}")) continue;
-        const targetUrl = tpl.replace("{leagueId}", String(leagueId)).replace("{matchId}", String(matchId));
-        if (this.page.url() !== targetUrl) {
-          const listLoaded = this.page
-            .waitForResponse(
-              (resp) =>
-                resp.url().includes("/v1/match/getList") &&
-                (resp.request().postData() || "").includes(String(leagueId)),
-              { timeout: 6000 },
-            )
-            .catch(() => null);
-          await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-          await listLoaded;
-          await sleep(250);
-        }
-        const row = await this.openMatchFromList(matchId, matchName, outcomeName);
-        if (row) {
+      const viaUrl = await this.navigateToMatchViaLeagueUrls(matchId, leagueId, matchName, outcomeName);
+      if (viaUrl) return viaUrl;
+    }
+
+    const onExpectedLeague = !leagueId || leagueId <= 0 || this.page.url().includes(`leagueId=${leagueId}`);
+    if (onExpectedLeague) {
+      let row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
+      if (row && (await row.isVisible({ timeout: 350 }).catch(() => false))) {
+        row = (await this.openMatchFromList(matchId, matchName, outcomeName)) || row;
+        if (await this.isOnMatchDetail(matchId, matchName)) {
           this.activeMatchId = matchId;
-          return row;
+          return (await this.matchDetailLocator()) || row;
         }
       }
     }
 
-    // Strategy 2: Open left sidebar search (.menu-search-bar -> .search-content-input)
-    for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
-      const trigger = await this.firstVisible(this.selectors.selectors.searchTrigger || [".menu-search-bar"], 800);
-      if (trigger) {
-        await trigger.click({ delay: jitter(15, 35) }).catch(() => {});
-        await sleep(300);
-      }
-      const searchInput = await this.firstVisible(this.selectors.selectors.searchInput, 1200);
-      if (!searchInput) break;
-      await searchInput.click();
-      await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-      await this.page.keyboard.type(kw, { delay: jitter(20, 45) });
-      await sleep(900);
-      const resultItem = this.page
-        .locator(".search-content", { hasText: kw })
-        .locator("li, [class*='item'], [class*='match']")
-        .filter({ hasText: kw })
-        .first();
-      if (await resultItem.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await resultItem.click({ delay: jitter(20, 45) });
-        await sleep(800);
-        break;
-      }
+    if (await this.openViaSidebarSearch(matchId, matchName, outcomeName)) {
+      await this.page.keyboard.press("Escape").catch(() => {});
+      this.activeMatchId = matchId;
+      return (await this.matchDetailLocator()) || this.page.locator("body");
     }
 
-    this.activeMatchId = matchId;
-    const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
-    if (row && (await row.isVisible({ timeout: 2000 }).catch(() => false))) {
-      return row;
-    }
+    await this.page.keyboard.press("Escape").catch(() => {});
     return null;
   }
 
@@ -1257,7 +1446,7 @@ export class FBBrowserWorker {
         ? this.selectors.selectors.market1X2HeadingKeywords
         : ["独赢", "全场独赢", "胜平负", "1X2"];
 
-    const [homeTeam] = this.resolveTeamPair(req.match_id, req.match_name);
+    const [homeTeam, awayTeam] = this.resolveTeamPair(req.match_id, req.match_name);
     const scopes = [
       ".match-detail",
       ".match-info-wrap",
@@ -1265,7 +1454,49 @@ export class FBBrowserWorker {
       ".match-content-right",
       ".match-play",
       ".match-main-wrap",
+      "body",
     ];
+
+    const labelForSel =
+      req.outcome_name?.trim() ||
+      (req.selection_type === 1 ? homeTeam : req.selection_type === 2 ? awayTeam : req.selection_type === 3 ? "和" : "");
+    if (labelForSel) {
+      const nameTokens = new Set<string>();
+      nameTokens.add(labelForSel);
+      for (const part of labelForSel.split(/\s+/)) {
+        if (part.length >= 3) nameTokens.add(part);
+      }
+      if (req.selection_type === 3) {
+        nameTokens.add("和");
+        nameTokens.add("平局");
+        nameTokens.add("Draw");
+      }
+      for (const scopeSel of scopes) {
+        const scope = this.page.locator(scopeSel).first();
+        if (!(await scope.isVisible({ timeout: 200 }).catch(() => false))) continue;
+        for (const kw of keywords) {
+          const blocks = scope.locator("[class*='market'], [class*='play'], section, .collapse-item").filter({
+            hasText: kw,
+          });
+          const bc = await blocks.count().catch(() => 0);
+          for (let bi = 0; bi < bc; bi++) {
+            const block = blocks.nth(bi);
+            await block.scrollIntoViewIfNeeded().catch(() => {});
+            for (const tok of nameTokens) {
+              const cell = block.locator(".team-odds-item, .match-odd-item, [class*='odd-item']").filter({
+                hasText: tok,
+              });
+              if ((await cell.count().catch(() => 0)) === 0) continue;
+              const pick = cell.first();
+              if (!(await pick.isVisible({ timeout: 700 }).catch(() => false))) continue;
+              await pick.click({ delay: jitter(25, 60), force: true, timeout: 4000 });
+              await sleep(350);
+              if ((await this.betSlipItemCount()) > 0) return true;
+            }
+          }
+        }
+      }
+    }
 
     for (let scrollRound = 0; scrollRound < 5; scrollRound++) {
       for (const scopeSel of scopes) {
@@ -1284,7 +1515,7 @@ export class FBBrowserWorker {
             if ((await cells.count().catch(() => 0)) < 3) continue;
             const cell = cells.nth(idx);
             if (!(await cell.isVisible({ timeout: 600 }).catch(() => false))) continue;
-            await cell.click({ delay: jitter(25, 60), force: true });
+            await cell.click({ delay: jitter(25, 60), force: true, timeout: 4000 });
             await sleep(350);
             if ((await this.betSlipItemCount()) > 0) return true;
           }
