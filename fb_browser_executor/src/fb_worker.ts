@@ -1775,20 +1775,39 @@ export class FBBrowserWorker {
     const beginAt = this.jumpBeginAt.get(wantId) || 0;
     // 开球仍在未来 → 早盘；已开赛 → 滚球（原先要求 >30min 才走早盘，开球前几分钟会误进滚球列表）
     const early = beginAt > 0 && beginAt > Date.now();
-    const league = this.jumpLeagueNames.get(wantId) || "";
+    const leagueFull = this.jumpLeagueNames.get(wantId) || "";
+    const leagueShort = (req.league_name || "").trim();
+    const leagues = [...new Set([leagueFull, leagueShort].filter((s) => s.length >= 2))];
+    if (early) {
+      await this.clickEarlyMarketTab();
+      await sleep(900);
+    } else {
+      let tab = await this.clickExactText("滚球", { maxMs: 2000 });
+      if (tab.startsWith("miss")) tab = await this.clickExactText("滚球盘", { maxMs: 2000 });
+      wlog(`place tab=${tab} early=0 match=${wantId}`);
+      await sleep(600);
+    }
+    for (const ln of leagues) {
+      const hit = await this.clickExactText(ln, { maxMs: 2000 });
+      if (!hit.startsWith("miss")) {
+        wlog(`place league pre=${ln} ${hit} match=${wantId}`);
+        await sleep(450);
+        break;
+      }
+    }
     const stakeText = Number.isInteger(req.stake) ? String(req.stake) : req.stake.toFixed(2);
     const marker = req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";
     const arg = JSON.stringify({
       home: fetched[0].trim(),
       away: fetched[1].trim(),
-      league,
+      leagues,
       early,
       stop: Boolean(req.stop_before_submit),
       selection: req.selection_type,
       stake: stakeText,
       marker,
     });
-    return this.evalPage(
+    const result = await this.evalPage(
       `(async (a) => {
         function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
         function visible(el) {
@@ -1804,37 +1823,41 @@ export class FBBrowserWorker {
           return true;
         }
         function clickLabel(want, also) {
-          var safe = String(want || "").replace(/'/g, "");
-          var node = firstText("//text()[starts-with(normalize-space(.),'" + safe + "')]");
-          if (!node) return "";
-          var t = (node.nodeValue || "").replace(/\\s+/g, "");
-          var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
-          if (!hit && (want === "滚球" || want === "早盘") && t.indexOf(want) === 0 && t.length <= want.length + 2) hit = true;
-          if (!hit) return "";
-          var el = node.parentElement;
-          if (!visible(el)) return "";
-          if (also) {
-            var box = el;
-            var near = false;
-            for (var up = 0; up < 5 && box; up++) {
-              var tx = (box.textContent || "").replace(/\\s+/g, "");
-              if (tx.length > 80) break;
-              if (tx.indexOf(also) >= 0) { near = true; break; }
-              box = box.parentElement;
+          if (!want) return "";
+          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var steps = 0;
+          while (w.nextNode() && steps++ < 5000) {
+            var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+            if (!t) continue;
+            var hit = t === want || (want.length >= 2 && t.indexOf(want) >= 0 && t.length <= want.length + 14);
+            if (!hit && (want === "滚球" || want === "早盘") && t.indexOf(want) >= 0 && t.length <= want.length + 6) hit = true;
+            if (!hit) continue;
+            var el = w.currentNode.parentElement;
+            if (!el || !visible(el)) continue;
+            if (also) {
+              var box = el;
+              var near = false;
+              for (var up = 0; up < 5 && box; up++) {
+                var tx = (box.textContent || "").replace(/\\s+/g, "");
+                if (tx.length > 80) break;
+                if (tx.indexOf(also) >= 0) { near = true; break; }
+                box = box.parentElement;
+              }
+              if (!near) continue;
             }
-            if (!near) return "";
+            var target = el;
+            var upEl = el;
+            for (var i = 0; i < 3 && upEl.parentElement; i++) {
+              if (!upEl.parentElement.offsetParent) break;
+              var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
+              if (pt.length > want.length + 8) break;
+              upEl = upEl.parentElement;
+              target = upEl;
+            }
+            target.click();
+            return t;
           }
-          var target = el;
-          var upEl = el;
-          for (var i = 0; i < 3 && upEl.parentElement; i++) {
-            if (!upEl.parentElement.offsetParent) break;
-            var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
-            if (pt.length > want.length + 6) break;
-            upEl = upEl.parentElement;
-            target = upEl;
-          }
-          target.click();
-          return t;
+          return "";
         }
         function firstText(xpath) {
           var r = document.evaluate(xpath, document.body, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
@@ -1862,14 +1885,29 @@ export class FBBrowserWorker {
         var leagueHit = "";
         if (a.early) {
           clickLabel("早盘", "");
-          for (var i = 0; i < 16 && a.league; i++) {
-            leagueHit = clickLabel(a.league, "");
-            if (leagueHit) break;
-            await sleep(200);
+          await sleep(900);
+          var leagueList = a.leagues && a.leagues.length ? a.leagues : (a.league ? [a.league] : []);
+          for (var li = 0; li < leagueList.length && !leagueHit; li++) {
+            for (var i = 0; i < 16; i++) {
+              leagueHit = clickLabel(leagueList[li], "");
+              if (leagueHit) break;
+              await sleep(200);
+            }
           }
-        } else if (onEarlyHash()) {
+        } else {
           if (!clickLabel("滚球", "")) clickLabel("滚球盘", "");
-          for (var w = 0; w < 8 && onEarlyHash(); w++) await sleep(150);
+          await sleep(500);
+          if (onEarlyHash()) {
+            for (var w = 0; w < 8 && onEarlyHash(); w++) await sleep(150);
+          }
+          var leagueListLive = a.leagues && a.leagues.length ? a.leagues : [];
+          for (var lli = 0; lli < leagueListLive.length && !leagueHit; lli++) {
+            for (var il = 0; il < 12; il++) {
+              leagueHit = clickLabel(leagueListLive[lli], "");
+              if (leagueHit) break;
+              await sleep(150);
+            }
+          }
         }
         if (a.stop) return "stopped league=" + (leagueHit || "no");
         function clickOdds() {
@@ -1914,8 +1952,10 @@ export class FBBrowserWorker {
           if (odds) break;
           await sleep(200);
         }
-        if (!odds && !a.early && a.league) {
-          leagueHit = clickLabel(a.league, "");
+        if (!odds && !a.early && a.leagues && a.leagues.length) {
+          for (var lx = 0; lx < a.leagues.length && !leagueHit; lx++) {
+            leagueHit = clickLabel(a.leagues[lx], "");
+          }
           if (leagueHit) {
             for (var k2 = 0; k2 < 6; k2++) {
               odds = clickOdds();
@@ -1965,6 +2005,40 @@ export class FBBrowserWorker {
       })(${arg})`,
       8000,
     );
+    if (result === "yes" || result.startsWith("clicked=") || result.startsWith("stopped")) {
+      return result;
+    }
+    wlog(`placeOnPage fallback match=${wantId} was=${result}`);
+    let row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
+    if (!row && this.page) {
+      for (let i = 0; i < 12 && !row; i++) {
+        await this.page.mouse.wheel(0, 620);
+        await sleep(220);
+        row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
+      }
+    }
+    if (row && (await this.clickListRow1X2(row, req))) {
+      return "clicked=list-row";
+    }
+    let kw = await this.clickOddsByKeyword(req);
+    if (kw.startsWith("clicked=")) return kw;
+    if (!early) {
+      await this.clickEarlyMarketTab();
+      await sleep(900);
+      for (const ln of leagues) {
+        const hit = await this.clickExactText(ln, { maxMs: 2000 });
+        if (!hit.startsWith("miss")) {
+          wlog(`place early retry league=${ln} ${hit}`);
+          await sleep(450);
+          break;
+        }
+      }
+      row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
+      if (row && (await this.clickListRow1X2(row, req))) return "clicked=list-row-early";
+      kw = await this.clickOddsByKeyword(req);
+      if (kw.startsWith("clicked=")) return kw;
+    }
+    return result;
   }
 
   /** 地址栏 matchId 换不了当前列表。用中文队名搜索再点开。 */
@@ -1994,18 +2068,26 @@ export class FBBrowserWorker {
   }
 
   /** 点页面上的短文字。不点搜索框，搜索框的 click 会把主线程卡住。 */
-  private async clickExactText(label: string): Promise<string> {
+  private async clickExactText(label: string, opts?: { maxMs?: number }): Promise<string> {
+    const maxMs = Math.min(4000, Math.max(200, opts?.maxMs ?? 350));
     return this.evalPage(
       `(() => {
         var want = ${JSON.stringify(label)};
+        var budget = ${maxMs};
         var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         var n = 0;
         var t0 = Date.now();
-        while (w.nextNode() && n++ < 5000) {
-          if ((n & 127) === 0 && Date.now() - t0 > 350) break;
+        while (w.nextNode() && n++ < 8000) {
+          if ((n & 127) === 0 && Date.now() - t0 > budget) break;
           var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
           if (!t) continue;
-          var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
+          var hit = t === want;
+          if (!hit && (want === "滚球" || want === "早盘" || want === "滚球盘")) {
+            hit = t.indexOf(want) >= 0 && t.length <= want.length + 6;
+          }
+          if (!hit && want.length >= 2) {
+            hit = t.indexOf(want) >= 0 && t.length <= want.length + 14;
+          }
           if (!hit) continue;
           var el = w.currentNode.parentElement;
           if (!el) continue;
@@ -2024,7 +2106,7 @@ export class FBBrowserWorker {
           for (var i = 0; i < 3 && upEl.parentElement; i++) {
             if (!upEl.parentElement.offsetParent) break;
             var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
-            if (pt.length > want.length + 6) break;
+            if (pt.length > want.length + 16) break;
             upEl = upEl.parentElement;
             target = upEl;
           }
@@ -2033,7 +2115,7 @@ export class FBBrowserWorker {
         }
         return "miss " + want;
       })()`,
-      2500,
+      maxMs + 800,
     );
   }
 
@@ -2059,7 +2141,7 @@ export class FBBrowserWorker {
       var scan = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       var seen = 0;
       while (scan.nextNode() && seen++ < 8000 && !anchor) {
-        if ((seen & 127) === 0 && Date.now() - t0 > 500) break;
+        if ((seen & 127) === 0 && Date.now() - t0 > 2200) break;
         var raw = scan.currentNode.nodeValue || "";
         if (raw.length < 2 || raw.length > 24) continue;
         var t = raw.trim();
