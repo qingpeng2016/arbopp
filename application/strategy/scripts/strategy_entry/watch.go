@@ -236,7 +236,20 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.OrderCount(), w.entry.Params().MaxOrderCount
 		},
-		BookAgeMs:        w.bookAgeMs,
+		BookAgeMs: w.bookAgeMs,
+		FBLegMarketLocked: func(outcomeIndex int) (bool, string) {
+			if w.entry == nil || w.entry.fbExecutor == nil || outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
+				return false, ""
+			}
+			locked, detail, err := CheckFBLegMarketLocked(w.Ctx, w.entry.fbExecutor, &w.Outcomes[outcomeIndex])
+			if err != nil {
+				if detail == "" {
+					detail = err.Error()
+				}
+				return true, detail
+			}
+			return locked, detail
+		},
 		FireTimeListJSON: w.fireTimeListJSON,
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {

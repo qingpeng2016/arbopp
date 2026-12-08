@@ -76,6 +76,10 @@ type Entry struct {
 	fireLatOnextwo   *DetectLatency
 	fbPrewarmMu      sync.Mutex
 	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
+	fbCalibMu        sync.Mutex
+	fbCalibAt        time.Time // last successful「我的关注」独赢位校准
+	fbCalibRunning   bool
+	fbCalibNotifyAt  time.Time
 }
 
 type running struct {
@@ -598,6 +602,18 @@ func (e *Entry) loop(ctx context.Context) {
 		defer func() {
 			cancelPoll()
 			<-pollDone
+		}()
+	}
+	if e.fbExecutor != nil {
+		calibCtx, cancelCalib := context.WithCancel(ctx)
+		calibDone := make(chan struct{})
+		go func() {
+			defer close(calibDone)
+			e.runFBCalibrateLoop(calibCtx)
+		}()
+		defer func() {
+			cancelCalib()
+			<-calibDone
 		}()
 	}
 	httpCtx, cancelHTTP := context.WithCancel(ctx)

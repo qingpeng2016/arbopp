@@ -68,6 +68,18 @@ func (c *ExecutorClient) PrewarmMatch(ctx context.Context, req entity.FBPrewarmR
 	return c.doJSON(ctx, http.MethodPost, "/v1/fb/arm-trio", req, &out)
 }
 
+func (c *ExecutorClient) CalibrateFavorites(ctx context.Context) (entity.FBCalibrateFavoritesResp, error) {
+	var out entity.FBCalibrateFavoritesResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *ExecutorClient) MarketLocked(ctx context.Context, req entity.FBMarketLockReq) (entity.FBMarketLockResp, error) {
+	var out entity.FBMarketLockResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/market-locked", req, &out)
+	return out, err
+}
+
 func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body any, dst any) error {
 	var r io.Reader
 	if body != nil {

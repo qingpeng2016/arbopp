@@ -63,7 +63,9 @@ type Ops struct {
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
-	BookAgeMs              func(platform string) int64
+	BookAgeMs func(platform string) int64
+	// FBLegMarketLocked Fire 前查 FB 腿是否封盘；true=不得发任意腿。
+	FBLegMarketLocked func(outcomeIndex int) (locked bool, reason string)
 	ResolveFireOpportunity FireOpportunityResolver
 	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type；triggerUnixMs=本次 WS 触发毫秒时间戳。
 	WithFireArbID FireWindow

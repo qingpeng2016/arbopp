@@ -12,4 +12,6 @@ type FBExecutorRepo interface {
 	PlaceBet(ctx context.Context, req entity.FBPlaceBetReq) (entity.FBPlaceBetResp, error)
 	GetOrderStatus(ctx context.Context, clientOrderID string) (entity.FBOrderStatusResp, error)
 	PrewarmMatch(ctx context.Context, req entity.FBPrewarmReq) error
+	CalibrateFavorites(ctx context.Context) (entity.FBCalibrateFavoritesResp, error)
+	MarketLocked(ctx context.Context, req entity.FBMarketLockReq) (entity.FBMarketLockResp, error)
 }

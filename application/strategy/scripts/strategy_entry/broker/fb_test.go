@@ -39,6 +39,14 @@ func (s *stubFBExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) 
 	return nil
 }
 
+func (s *stubFBExecutor) CalibrateFavorites(context.Context) (httpentity.FBCalibrateFavoritesResp, error) {
+	return httpentity.FBCalibrateFavoritesResp{}, nil
+}
+
+func (s *stubFBExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) (httpentity.FBMarketLockResp, error) {
+	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
+}
+
 func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}

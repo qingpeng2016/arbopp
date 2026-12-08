@@ -74,13 +74,13 @@ func fbPrewarmReqFromWatch(w *watch) (httpentity.FBPrewarmReq, bool) {
 		_ = json.Unmarshal([]byte(*oc.Config), &cfg)
 	}
 	req := httpentity.FBPrewarmReq{
-		MatchID:    sel.MatchID,
-		LeagueID:   cfg.LeagueID,
-		MatchName:  deref(oc.MarketName),
-		OutcomeName: deref(oc.OutcomeName),
-		LeagueName: deref(oc.Competition),
-		MarketID:   sel.MarketID,
-		PinSelection: true,
+		MatchID:       sel.MatchID,
+		LeagueID:      cfg.LeagueID,
+		MatchName:     deref(oc.MarketName),
+		OutcomeName:   deref(oc.OutcomeName),
+		LeagueName:    deref(oc.Competition),
+		MarketID:      sel.MarketID,
+		PinSelection:  true,
 		SelectionType: pickFBPrewarmSelection(w, sel.MatchID),
 	}
 	return req, req.MatchID > 0

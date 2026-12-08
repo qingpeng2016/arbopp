@@ -12,6 +12,9 @@ import type {
   FBPlaceBetReq,
   FBPlaceBetResp,
   FBPlaceBetTiming,
+  FBCalibrateFavoritesResp,
+  FBFavoriteCalibMatch,
+  FBFavoriteCalibSlot,
   FBMarketLockReq,
   FBMarketLockResp,
   FBPrewarmReq,
@@ -127,6 +130,9 @@ export class FBBrowserWorker {
   /** arm 打开的页面。点选失败也留着，避免刚打开就被关掉。 */
   private heldPages: Page[] = [];
   private allowExtraPages = false;
+  /** 「我的关注」校准：match_id → 独赢三格位置（viewport 中心，下单时先滚到行再点）。 */
+  private favoritesCalib = new Map<number, FBFavoriteCalibMatch>();
+  private favoritesCalibAtMs = 0;
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
@@ -685,6 +691,232 @@ export class FBBrowserWorker {
     }
   }
 
+  async calibrateFavorites(): Promise<FBCalibrateFavoritesResp> {
+    if (this.state === "BOOTING") {
+      return { ok: false, matches: [], cached_count: 0, reason: "worker booting" };
+    }
+    if (!this.page) return { ok: false, matches: [], cached_count: 0, reason: "page not initialized" };
+    return this.runSerialized(() => this.calibrateFavoritesLocked());
+  }
+
+  private async calibrateFavoritesLocked(): Promise<FBCalibrateFavoritesResp> {
+    if (!this.page) return { ok: false, matches: [], cached_count: 0, reason: "page not initialized" };
+    if (!(await this.ensureHomeSession())) {
+      return { ok: false, matches: [], cached_count: 0, reason: "NEED_AUTH" };
+    }
+    this.busy = true;
+    const prevState = this.state;
+    this.state = "BUSY";
+    try {
+      const idsRaw = String(
+        await this.page.evaluate(`(() => {
+          var data = {};
+          try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) {}
+          var ids = [];
+          for (var k in data) {
+            if (!Object.prototype.hasOwnProperty.call(data, k)) continue;
+            var arr = data[k] || [];
+            for (var i = 0; i < arr.length; i++) ids.push(Number(arr[i]));
+          }
+          return JSON.stringify(Array.from(new Set(ids)).filter(function (n) { return n > 0; }));
+        })()`),
+      );
+      const matchIds = JSON.parse(idsRaw) as number[];
+      if (!matchIds.length) {
+        return { ok: false, matches: [], cached_count: 0, reason: "no favorites in localStorage" };
+      }
+      const roster: Array<{ id: number; home: string; away: string; league: string }> = [];
+      for (const id of matchIds) {
+        const t = await this.lookupFavoriteMatch(id);
+        if (t.home && t.away) {
+          roster.push({ id, home: t.home, away: t.away, league: t.league });
+          this.jumpTeamNames.set(id, [t.home, t.away]);
+        }
+      }
+      if (!roster.length) {
+        return { ok: false, matches: [], cached_count: 0, reason: "could not resolve favorite match names" };
+      }
+      const scannedRaw = String(
+        await this.page.evaluate(`(async () => {
+          var roster = ${JSON.stringify(roster.map((r) => ({ id: r.id, home: r.home, away: r.away })))};
+          function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+          function inSlip(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              var cls = String(p.className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function clickExact(want) {
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 4000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== want) continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              el.click();
+              return true;
+            }
+            return false;
+          }
+          function findAnchor(home, away) {
+            var nh = norm(home), na = norm(away);
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+            var best = null, bestArea = 1e15;
+            for (var ri = 0; ri < rows.length; ri++) {
+              var el = rows[ri];
+              if (!el.offsetParent || inSlip(el)) continue;
+              var t = norm(el.innerText || "");
+              if (t.indexOf(nh) < 0) continue;
+              if (na && t.indexOf(na) < 0) continue;
+              var r = el.getBoundingClientRect();
+              if (r.height < 36 || r.height > 280 || r.width < 120) continue;
+              var area = r.width * r.height;
+              if (area < bestArea) { best = el; bestArea = area; }
+            }
+            return best;
+          }
+          function columnWithLocks(teamEl) {
+            var tr = teamEl.getBoundingClientRect();
+            var headers = [];
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 8000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              var hr = el.getBoundingClientRect();
+              if (hr.bottom > tr.top + 24) continue;
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
+            }
+            headers.sort(function (a, b) { return b.bottom - a.bottom; });
+            var header = headers[0];
+            if (!header) return [];
+            var slots = [];
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 8000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.top < tr.top - 16 || r.top > tr.top + 130) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
+              slots.push({ y: r.top, kind: "odds", el: node, v: v });
+            }
+            var locks = document.querySelectorAll(".is-lock, i.icon-lock");
+            for (var li = 0; li < locks.length; li++) {
+              var lk = locks[li];
+              var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
+              if (!host || !host.offsetParent || inSlip(host)) continue;
+              var lr = host.getBoundingClientRect();
+              if (lr.top < tr.top - 16 || lr.top > tr.top + 130) continue;
+              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 56) continue;
+              slots.push({ y: lr.top, kind: "lock", el: host, v: "" });
+            }
+            slots.sort(function (a, b) { return a.y - b.y; });
+            var out = [];
+            for (var k = 0; k < slots.length; k++) {
+              var last = out[out.length - 1];
+              if (last && Math.abs(last.y - slots[k].y) < 10) continue;
+              out.push(slots[k]);
+              if (out.length >= 3) break;
+            }
+            return out;
+          }
+          clickExact("我的关注");
+          await sleep(600);
+          var labels = ["YES", "NO", "和"];
+          var sides = ["主", "客", "和"];
+          var matches = [];
+          for (var mi = 0; mi < roster.length; mi++) {
+            var row = roster[mi];
+            var anchor = findAnchor(row.home, row.away);
+            if (!anchor) {
+              matches.push({ match_id: row.id, home: row.home, away: row.away, on_screen: false, slots: [], reason: "row not visible" });
+              continue;
+            }
+            anchor.scrollIntoView({ block: "center" });
+            await sleep(120);
+            anchor = findAnchor(row.home, row.away) || anchor;
+            var col = columnWithLocks(anchor);
+            var slots = [];
+            for (var si = 1; si <= 3; si++) {
+              var cell = col[si - 1];
+              if (!cell) {
+                slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
+                continue;
+              }
+              var br = cell.el.getBoundingClientRect();
+              slots.push({
+                selection_type: si,
+                label: labels[si - 1],
+                side: sides[si - 1],
+                kind: cell.kind,
+                locked: cell.kind === "lock",
+                odds: cell.v || "",
+                click_x: Math.round(br.left + br.width / 2),
+                click_y: Math.round(br.top + br.height / 2),
+              });
+            }
+            matches.push({ match_id: row.id, home: row.home, away: row.away, on_screen: true, slots: slots });
+          }
+          return JSON.stringify({ ok: true, matches: matches });
+        })()`),
+      );
+      let parsed: { ok?: boolean; matches?: Array<{
+        match_id: number;
+        home: string;
+        away: string;
+        on_screen: boolean;
+        slots: FBFavoriteCalibSlot[];
+        reason?: string;
+      }> } = {};
+      try {
+        parsed = JSON.parse(scannedRaw);
+      } catch {
+        return { ok: false, matches: [], cached_count: 0, reason: scannedRaw.slice(0, 200) };
+      }
+      const scanned = parsed.matches || [];
+      const outMatches: FBFavoriteCalibMatch[] = [];
+      this.favoritesCalib.clear();
+      for (const m of scanned) {
+        const meta = roster.find((r) => r.id === m.match_id);
+        const entry: FBFavoriteCalibMatch = {
+          match_id: m.match_id,
+          home: m.home,
+          away: m.away,
+          league: meta?.league,
+          on_screen: m.on_screen,
+          slots: m.slots || [],
+          reason: m.reason,
+        };
+        outMatches.push(entry);
+        if (m.on_screen) this.favoritesCalib.set(m.match_id, entry);
+      }
+      this.favoritesCalibAtMs = Date.now();
+      wlog(`calibrate favorites cached=${this.favoritesCalib.size} ids=${[...this.favoritesCalib.keys()].join(",")}`);
+      return {
+        ok: this.favoritesCalib.size > 0,
+        url: this.page.url(),
+        matches: outMatches,
+        cached_count: this.favoritesCalib.size,
+        reason: this.favoritesCalib.size > 0 ? undefined : "no visible favorite rows on screen",
+      };
+    } catch (err) {
+      return { ok: false, matches: [], cached_count: 0, reason: String(err) };
+    } finally {
+      this.busy = false;
+      this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
+    }
+  }
+
   private async quickChineseNames(matchId: number): Promise<{ home: string; away: string }> {
     const cached = this.jumpTeamNames.get(matchId);
     if (cached && hasCJK(cached[0])) return { home: cached[0], away: cached[1] };
@@ -740,7 +972,7 @@ export class FBBrowserWorker {
     }
   }
 
-  private async pinOutcome(page: Page, selection: number, home = "", away = ""): Promise<FBTrioPage> {
+  private async pinOutcome(page: Page, selection: number, home = "", away = "", fast = false): Promise<FBTrioPage> {
     const side: FBTrioPage["side"] = selection === 2 ? "客" : selection === 3 ? "和" : "主";
     const label: FBTrioPage["label"] = selection === 2 ? "NO" : selection === 3 ? "和" : "YES";
     page.setDefaultTimeout(12000);
@@ -752,6 +984,7 @@ export class FBBrowserWorker {
           var sel = ${sel};
           var home = ${JSON.stringify(home)};
           var away = ${JSON.stringify(away)};
+          var fastPin = ${fast ? "true" : "false"};
           function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
           function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
           function inSlip(el) {
@@ -948,7 +1181,7 @@ export class FBBrowserWorker {
           } else {
             col = duoColumn().map(function (c) { return { y: c.y, kind: "odds", el: c.el, v: c.v }; });
           }
-          if (col.length < 3 && home) {
+          if (col.length < 3 && home && !fastPin) {
             clickExact("我的关注");
             await sleep(500);
             for (var n = 0; n < 8 && col.length < 3; n++) {
@@ -956,6 +1189,16 @@ export class FBBrowserWorker {
               col = team ? columnWithLocks(team) : [];
               if (col.length >= 3) break;
               await sleep(200);
+            }
+          } else if (col.length < 3 && home && fastPin) {
+            clickExact("我的关注");
+            await sleep(200);
+            team = findAnchor();
+            if (team) {
+              team.scrollIntoView({ block: "center" });
+              await sleep(120);
+              team = findAnchor() || team;
+              col = columnWithLocks(team);
             }
           }
           if (sel < 1) {
@@ -1178,16 +1421,26 @@ export class FBBrowserWorker {
         });
       }
       const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
-      let named = this.jumpTeamNames.get(req.match_id);
-      if (!named) {
-        const looked = await this.lookupFavoriteMatch(req.match_id);
-        if (looked.home && looked.away) {
-          named = [looked.home, looked.away];
-          this.jumpTeamNames.set(req.match_id, named);
+      const calib = this.favoritesCalib.get(req.match_id);
+      const useFast = Boolean(calib?.on_screen);
+      let home = "";
+      let away = "";
+      if (calib?.on_screen) {
+        home = calib.home;
+        away = calib.away;
+        this.jumpTeamNames.set(req.match_id, [home, away]);
+      } else {
+        let named = this.jumpTeamNames.get(req.match_id);
+        if (!named) {
+          const looked = await this.lookupFavoriteMatch(req.match_id);
+          if (looked.home && looked.away) {
+            named = [looked.home, looked.away];
+            this.jumpTeamNames.set(req.match_id, named);
+          }
         }
+        home = named?.[0] || "";
+        away = named?.[1] || "";
       }
-      const home = named?.[0] || "";
-      const away = named?.[1] || "";
       if (!home) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
@@ -1200,25 +1453,43 @@ export class FBBrowserWorker {
       }
       const tFire = Date.now();
       await this.dismissBetReceipt(this.page);
-      wlog(`fire switch match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side}`);
-      const lockSnap = await this.checkMarketLockedInner({
-        match_id: req.match_id,
-        market_id: req.market_id,
-        market_type: req.market_type,
-        period: req.period,
-        selection_type: req.selection_type,
-      });
-      if (lockSnap.locked) {
-        return this.finish(req, timing, {
-          status: "REJECTED_PRECHECK",
-          platform_order_id: "",
-          accepted_odds: 0,
-          accepted_stake: 0,
-          reject_code: "MARKET_LOCKED",
-          reject_reason: lockSnap.reason || "1X2 selection is locked (封盘)",
+      wlog(`fire switch match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side} fast=${useFast}`);
+      if (useFast) {
+        const slot = calib?.slots.find((s) => s.selection_type === req.selection_type);
+        if (slot?.locked || slot?.kind === "lock" || slot?.kind === "miss") {
+          return this.finish(req, timing, {
+            status: "REJECTED_PRECHECK",
+            platform_order_id: "",
+            accepted_odds: 0,
+            accepted_stake: 0,
+            reject_code: "MARKET_LOCKED",
+            reject_reason: "calibrated slot is locked (封盘)",
+          });
+        }
+      } else {
+        const lockSnap = await this.checkMarketLockedInner({
+          match_id: req.match_id,
+          market_id: req.market_id,
+          market_type: req.market_type,
+          period: req.period,
+          selection_type: req.selection_type,
         });
+        if (lockSnap.locked) {
+          return this.finish(req, timing, {
+            status: "REJECTED_PRECHECK",
+            platform_order_id: "",
+            accepted_odds: 0,
+            accepted_stake: 0,
+            reject_code: "MARKET_LOCKED",
+            reject_reason: lockSnap.reason || "1X2 selection is locked (封盘)",
+          });
+        }
       }
-      const pinned = await this.pinOutcome(this.page, req.selection_type, home, away);
+      let pinned = await this.pinOutcome(this.page, req.selection_type, home, away, useFast);
+      if (!pinned.ok && useFast) {
+        wlog(`fast pin miss match=${req.match_id} fallback slow`);
+        pinned = await this.pinOutcome(this.page, req.selection_type, home, away, false);
+      }
       if (!pinned.ok) {
         const locked = (pinned.reason || "").startsWith("locked=");
         return this.finish(req, timing, {

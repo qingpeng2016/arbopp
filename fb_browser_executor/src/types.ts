@@ -105,6 +105,35 @@ export interface FBTrioResp {
   reason?: string;
 }
 
+export interface FBFavoriteCalibSlot {
+  selection_type: number;
+  label: "YES" | "NO" | "和";
+  side: "主" | "客" | "和";
+  kind: "odds" | "lock" | "miss";
+  locked: boolean;
+  odds?: string;
+  click_x?: number;
+  click_y?: number;
+}
+
+export interface FBFavoriteCalibMatch {
+  match_id: number;
+  home: string;
+  away: string;
+  league?: string;
+  on_screen: boolean;
+  slots: FBFavoriteCalibSlot[];
+  reason?: string;
+}
+
+export interface FBCalibrateFavoritesResp {
+  ok: boolean;
+  url?: string;
+  matches: FBFavoriteCalibMatch[];
+  cached_count: number;
+  reason?: string;
+}
+
 export interface FBMarketLockReq {
   match_id: number;
   market_id?: number;

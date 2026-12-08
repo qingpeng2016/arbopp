@@ -90,6 +90,58 @@ type FBPrewarmReq struct {
 	PinSelection  bool   `json:"pin_selection,omitempty"`
 }
 
+type FBFavoriteCalibSlot struct {
+	SelectionType int     `json:"selection_type"`
+	Label         string  `json:"label"`
+	Side          string  `json:"side"`
+	Kind          string  `json:"kind"`
+	Locked        bool    `json:"locked"`
+	Odds          string  `json:"odds,omitempty"`
+	ClickX        int     `json:"click_x,omitempty"`
+	ClickY        int     `json:"click_y,omitempty"`
+}
+
+type FBFavoriteCalibMatch struct {
+	MatchID  int64                  `json:"match_id"`
+	Home     string                 `json:"home"`
+	Away     string                 `json:"away"`
+	League   string                 `json:"league,omitempty"`
+	OnScreen bool                   `json:"on_screen"`
+	Slots    []FBFavoriteCalibSlot  `json:"slots"`
+	Reason   string                 `json:"reason,omitempty"`
+}
+
+type FBMarketLockReq struct {
+	MatchID       int64 `json:"match_id"`
+	MarketID      int64 `json:"market_id,omitempty"`
+	MarketType    int   `json:"market_type,omitempty"`
+	Period        int   `json:"period,omitempty"`
+	SelectionType int   `json:"selection_type"`
+}
+
+type FBMarketLockResp struct {
+	OK            bool    `json:"ok"`
+	MatchID       int64   `json:"match_id"`
+	SelectionType int     `json:"selection_type"`
+	Locked        bool    `json:"locked"`
+	Home          string  `json:"home,omitempty"`
+	Away          string  `json:"away,omitempty"`
+	MarketID      int64   `json:"market_id,omitempty"`
+	SaleStatus    int     `json:"sale_status,omitempty"`
+	Odds          float64 `json:"odds,omitempty"`
+	APILocked     bool    `json:"api_locked,omitempty"`
+	UILocked      bool    `json:"ui_locked,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+}
+
+type FBCalibrateFavoritesResp struct {
+	OK          bool                   `json:"ok"`
+	URL         string                 `json:"url,omitempty"`
+	Matches     []FBFavoriteCalibMatch `json:"matches"`
+	CachedCount int                    `json:"cached_count"`
+	Reason      string                 `json:"reason,omitempty"`
+}
+
 type FBExecutorHealthResp struct {
 	OK               bool   `json:"ok"`
 	State            string `json:"state"`

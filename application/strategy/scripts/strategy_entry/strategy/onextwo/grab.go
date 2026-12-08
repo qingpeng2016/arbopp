@@ -120,10 +120,18 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
+	fbMarketBlocked := false
+	fbMarketBlockReason := ""
+	if tradeOK && !tradeMock && !openBlocked {
+		if blocked, why := yesno.BlockFireIfFBLegLocked(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); blocked {
+			fbMarketBlocked = true
+			fbMarketBlockReason = why
+		}
+	}
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked && ctx.Err() == nil {
+	if tradeOK && !openBlocked && !fbMarketBlocked && ctx.Err() == nil {
 		if yesno.GlobalFireLockEnabled(&r.w.Ops) {
 			if !yesno.TryAcquireGlobalFire(&r.w.Ops) {
 				globalFireBlocked = true
@@ -241,6 +249,11 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "global_fire_lock_held"
 		case fireIntervalBlocked:
 			reason = "fire_min_interval"
+		case fbMarketBlocked:
+			reason = "fb_market_locked"
+			if fbMarketBlockReason != "" {
+				reason = "fb_market_locked:" + fbMarketBlockReason
+			}
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:

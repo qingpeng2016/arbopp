@@ -72,6 +72,14 @@ func (fbTestExecutor) GetOrderStatus(context.Context, string) (httpentity.FBOrde
 
 func (fbTestExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) error { return nil }
 
+func (fbTestExecutor) CalibrateFavorites(context.Context) (httpentity.FBCalibrateFavoritesResp, error) {
+	return httpentity.FBCalibrateFavoritesResp{}, nil
+}
+
+func (fbTestExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) (httpentity.FBMarketLockResp, error) {
+	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
+}
+
 type fbStrategyOrders struct {
 	repository.ArbBinaryOrderRepo
 	rows []*entity.ArbBinaryOrder
