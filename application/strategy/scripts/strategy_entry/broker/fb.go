@@ -89,7 +89,8 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 	}
 	deadline := opts.DeadlineMS
 	if deadline <= 0 {
-		deadline = 35_000
+		// 触发后只走已预热注单的亚秒提交；未预热应立刻 SLIP_NOT_READY。
+		deadline = 5_000
 	}
 	req := httpentity.FBPlaceBetReq{
 		ClientOrderID:    out.ClientOrderID,

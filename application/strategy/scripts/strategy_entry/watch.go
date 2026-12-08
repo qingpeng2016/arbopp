@@ -142,14 +142,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 	}
 	if len(w.fbSelections) > 0 && e != nil && e.fbExecutor != nil {
 		go func() {
-			t := time.NewTimer(3 * time.Second)
-			defer t.Stop()
-			select {
-			case <-w.Ctx.Done():
-				return
-			case <-t.C:
-				e.maybePrewarmFBWatch(w)
-			}
+			e.maybePrewarmFBWatch(w)
 		}()
 	}
 	w.Ops = watchgroup.Ops{

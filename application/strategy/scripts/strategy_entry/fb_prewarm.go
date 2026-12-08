@@ -10,7 +10,7 @@ import (
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
-const fbPrewarmCooldown = 45 * time.Second
+const fbPrewarmCooldown = 8 * time.Second
 
 func (e *Entry) maybePrewarmFBWatch(w *watch) {
 	if e == nil || e.fbExecutor == nil || w == nil || len(w.fbSelections) == 0 || w.Ctx.Err() != nil {
@@ -36,7 +36,7 @@ func (e *Entry) maybePrewarmFBWatch(w *watch) {
 		parent = context.Background()
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 		defer cancel()
 		_ = e.fbExecutor.PrewarmMatch(ctx, req)
 	}()

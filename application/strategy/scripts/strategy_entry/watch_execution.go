@@ -88,7 +88,7 @@ func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun
 		buyYes,
 		qty,
 		px,
-		broker.FBSendOpts{MapKey: w.MapKey, DryRun: dryRun},
+		broker.FBSendOpts{MapKey: w.MapKey, DryRun: dryRun, DeadlineMS: 5_000},
 	)
 	if res.Timing.KnownMS == 0 && err == nil {
 		now := time.Now().UnixMilli()

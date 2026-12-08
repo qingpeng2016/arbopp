@@ -116,6 +116,8 @@ export class FBBrowserWorker {
   private jumpTeamNames = new Map<number, [string, string]>();
   private jumpLeagueNames = new Map<number, string>();
   private jumpBeginAt = new Map<number, number>();
+  /** prewarm 已点好 1X2、左侧注单就绪，触发时亚秒提交 */
+  private slipPinned: { matchId: number; selection: number; atMs: number } | null = null;
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
@@ -347,10 +349,14 @@ export class FBBrowserWorker {
   }
 
   private async prewarmInner(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
+    if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
+    return this.runSerialized(() => this.prewarmInnerLocked(req));
+  }
+
+  private async prewarmInnerLocked(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
     if (this.busy) {
       return { ok: false, url: this.page?.url() || "", reason: "worker busy (place-bet in progress)" };
     }
-    if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
     try {
       if (!(await this.ensureHomeSession())) {
         return {
@@ -359,12 +365,47 @@ export class FBBrowserWorker {
           reason: "NEED_AUTH: open fb.vip home in noVNC and log in once",
         };
       }
-      const nPages = this.context.pages().filter((p) => !p.isClosed()).length;
+      const ctx = this.context;
+      if (!ctx) return { ok: false, url: "", reason: "page not initialized" };
+      const nPages = ctx.pages().filter((p) => !p.isClosed()).length;
       if (nPages > 1) {
         await this.closeExtraPages();
       }
-      // 单页模式：预热只保登录。切比赛 / 点 1X2 放到 place-bet，避免两场互相抢页面。
-      return { ok: true, url: this.page?.url() || "" };
+      const selType = req.selection_type ?? 0;
+      if (!req.pin_selection && (selType < 1 || selType > 3)) {
+        return { ok: true, url: this.page?.url() || "" };
+      }
+      const sel = selType >= 1 && selType <= 3 ? selType : 1;
+      const pinReq: FBPlaceBetReq = {
+        client_order_id: `prewarm-${req.match_id}-${sel}`,
+        match_id: req.match_id,
+        league_id: req.league_id ?? 0,
+        market_id: req.market_id || 0,
+        market_type: 1005,
+        period: 1001,
+        selection_type: sel,
+        stake: 10,
+        expected_odds: 2,
+        min_odds: 1.01,
+        dry_run: true,
+        stop_before_submit: true,
+        match_name: req.match_name,
+        outcome_name: req.outcome_name,
+        league_name: req.league_name,
+        deadline_ms: 90_000,
+      };
+      this.activeMatchId = req.match_id;
+      const detail = await this.placeOnPage(pinReq);
+      wlog(`prewarm pin match=${req.match_id} sel=${sel} detail=${detail}`);
+      const ok = detail.startsWith("clicked=") || (detail.includes("stopped") && detail.includes("clicked="));
+      const slipN = await this.betSlipItemCount();
+      if (ok || slipN > 0) {
+        this.slipPinned = { matchId: req.match_id, selection: sel, atMs: Date.now() };
+        wlog(`prewarm pinned match=${req.match_id} sel=${sel} slip_items=${slipN} detail=${detail.slice(0, 80)}`);
+        return { ok: true, url: this.page?.url() || "" };
+      }
+      this.slipPinned = null;
+      return { ok: false, url: this.page?.url() || "", reason: detail || "pin slip failed" };
     } catch (err) {
       return { ok: false, url: this.page?.url() || "", reason: String(err) };
     }
@@ -446,25 +487,19 @@ export class FBBrowserWorker {
         });
       }
 
-      let liveQuote: FBLiveQuoteSnap | undefined;
-      let quoteRec: SniffRecord | null = null;
-      // 不在点击前读右侧 menu-betting-box。那次 evaluate 一旦被 race 丢掉，
-      // 会占住 CDP，后面的找赔率脚本全部超时，订单就变成 ODDS_BUTTON_NOT_FOUND。
-      let betSlipVerify: FBBetSlipVerify | null = null;
-      const slipReady = false;
+      const slipReady = await this.slipReadyFor(req);
 
       if (slipReady) {
         timing.nav_done_ms = recvMs;
-        timing.quote_verified_ms = Date.now();
-      } else {
-        const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
-        wlog(`click-first match=${req.match_id} league=${req.league_id || 0} sel=${req.selection_type} url=${this.page?.url() || ""}`);
-        let clickDetail = await this.placeOnPage(req);
-        timing.nav_done_ms = Date.now();
-        wlog(`placeOnPage=${clickDetail} match=${req.match_id}`);
-        if (clickDetail === "yes") {
+        timing.quote_verified_ms = recvMs;
+        wlog(`fast-path submit match=${req.match_id} sel=${req.selection_type}`);
+        let ok =
+          (await this.fastSubmitSlip(req.stake, req.selection_type)) ||
+          (await this.submitLeftSlip(req.stake, req.selection_type));
+        if (ok) {
           timing.submit_click_ms = Date.now();
-          wlog(`left slip 投注成功 client=${req.client_order_id}`);
+          this.slipPinned = null;
+          wlog(`fast-path 投注成功 client=${req.client_order_id}`);
           return this.finish(req, timing, {
             status: "CONFIRMED",
             platform_order_id: `DOM_${req.client_order_id}`,
@@ -472,381 +507,26 @@ export class FBBrowserWorker {
             accepted_stake: req.stake,
           });
         }
-        let clicked = clickDetail.startsWith("clicked=");
-        if (!clicked) {
-          return this.finish(req, timing, {
-            status: "REJECTED_PRECHECK",
-            platform_order_id: "",
-            accepted_odds: 0,
-            accepted_stake: 0,
-            reject_code: "ODDS_BUTTON_NOT_FOUND",
-            reject_reason: `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type}, ${clickDetail})`,
-          });
-        }
-        if (await this.submitLeftSlip(req.stake, req.selection_type)) {
-          timing.submit_click_ms = Date.now();
-          wlog(`left slip 投注成功 client=${req.client_order_id}`);
-          return this.finish(req, timing, {
-            status: "CONFIRMED",
-            platform_order_id: `DOM_${req.client_order_id}`,
-            accepted_odds: req.expected_odds,
-            accepted_stake: req.stake,
-          });
-        }
-        // 点到了但注单没开：再点一次。已经选中的格子再点会取消，所以只在提交失败时重试。
-        clickDetail = await this.clickOddsByKeyword(req);
-        clicked = clickDetail.startsWith("clicked=");
-        wlog(`retry clicked=${clicked} detail=${clickDetail}`);
-        if (clicked && (await this.submitLeftSlip(req.stake, req.selection_type))) {
-          timing.submit_click_ms = Date.now();
-          wlog(`left slip 投注成功 client=${req.client_order_id}`);
-          return this.finish(req, timing, {
-            status: "CONFIRMED",
-            platform_order_id: `DOM_${req.client_order_id}`,
-            accepted_odds: req.expected_odds,
-            accepted_stake: req.stake,
-          });
-        }
-        if (!clicked) {
-          return this.finish(req, timing, {
-            status: "REJECTED_PRECHECK",
-            platform_order_id: "",
-            accepted_odds: 0,
-            accepted_stake: 0,
-            reject_code: "ODDS_BUTTON_NOT_FOUND",
-            reject_reason: `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type}, ${clickDetail})`,
-          });
-        }
+        this.slipPinned = null;
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "SUBMIT_BUTTON_NOT_FOUND",
-          reject_reason: "clicked 1X2 but 确认投注 was not on the left slip",
-        });
-
-        await this.page
-          .locator(".menu-betting-box .straight-bet-item-info")
-          .first()
-          .waitFor({ state: "visible", timeout: 3000 })
-          .catch(() => {});
-
-        await this.ensureSingleBetTab();
-
-        const [qRec, slip] = await Promise.all([
-          Promise.race([quotePromise, sleep(200).then(() => null)]),
-          this.readBetSlipVerify(),
-        ]);
-        quoteRec = qRec;
-        betSlipVerify = slip;
-        if (quoteRec) {
-          liveQuote = extractFBLiveQuote(quoteRec, req.market_id, req.selection_type) ?? undefined;
-        }
-        timing.quote_verified_ms = Date.now();
-      }
-
-      // Hard verification 1: BetSlip DOM readback (guarantees exact match + 独赢 + 主/客/和 + single item!)
-      if (!betSlipVerify || betSlipVerify.item_count === 0) {
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "BETSLIP_EMPTY",
-          "clicked odds button but BetSlip did not open with a selection",
-          liveQuote,
-          betSlipVerify ?? undefined,
-        );
-      }
-      if (betSlipVerify.item_count > 1) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "MULTI_SLIP_ABORT",
-          `betslip has ${betSlipVerify.item_count} items, refusing parlay`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      const [homeTeam, awayTeam] = this.resolveTeamPair(req.match_id, req.match_name);
-      const [enHome, enAway] = splitMatchTeams(req.match_name);
-      const matchOk =
-        !betSlipVerify.match_text ||
-        (homeTeam && betSlipVerify.match_text.includes(homeTeam)) ||
-        (awayTeam && betSlipVerify.match_text.includes(awayTeam)) ||
-        (enHome && betSlipVerify.match_text.includes(enHome)) ||
-        (enAway && betSlipVerify.match_text.includes(enAway));
-      if (homeTeam && !matchOk) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "MATCH_MISMATCH",
-          `betslip match="${betSlipVerify.match_text}" does not match expected="${req.match_name}"`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      // Guard against Esports / Virtual Soccer colliding with real leagues (abbrev vs full name is OK).
-      if (req.league_name && betSlipVerify.league_text) {
-        const wantLeague = req.league_name.trim();
-        const gotLeague = betSlipVerify.league_text.trim();
-        const virtualRe = /EAFC|FIFA|电竞|虚拟|VS-FB|eSoccer/i;
-        const leagueConflict = virtualRe.test(gotLeague) && !virtualRe.test(wantLeague);
-        if (leagueConflict) {
-          await this.clearBetSlip();
-          return await this.failWithScreenshot(
-            req,
-            timing,
-            "REJECTED_PRECHECK",
-            "LEAGUE_MISMATCH",
-            `betslip league="${gotLeague}" conflicts with expected="${wantLeague}"`,
-            liveQuote,
-            betSlipVerify,
-          );
-        }
-      }
-
-      const wantOptKeywords = expectedOptionKeywords(req.selection_type);
-      if (wantOptKeywords.length > 0 && betSlipVerify.option_text) {
-        const optMatched = wantOptKeywords.some((kw) => betSlipVerify.option_text.includes(kw));
-        if (!optMatched) {
-          await this.clearBetSlip();
-          return await this.failWithScreenshot(
-            req,
-            timing,
-            "REJECTED_PRECHECK",
-            "SELECTION_MISMATCH",
-            `betslip option="${betSlipVerify.option_text}", want selection_type=${req.selection_type}`,
-            liveQuote,
-            betSlipVerify,
-          );
-        }
-      }
-
-      const effectiveOdds = liveQuote?.odds || betSlipVerify.odds;
-      const effectiveMinStake = liveQuote?.min_stake || betSlipVerify.min_stake;
-      const effectiveMaxStake = liveQuote?.max_stake || betSlipVerify.max_stake;
-
-      if (liveQuote && liveQuote.sale_status !== 1) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "MARKET_SUSPENDED",
-          `sale_status=${liveQuote.sale_status}`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-      if (req.min_odds > 0 && effectiveOdds > 0 && effectiveOdds < req.min_odds) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "ODDS_BELOW_MIN",
-          `live_odds=${effectiveOdds} < min_odds=${req.min_odds}`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-      if (effectiveMinStake > 0 && req.stake < effectiveMinStake) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "STAKE_BELOW_MIN",
-          `stake=${req.stake} < min_stake=${effectiveMinStake}`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-      if (effectiveMaxStake > 0 && req.stake > effectiveMaxStake) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "STAKE_ABOVE_MAX",
-          `stake=${req.stake} > max_stake=${effectiveMaxStake}`,
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      // Stage 5: Fill stake with real keyboard events
-      const stakeOk = await this.fillStakeInput(req.stake);
-      if (!stakeOk) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "STAKE_INPUT_FAILED",
-          "failed to locate or verify stake input in betslip",
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      // Stage 6A: 只有 stop_before_submit 才停。fb.vip 是模拟盘也要真点「确认投注」。
-      const pageUrl = this.page.url();
-      const onFbVip = this.isFbVipHost(pageUrl);
-      const deferSubmit = Boolean(req.stop_before_submit) || (Boolean(req.dry_run) && !onFbVip);
-      if (deferSubmit) {
-        await sleep(180);
-        const screenshot = await this.forensics.captureScreenshot(this.page, req.client_order_id, "dryrun");
-        await this.clearBetSlip();
-        return this.finish(req, timing, {
-          status: "DRY_RUN_READY",
-          platform_order_id: "",
-          accepted_odds: effectiveOdds || req.expected_odds,
-          accepted_stake: req.stake,
-          live_quote: liveQuote,
-          betslip_verify: betSlipVerify,
-          screenshot_path: screenshot,
+          reject_code: "SLIP_FAST_PATH_FAILED",
+          reject_reason: "prewarmed slip present but stake/submit failed; rerun prewarm",
         });
       }
 
-      await this.refreshSessionState();
-      if (!this.loggedIn) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "NOT_LOGGED_IN",
-          "FB session is not logged in (submit on fb.vip requires login)",
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      if (Date.now() > deadlineAt) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "DEADLINE_EXCEEDED",
-          "timeout before clicking submit",
-          liveQuote,
-          betSlipVerify,
-        );
-      }
-
-      // Stage 6B: Live Submit — race CDP real HTTP response AND .betting-receipt DOM confirmation
-      const remainingMs = Math.max(2000, deadlineAt - Date.now());
-      const betRespPromise = this.sniffer.waitFor("bet", remainingMs).catch(() => null);
-      const receiptDomPromise = this.waitForBetReceiptDom(remainingMs);
-
-      const submitBtn = await Promise.race([
-        this.firstVisible(this.selectors.selectors.submitButton, 1200),
-        sleep(1500).then(() => null),
-      ]);
-      if (!submitBtn) {
-        const clickedSubmit = await Promise.race([
-          this.page.evaluate(() => {
-            const btn = document.querySelector(".menu-betting-box .submit-btn") as HTMLElement | null;
-            if (!btn) return false;
-            btn.click();
-            return true;
-          }),
-          sleep(800).then(() => false),
-        ]).catch(() => false);
-        if (!clickedSubmit) {
-          await this.clearBetSlip();
-          return await this.failWithScreenshot(
-            req,
-            timing,
-            "REJECTED_PRECHECK",
-            "SUBMIT_BUTTON_NOT_FOUND",
-            "could not find .submit-btn in betslip",
-            liveQuote,
-            betSlipVerify,
-          );
-        }
-        timing.submit_click_ms = Date.now();
-        wlog(`clicking 确认投注 via evaluate client=${req.client_order_id}`);
-      } else {
-        timing.submit_click_ms = Date.now();
-        wlog(
-          `clicking 确认投注 client=${req.client_order_id} stake=${req.stake} dry_run=${Boolean(req.dry_run)} fb.vip=${onFbVip}`,
-        );
-        await submitBtn.click({ delay: jitter(25, 65) });
-      }
-
-      const firstHit = await Promise.race([
-        betRespPromise.then((rec) => (rec ? ({ kind: "http" as const, rec }) : null)),
-        receiptDomPromise.then((dom) => (dom ? ({ kind: "dom" as const, dom }) : null)),
-      ]);
-
-      // If DOM receipt appeared first, give real HTTP response a brief 350ms window so live-money sites still prefer HTTP orderId
-      let betRec = firstHit?.kind === "http" ? firstHit.rec : null;
-      if (!betRec && firstHit?.kind === "dom") {
-        betRec = await Promise.race([betRespPromise, sleep(350).then(() => null)]);
-      }
-      timing.exchange_ms = Date.now();
-
-      if (betRec) {
-        const parsed = parseFBBetSubmitResponse(betRec, req.stake, effectiveOdds || req.expected_odds);
-        const screenshot = await this.forensics.captureScreenshot(
-          this.page,
-          req.client_order_id,
-          parsed.status.toLowerCase(),
-        );
-        await this.clearBetSlip();
-        return this.finish(req, timing, {
-          status: parsed.status,
-          platform_order_id: parsed.platformOrderId,
-          accepted_odds: parsed.acceptedOdds,
-          accepted_stake: parsed.acceptedStake,
-          reject_code: parsed.rejectCode || undefined,
-          reject_reason: parsed.rejectReason || undefined,
-          live_quote: liveQuote,
-          betslip_verify: betSlipVerify,
-          screenshot_path: screenshot,
-        });
-      }
-
-      if (firstHit?.kind === "dom") {
-        const dom = firstHit.dom;
-        const screenshot = await this.forensics.captureScreenshot(
-          this.page,
-          req.client_order_id,
-          dom.status.toLowerCase(),
-        );
-        await this.clearBetSlip();
-        return this.finish(req, timing, {
-          status: dom.status,
-          platform_order_id: dom.status === "CONFIRMED" ? `DOM_${req.client_order_id}` : "",
-          accepted_odds: dom.acceptedOdds || effectiveOdds || req.expected_odds,
-          accepted_stake: dom.acceptedStake || req.stake,
-          reject_code: dom.status === "CONFIRMED" ? undefined : "DOM_RECEIPT_NON_SUCCESS",
-          reject_reason: dom.status === "CONFIRMED" ? undefined : dom.titleText,
-          live_quote: liveQuote,
-          betslip_verify: betSlipVerify,
-          screenshot_path: screenshot,
-        });
-      }
-
-      return await this.failWithScreenshot(
-        req,
-        timing,
-        "UNKNOWN",
-        "BET_RESPONSE_TIMEOUT",
-        "clicked submit but neither HTTP response nor .betting-receipt appeared before deadline — DO NOT RETRY BLINDLY",
-        liveQuote,
-        betSlipVerify,
-      );
+      return this.finish(req, timing, {
+        status: "REJECTED_PRECHECK",
+        platform_order_id: "",
+        accepted_odds: 0,
+        accepted_stake: 0,
+        reject_code: "SLIP_NOT_READY",
+        reject_reason:
+          "no pinned betslip for this match/selection — prewarm must finish before fire (target <1s on fire)",
+      });
     } catch (err) {
       this.lastError = String(err);
       return await this.failWithScreenshot(
@@ -1584,10 +1264,89 @@ export class FBBrowserWorker {
       });
     const raced = await Promise.race([job, sleep(capMs).then(() => "timeout")]);
     if (raced === "timeout" && !settled) {
-      wlog(`eval still running after ${capMs}ms, waiting for it to finish`);
-      settled = await job;
+      const extraMs = Math.min(8_000, capMs);
+      wlog(`eval still running after ${capMs}ms, waiting up to ${extraMs}ms more`);
+      settled = await Promise.race([job, sleep(extraMs).then(() => "")]);
+      if (!settled) {
+        wlog(`eval gave up after ${capMs + extraMs}ms, recovering page for CDP`);
+        void this.recoverStuckPage();
+        return "timeout";
+      }
     }
     return settled || raced;
+  }
+
+  /** evaluate 悬挂时回到首页，避免下一单 CDP 永久排队。 */
+  private async recoverStuckPage(): Promise<void> {
+    if (!this.page) return;
+    await this.page
+      .goto("https://www.fb.vip/pc/index.html#/", { waitUntil: "domcontentloaded", timeout: 20_000 })
+      .catch(() => {});
+    await sleep(600);
+  }
+
+  private async clickNavTab(label: "早盘" | "滚球" | "滚球盘"): Promise<boolean> {
+    if (!this.page) return false;
+    const tab =
+      label === "滚球"
+        ? this.page.locator("div, span, a, li, button").filter({ hasText: /^滚球$/ }).first()
+        : label === "滚球盘"
+          ? this.page.locator("div, span, a, li, button").filter({ hasText: /滚球盘/ }).first()
+          : this.page.locator("div, span, a, li, button").filter({ hasText: /^早盘$/ }).first();
+    if (!(await tab.isVisible({ timeout: 1500 }).catch(() => false))) return false;
+    await tab.click({ timeout: 4000 }).catch(() => {});
+    return true;
+  }
+
+  private async clickLeagueSidebar(name: string): Promise<boolean> {
+    if (!this.page || name.trim().length < 2) return false;
+    const compact = name.replace(/\s+/g, "");
+    const loc = this.page.locator("div, span, li, a, button").filter({ hasText: name }).first();
+    if (!(await loc.isVisible({ timeout: 1200 }).catch(() => false))) return false;
+    const text = ((await loc.innerText().catch(() => "")) || "").replace(/\s+/g, "");
+    if (!text.includes(compact) || text.length > compact.length + 16) return false;
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+    await loc.click({ timeout: 4000 }).catch(() => {});
+    return true;
+  }
+
+  private async slipReadyFor(req: FBPlaceBetReq): Promise<boolean> {
+    const pin = this.slipPinned;
+    if (!pin || pin.matchId !== req.match_id || pin.selection !== req.selection_type) return false;
+    if (Date.now() - pin.atMs > 3 * 60_000) {
+      this.slipPinned = null;
+      return false;
+    }
+    return (await this.betSlipItemCount()) >= 1;
+  }
+
+  private async slipHasMarker(selection: number): Promise<boolean> {
+    if (!this.page) return false;
+    const marker = selection === 2 ? "客" : selection === 3 ? "和" : "主";
+    const text = await this.page.locator(".menu-betting-box").first().innerText({ timeout: 400 }).catch(() => "");
+    return text.includes("独赢") && text.includes(marker);
+  }
+
+  /** 触发链路：只动左侧注单，目标亚秒级 */
+  private async fastSubmitSlip(stake: number, selection: number): Promise<boolean> {
+    if (!this.page) return false;
+    const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
+    const marker = selection === 2 ? "客" : selection === 3 ? "和" : "主";
+    const box = this.page.locator(".menu-betting-box").first();
+    if (!(await box.isVisible({ timeout: 500 }).catch(() => false))) return false;
+    const slipText = await box.innerText({ timeout: 400 }).catch(() => "");
+    if (!slipText.includes("独赢") || !slipText.includes(marker)) return false;
+    const input = box.locator("input").first();
+    await input.fill(stakeText, { timeout: 800 }).catch(() => {});
+    const btn = box.getByText("确认投注", { exact: true }).first();
+    await btn.click({ timeout: 800 }).catch(() => {});
+    const t0 = Date.now();
+    while (Date.now() - t0 < 2500) {
+      const body = await this.page.locator("body").innerText({ timeout: 300 }).catch(() => "");
+      if (body.includes("投注成功")) return true;
+      await sleep(40);
+    }
+    return false;
   }
 
   /** 左侧注单：用 XPath 找「确认投注」，不扫全页、不读坐标。 */
@@ -1706,7 +1465,7 @@ export class FBBrowserWorker {
       return null;
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const timer = setTimeout(() => ctrl.abort(), 12_000);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json",
@@ -1755,6 +1514,61 @@ export class FBBrowserWorker {
     }
   }
 
+  /** 在页面里 fetch，走浏览器 Cookie/出口，避免 Node 直连被「访问受限制」。 */
+  private async fetchChineseNamesInPage(matchId: number): Promise<[string, string] | null> {
+    if (!this.page) return null;
+    const raw = await this.evalPage(
+      `(() => fetch(location.origin + "/v1/match/getMatchDetail", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ languageType: "CMN", matchId: ${matchId}, oddsType: 1 }),
+      }).then(function (r) { return r.json(); }).then(function (j) {
+        var d = j && j.data;
+        if (!d) return "";
+        return JSON.stringify({
+          home: (d.ts && d.ts[0] && d.ts[0].na) || "",
+          away: (d.ts && d.ts[1] && d.ts[1].na) || "",
+          league: (d.lg && d.lg.na) || "",
+          bt: d.bt || 0,
+        });
+      }).catch(function () { return ""; }))()`,
+      15_000,
+    );
+    if (!raw || raw === "timeout") return null;
+    try {
+      const p = JSON.parse(raw) as { home?: string; away?: string; league?: string; bt?: number };
+      const home = (p.home || "").trim();
+      const away = (p.away || "").trim();
+      const leagueName = (p.league || "").trim();
+      const beginAt = Number(p.bt || 0);
+      if (beginAt > 0) this.jumpBeginAt.set(matchId, beginAt);
+      if (leagueName) this.jumpLeagueNames.set(matchId, leagueName);
+      wlog(`detail in-page match=${matchId} names=${home}|${away} league=${leagueName} bt=${beginAt}`);
+      if (!home || !away) return null;
+      return [home, away];
+    } catch {
+      return null;
+    }
+  }
+
+  private async resolveNamesForPlace(req: FBPlaceBetReq): Promise<[string, string] | null> {
+    const wantId = req.match_id;
+    let fetched = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
+    if (!fetched || !this.jumpBeginAt.has(wantId)) {
+      const got = (await this.fetchChineseNames(wantId)) || (await this.fetchChineseNamesInPage(wantId));
+      if (got) fetched = got;
+    }
+    if (!fetched) {
+      const [h, a] = splitMatchTeams(req.match_name);
+      if (h && a) {
+        fetched = [h, a];
+        wlog(`place name fallback en ${h}|${a} match=${wantId}`);
+      }
+    }
+    return fetched;
+  }
+
   /**
    * 早盘比赛不在滚球列表里。一次页面脚本里点开早盘、联赛、独赢并提交，
    * 避免每次 evaluate 都在 CDP 上排队把 55 秒上限耗光。
@@ -1762,13 +1576,9 @@ export class FBBrowserWorker {
   private async placeOnPage(req: FBPlaceBetReq): Promise<string> {
     if (!this.page || req.match_id <= 0) return "err no page";
     const wantId = req.match_id;
-    let fetched = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
-    if (!fetched || !this.jumpBeginAt.has(wantId)) {
-      const got = await this.fetchChineseNames(wantId);
-      if (got) fetched = got;
-    }
+    const fetched = await this.resolveNamesForPlace(req);
     if (!fetched) {
-      wlog(`jump no chinese name match=${wantId}`);
+      wlog(`jump no team name match=${wantId}`);
       return "no chinese name";
     }
     this.jumpTeamNames.set(wantId, fetched);
@@ -1779,22 +1589,27 @@ export class FBBrowserWorker {
     const leagueShort = (req.league_name || "").trim();
     const leagues = [...new Set([leagueFull, leagueShort].filter((s) => s.length >= 2))];
     if (early) {
-      await this.clickEarlyMarketTab();
-      await sleep(900);
+      let tab = await this.clickNavTab("早盘");
+      if (!tab) {
+        await this.clickEarlyMarketTab();
+        tab = true;
+      }
+      wlog(`place tab early=${tab} match=${wantId}`);
+      await sleep(700);
     } else {
-      let tab = await this.clickExactText("滚球", { maxMs: 2000 });
-      if (tab.startsWith("miss")) tab = await this.clickExactText("滚球盘", { maxMs: 2000 });
-      wlog(`place tab=${tab} early=0 match=${wantId}`);
-      await sleep(600);
+      const tab = (await this.clickNavTab("滚球")) || (await this.clickNavTab("滚球盘"));
+      wlog(`place tab live=${tab} match=${wantId}`);
+      await sleep(500);
     }
     for (const ln of leagues) {
-      const hit = await this.clickExactText(ln, { maxMs: 2000 });
-      if (!hit.startsWith("miss")) {
-        wlog(`place league pre=${ln} ${hit} match=${wantId}`);
-        await sleep(450);
+      if (await this.clickLeagueSidebar(ln)) {
+        wlog(`place league pre=${ln} match=${wantId}`);
+        await sleep(300);
         break;
       }
     }
+  // 标签/联赛已用 Playwright 点过；页内脚本不再全页 TreeWalker 重复导航（此前可卡 100s+）。
+    const navDone = true;
     const stakeText = Number.isInteger(req.stake) ? String(req.stake) : req.stake.toFixed(2);
     const marker = req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";
     const arg = JSON.stringify({
@@ -1802,6 +1617,7 @@ export class FBBrowserWorker {
       away: fetched[1].trim(),
       leagues,
       early,
+      navDone,
       stop: Boolean(req.stop_before_submit),
       selection: req.selection_type,
       stake: stakeText,
@@ -1882,34 +1698,24 @@ export class FBBrowserWorker {
         if (closeBtn) closeBtn.click();
         for (var c = 0; c < 4 && hasSuccess(); c++) await sleep(150);
         function onEarlyHash() { return location.href.indexOf("type=5") >= 0; }
-        var leagueHit = "";
-        if (a.early) {
-          clickLabel("早盘", "");
-          await sleep(900);
-          var leagueList = a.leagues && a.leagues.length ? a.leagues : (a.league ? [a.league] : []);
-          for (var li = 0; li < leagueList.length && !leagueHit; li++) {
-            for (var i = 0; i < 16; i++) {
-              leagueHit = clickLabel(leagueList[li], "");
-              if (leagueHit) break;
-              await sleep(200);
+        var leagueHit = a.navDone ? "pre" : "";
+        if (!a.navDone) {
+          if (a.early) {
+            clickLabel("早盘", "");
+            await sleep(400);
+            var leagueList = a.leagues && a.leagues.length ? a.leagues : [];
+            for (var li = 0; li < leagueList.length && !leagueHit; li++) {
+              for (var i = 0; i < 6; i++) {
+                leagueHit = clickLabel(leagueList[li], "");
+                if (leagueHit) break;
+                await sleep(120);
+              }
             }
-          }
-        } else {
-          if (!clickLabel("滚球", "")) clickLabel("滚球盘", "");
-          await sleep(500);
-          if (onEarlyHash()) {
-            for (var w = 0; w < 8 && onEarlyHash(); w++) await sleep(150);
-          }
-          var leagueListLive = a.leagues && a.leagues.length ? a.leagues : [];
-          for (var lli = 0; lli < leagueListLive.length && !leagueHit; lli++) {
-            for (var il = 0; il < 12; il++) {
-              leagueHit = clickLabel(leagueListLive[lli], "");
-              if (leagueHit) break;
-              await sleep(150);
-            }
+          } else {
+            if (!clickLabel("滚球", "")) clickLabel("滚球盘", "");
+            await sleep(300);
           }
         }
-        if (a.stop) return "stopped league=" + (leagueHit || "no");
         function clickOdds() {
           var home = String(a.home || "").replace(/'/g, "");
           var away = String(a.away || "").replace(/'/g, "");
@@ -1946,7 +1752,7 @@ export class FBBrowserWorker {
           return "clicked=" + (target.textContent || "").trim() + " anchor=" + anchorText;
         }
         var odds = "";
-        var oddsTries = a.early ? 8 : 6;
+        var oddsTries = 4;
         for (var k = 0; k < oddsTries; k++) {
           odds = clickOdds();
           if (odds) break;
@@ -1965,7 +1771,8 @@ export class FBBrowserWorker {
           }
         }
         if (!odds) return "miss league=" + (leagueHit || "no") + " early=" + (a.early ? "1" : "0") + " names=" + a.home + "|" + a.away;
-        await sleep(250);
+        if (a.stop) return odds + " stopped";
+        await sleep(80);
         function findSlip() {
           var node = firstText("//text()[normalize-space(.)='确认投注']");
           if (!node || !node.parentElement) return null;
@@ -2011,7 +1818,7 @@ export class FBBrowserWorker {
     wlog(`placeOnPage fallback match=${wantId} was=${result}`);
     let row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
     if (!row && this.page) {
-      for (let i = 0; i < 12 && !row; i++) {
+      for (let i = 0; i < 5 && !row; i++) {
         await this.page.mouse.wheel(0, 620);
         await sleep(220);
         row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
@@ -2023,13 +1830,12 @@ export class FBBrowserWorker {
     let kw = await this.clickOddsByKeyword(req);
     if (kw.startsWith("clicked=")) return kw;
     if (!early) {
-      await this.clickEarlyMarketTab();
-      await sleep(900);
+      await this.clickNavTab("早盘");
+      await sleep(500);
       for (const ln of leagues) {
-        const hit = await this.clickExactText(ln, { maxMs: 2000 });
-        if (!hit.startsWith("miss")) {
-          wlog(`place early retry league=${ln} ${hit}`);
-          await sleep(450);
+        if (await this.clickLeagueSidebar(ln)) {
+          wlog(`place early retry league=${ln}`);
+          await sleep(300);
           break;
         }
       }
