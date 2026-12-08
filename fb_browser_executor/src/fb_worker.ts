@@ -228,9 +228,7 @@ export class FBBrowserWorker {
     }
     const page = await this.context.newPage();
     await this.bindPageRoutes(page);
-    if (!page.url() || page.url() === "about:blank") {
-      await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-    }
+    await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
     slot = { page, leagueId, lastUsedMs: Date.now() };
     this.matchTabs.set(matchId, slot);
     return page;
@@ -860,22 +858,43 @@ export class FBBrowserWorker {
     }
   }
 
+  /** True only when a login form is actually blocking (ignore stale geetest nodes in DOM). */
+  private async loginModalBlocking(): Promise<boolean> {
+    if (!this.page) return false;
+    const pwd = this.page.locator("input[type='password']").first();
+    if (await pwd.isVisible({ timeout: 200 }).catch(() => false)) {
+      return true;
+    }
+    const modal = this.page.locator("[class*='login-modal']").first();
+    if (await modal.isVisible({ timeout: 150 }).catch(() => false)) {
+      const box = await modal.boundingBox().catch(() => null);
+      if (box && box.width > 80 && box.height > 80) return true;
+    }
+    return false;
+  }
+
   private async refreshSessionState(): Promise<void> {
     if (!this.page) return;
     try {
-      const loginModal = await this.firstVisible(this.selectors.selectors.loginModalIndicators, 200);
-      const loggedIndicator = await this.firstVisible(this.selectors.selectors.loggedInIndicators, 400);
-      this.loggedIn = Boolean(loggedIndicator) && !loginModal;
-
+      const onFb = this.isFbVipHost(this.page.url());
       const accEl = this.page.locator(".menu-user-name .value").first();
-      if (await accEl.isVisible({ timeout: 250 }).catch(() => false)) {
+      if (await accEl.isVisible({ timeout: 350 }).catch(() => false)) {
         this.accountName = (await accEl.innerText().catch(() => "")).trim();
       }
-      const balEl = await this.firstVisible(this.selectors.selectors.balanceText, 300);
+      const balEl = await this.firstVisible(this.selectors.selectors.balanceText, 400);
       if (balEl) {
         const txt = (await balEl.innerText().catch(() => "")).trim().replace(/\s+/g, " ");
         if (txt) this.balanceText = txt;
       }
+
+      const loggedIndicator = await this.firstVisible(this.selectors.selectors.loggedInIndicators, 500);
+      const modalBlocks = await this.loginModalBlocking();
+      const hasWallet =
+        onFb &&
+        this.accountName.length > 0 &&
+        this.balanceText.length > 0 &&
+        /[\d.]/.test(this.balanceText);
+      this.loggedIn = Boolean((loggedIndicator && !modalBlocks) || (hasWallet && !modalBlocks));
 
       if (!this.busy) {
         this.state = this.loggedIn ? "READY" : "NEED_AUTH";

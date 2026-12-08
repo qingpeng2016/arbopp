@@ -72,6 +72,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/v1/fb/prewarm") {
       const body = await readJsonBody<FBPrewarmReq>(req);
       const out = await worker.prewarm(body);
+      if (!out.ok) {
+        console.warn(
+          `[fb-server] prewarm failed match_id=${body.match_id} league_id=${body.league_id ?? 0}: ${out.reason ?? "unknown"}`,
+        );
+      } else {
+        console.log(`[fb-server] prewarm ok match_id=${body.match_id} url=${out.url}`);
+      }
       sendJson(res, out.ok ? 200 : 409, out);
       return;
     }

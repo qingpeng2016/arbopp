@@ -24,6 +24,22 @@ git_prepare_for_pull() {
   done
 }
 
+# 删除会与 origin 入库路径冲突的本机未跟踪文件（如曾 scp 的 scripts/*.py），避免 pull 中止。
+git_remove_untracked_that_exist_on_remote() {
+  local branch="${1:-}"
+  [[ -n "$branch" ]] || return 0
+  if ! git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+    return 0
+  fi
+  local f
+  while IFS= read -r f; do
+    [[ -e "$f" ]] || continue
+    git ls-files --error-unmatch "$f" >/dev/null 2>&1 && continue
+    echo ">>> [服务器] 移除未跟踪 ${f}（origin/${branch} 将检出同名文件）"
+    rm -rf "$f"
+  done < <(git ls-tree -r --name-only "origin/${branch}" 2>/dev/null || true)
+}
+
 git_fetch_with_timeout() {
   export GIT_TERMINAL_PROMPT=0
   if command -v timeout >/dev/null 2>&1; then
@@ -61,6 +77,7 @@ git_sync_branch() {
   echo ">>> [服务器] 目录: ${APP_DIR}"
   echo ">>> [服务器] git fetch + checkout ${BRANCH} + pull"
   git_fetch_with_timeout
+  git_remove_untracked_that_exist_on_remote "${BRANCH}"
   if git show-ref --verify --quiet "refs/heads/${BRANCH}"; then
     git checkout "${BRANCH}"
   else
