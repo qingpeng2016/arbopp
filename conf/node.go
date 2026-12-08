@@ -8,7 +8,7 @@ import (
 
 var runNode = flag.String("node", "ALL", "node role: ALL (legacy all WS) | POLY | PRED | SXBET")
 
-// GetRunNode returns --node or env RUN_NODE (default ALL).
+// GetRunNode returns --node or env RUN_NODE (default ALL).1
 func GetRunNode() string {
 	if v := strings.TrimSpace(os.Getenv("RUN_NODE")); v != "" {
 		return strings.ToUpper(v)
