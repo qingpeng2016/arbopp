@@ -85,7 +85,38 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/v1/fb/place-bet") {
       const body = await readJsonBody<FBPlaceBetReq>(req);
-      const out = await worker.placeBet(body);
+      const capMs = Math.min(45000, Math.max(8000, Number(body.deadline_ms || 6000) + 2500));
+      let finished = false;
+      const out = await Promise.race([
+        worker.placeBet(body).then((resp) => {
+          finished = true;
+          return resp;
+        }),
+        new Promise((resolve) => {
+          setTimeout(() => {
+            if (finished) return;
+            console.warn(`[fb-server] place-bet cap ${capMs}ms client=${body.client_order_id}`);
+            resolve({
+              client_order_id: body.client_order_id || "",
+              status: "REJECTED_PRECHECK",
+              platform_order_id: "",
+              accepted_odds: 0,
+              accepted_stake: 0,
+              reject_code: "DEADLINE_EXCEEDED",
+              reject_reason: "server cap: worker did not finish place-bet",
+              potential_payout: 0,
+              timing: {
+                recv_ms: Date.now(),
+                nav_done_ms: 0,
+                quote_verified_ms: 0,
+                submit_click_ms: 0,
+                exchange_ms: 0,
+                known_ms: Date.now(),
+              },
+            });
+          }, capMs);
+        }),
+      ]);
       sendJson(res, 200, out);
       return;
     }
@@ -108,13 +139,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 async function main(): Promise<void> {
-  await worker.start();
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
     console.log(
       `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/prewarm | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
     );
   });
+  await worker.start();
 }
 
 async function shutdown(sig: string): Promise<void> {

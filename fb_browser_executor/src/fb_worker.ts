@@ -21,6 +21,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function wlog(msg: string): void {
+  const line = `[fb-worker] ${msg}`;
+  console.log(line);
+  try {
+    fs.appendFileSync("/tmp/fb-worker.log", `${Date.now()} ${line}\n`);
+  } catch {
+    // ignore
+  }
+}
+
 function jitter(minMs: number, maxMs: number): number {
   return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
 }
@@ -199,11 +209,20 @@ export class FBBrowserWorker {
     await this.bindPageRoutes(this.page);
 
     console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
-    await this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 20000 }).catch(() => {});
-    await sleep(800);
-    await this.closeExtraPages();
-    await this.refreshSessionState();
+    await Promise.race([
+      this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch((err) => {
+        console.warn(`[fb-worker] home goto failed: ${String(err)}`);
+      }),
+      sleep(13000),
+    ]);
+    await Promise.race([
+      this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 8000 }).catch(() => {}),
+      sleep(8000),
+    ]);
+    await sleep(400);
+    await Promise.race([this.closeExtraPages(), sleep(2000)]);
+    await Promise.race([this.refreshSessionState(), sleep(2500)]);
+    this.state = this.loggedIn || this.accountName.length > 0 ? "READY" : "NEED_AUTH";
 
     this.watchdogTimer = setInterval(() => {
       if (!this.busy) {
@@ -311,7 +330,14 @@ export class FBBrowserWorker {
   }
 
   async prewarm(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
-    return this.runSerialized(() => this.prewarmInner(req));
+    if (this.state === "BOOTING" || this.busy) {
+      return {
+        ok: this.loggedIn,
+        url: this.page?.url() || "",
+        reason: this.busy ? "worker busy" : "worker booting",
+      };
+    }
+    return this.prewarmInner(req);
   }
 
   private async prewarmInner(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
@@ -339,6 +365,7 @@ export class FBBrowserWorker {
   }
 
   async placeBet(req: FBPlaceBetReq): Promise<FBPlaceBetResp> {
+    wlog(`place-bet recv client=${req.client_order_id} match=${req.match_id} state=${this.state} busy=${this.busy}`);
     const recvMs = Date.now();
     const timing: FBPlaceBetTiming = {
       recv_ms: recvMs,
@@ -366,7 +393,7 @@ export class FBBrowserWorker {
       });
     }
 
-    if (!this.page || this.state === "BOOTING") {
+    if (!this.page || (this.state === "BOOTING" && !this.accountName)) {
       return this.finish(req, timing, {
         status: "REJECTED_PRECHECK",
         platform_order_id: "",
@@ -393,12 +420,15 @@ export class FBBrowserWorker {
     const prevState = this.state;
     this.state = "BUSY";
     const deadlineAt = recvMs + Math.max(4000, req.deadline_ms || this.cfg.defaultDeadlineMs);
+    wlog(
+      `place-bet start client=${req.client_order_id} match=${req.match_id} dry_run=${Boolean(req.dry_run)} stop_before_submit=${Boolean(req.stop_before_submit)} deadline_ms=${deadlineAt - recvMs}`,
+    );
 
     try {
-      await this.activateMatchTab(req.match_id, req.league_id);
+      this.activeMatchId = req.match_id;
+      if (this.accountName) this.loggedIn = true;
 
       // Stage 2: session + optional stake-only fast path (match tab prewarmed / 注单已定位)
-      await this.refreshSessionState();
       if (!this.loggedIn && !req.dry_run) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
@@ -410,40 +440,45 @@ export class FBBrowserWorker {
         });
       }
 
-      await this.dismissBlockingOverlays();
-
-      let betSlipVerify = await this.readBetSlipVerify();
+      let liveQuote: FBLiveQuoteSnap | undefined;
+      let quoteRec: SniffRecord | null = null;
+      let betSlipVerify = await Promise.race([
+        this.readBetSlipVerify(),
+        sleep(800).then(() => null),
+      ]);
       const slipReady =
         betSlipVerify &&
         betSlipVerify.item_count === 1 &&
         this.betSlipMatchesReq(req, betSlipVerify);
 
-      let liveQuote: FBLiveQuoteSnap | undefined;
-      let quoteRec: SniffRecord | null = null;
-
       if (slipReady) {
         timing.nav_done_ms = recvMs;
-        await this.ensureSingleBetTab();
-        betSlipVerify = (await this.readBetSlipVerify()) || betSlipVerify;
         timing.quote_verified_ms = Date.now();
       } else {
-        await this.clearBetSlip();
-        await this.dismissBlockingOverlays();
-
-        // Stage 3: navigate only on this match tab (skip if row already on screen)
-        const matchRow = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
-        timing.nav_done_ms = Date.now();
-
-        if (Date.now() > deadlineAt) {
-          return await this.failWithScreenshot(req, timing, "REJECTED_PRECHECK", "DEADLINE_EXCEEDED", "timeout after navigation");
-        }
-
-        // Stage 4: Click 1X2 odds
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
-        if (Date.now() > deadlineAt) {
-          return await this.failWithScreenshot(req, timing, "REJECTED_PRECHECK", "DEADLINE_EXCEEDED", "timeout after navigation");
+        wlog(`click-first match=${req.match_id} url=${this.page?.url() || ""}`);
+        let clicked = await this.clickOddsByKeyword(req);
+        let matchRow: Locator | null = null;
+        if (!clicked) {
+          const navDeadline = Math.min(deadlineAt - 8000, Date.now() + 6000);
+          const navBudget = Math.max(1200, navDeadline - Date.now());
+          matchRow = await Promise.race([
+            this.navigateToMatch(
+              req.match_id,
+              req.league_id,
+              req.match_name,
+              req.outcome_name,
+              navDeadline,
+            ),
+            sleep(navBudget).then(() => null),
+          ]);
+          if (!matchRow) {
+            matchRow = await this.findMatchRowLocator(req.match_id, req.match_name, req.outcome_name);
+          }
+          clicked = await this.clickSelectionOdds(req, matchRow);
         }
-        const clicked = await this.clickSelectionOdds(req, matchRow);
+        timing.nav_done_ms = Date.now();
+        wlog(`clicked=${clicked} match=${req.match_id}`);
         if (!clicked) {
           return await this.failWithScreenshot(
             req,
@@ -625,10 +660,10 @@ export class FBBrowserWorker {
         );
       }
 
-      // Stage 6A: Dry-run stops before submit — except on fb.vip (FB 自带模拟盘，策略 dry_run 仍点确认投注).
+      // Stage 6A: 只有 stop_before_submit 才停。fb.vip 是模拟盘也要真点「确认投注」。
       const pageUrl = this.page.url();
-      const deferSubmit =
-        Boolean(req.stop_before_submit) || (Boolean(req.dry_run) && !this.isFbVipHost(pageUrl));
+      const onFbVip = this.isFbVipHost(pageUrl);
+      const deferSubmit = Boolean(req.stop_before_submit) || (Boolean(req.dry_run) && !onFbVip);
       if (deferSubmit) {
         await sleep(180);
         const screenshot = await this.forensics.captureScreenshot(this.page, req.client_order_id, "dryrun");
@@ -691,6 +726,9 @@ export class FBBrowserWorker {
       }
 
       timing.submit_click_ms = Date.now();
+      console.log(
+        `[fb-worker] clicking 确认投注 client=${req.client_order_id} stake=${req.stake} dry_run=${Boolean(req.dry_run)} fb.vip=${onFbVip}`,
+      );
       await submitBtn.click({ delay: jitter(25, 65) });
 
       const firstHit = await Promise.race([
@@ -1086,15 +1124,66 @@ export class FBBrowserWorker {
     return [...out].sort((a, b) => (hasCJK(b) ? 1 : 0) - (hasCJK(a) ? 1 : 0)).slice(0, 3);
   }
 
+  private static readonly MATCH_ROW_SEL =
+    ".match-main, .match-item, .hot-match, [class*='match-main'], [class*='match-item'], [class*='match-row']";
+  private static readonly ODDS_CELL_SEL =
+    ".team-odds-item, .match-odd-item, [class*='team-odds'], [class*='odd-item']";
+
   private async findMatchRowLocator(
     matchId: number,
     matchName?: string,
     outcomeName?: string,
   ): Promise<Locator | null> {
     if (!this.page) return null;
-    for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
-      const loc = this.page.locator(".match-main", { hasText: kw });
-      if ((await loc.count().catch(() => 0)) > 0) return loc.first();
+    const keywords = this.searchKeywords(matchId, matchName, outcomeName);
+    const marked = await this.page
+      .evaluate(
+        ({ kws, matchId: mid }) => {
+          document.querySelectorAll("[data-fb-row='1']").forEach((n) => n.removeAttribute("data-fb-row"));
+          const mark = (el: HTMLElement | null, kw: string) => {
+            if (!el) return { ok: false as const, kw };
+            el.setAttribute("data-fb-row", "1");
+            return { ok: true as const, kw, cls: String(el.className || "").slice(0, 160) };
+          };
+          const byId = document.querySelector(`[data-mid="${mid}"], [data-match-id="${mid}"]`);
+          if (byId instanceof HTMLElement) return mark(byId, "id");
+          for (const kw of kws) {
+            if (!kw) continue;
+            const needle = kw.replace(/"/g, "");
+            const hit = document.evaluate(
+              `//*[contains(text(),"${needle}")]`,
+              document,
+              null,
+              XPathResult.FIRST_ORDERED_NODE_TYPE,
+              null,
+            ).singleNodeValue;
+            if (!hit) continue;
+            let el: HTMLElement | null = hit instanceof HTMLElement ? hit : hit.parentElement;
+            for (let i = 0; i < 10 && el; i++) {
+              const r = el.getBoundingClientRect();
+              const t = el.textContent || "";
+              if (r.height >= 48 && r.height <= 220 && r.width >= 160 && /\d\.\d/.test(t)) {
+                return mark(el, kw);
+              }
+              el = el.parentElement;
+            }
+            const fallback = hit instanceof HTMLElement ? hit.parentElement : hit.parentElement;
+            if (fallback instanceof HTMLElement) return mark(fallback, kw);
+          }
+          return { ok: false as const, kw: kws[0] || "" };
+        },
+        { kws: keywords, matchId },
+      )
+      .catch(() => ({ ok: false, kw: "", cls: "" }));
+    if (marked && "ok" in marked && marked.ok) {
+      console.log(`[fb-worker] match row marked kw=${(marked as { kw?: string }).kw} cls=${(marked as { cls?: string }).cls || ""}`);
+      const loc = this.page.locator("[data-fb-row='1']").first();
+      if (await loc.isVisible({ timeout: 400 }).catch(() => false)) return loc;
+    }
+    for (const kw of keywords) {
+      if (!kw) continue;
+      const named = this.page.locator(FBBrowserWorker.MATCH_ROW_SEL).filter({ hasText: kw }).first();
+      if (await named.isVisible({ timeout: 200 }).catch(() => false)) return named;
     }
     return null;
   }
@@ -1164,15 +1253,40 @@ export class FBBrowserWorker {
     outcomeName?: string,
   ): Promise<Locator | null> {
     if (!this.page) return null;
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 3; i++) {
       const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
-      if (row && (await row.isVisible({ timeout: 300 }).catch(() => false))) {
+      if (row && (await row.isVisible({ timeout: 250 }).catch(() => false))) {
         return row;
       }
+      if (i === 0) {
+        const any = await this.page.locator(FBBrowserWorker.MATCH_ROW_SEL).count().catch(() => 0);
+        const odds = await this.page.locator(FBBrowserWorker.ODDS_CELL_SEL).count().catch(() => 0);
+        if (any === 0 && odds === 0) return null;
+      }
       await this.page.mouse.wheel(0, 720);
-      await sleep(280);
+      await sleep(180);
     }
     return null;
+  }
+
+  private async setLocationHash(hash: string): Promise<void> {
+    if (!this.page) return;
+    const want = hash.startsWith("#") ? hash : `#${hash}`;
+    const cur = this.page.url();
+    if (cur.includes(want) && !cur.includes("matchId=")) return;
+    await this.page.evaluate((h) => {
+      location.hash = h;
+    }, want);
+    await sleep(450);
+  }
+
+  private async clickEarlyMarketTab(): Promise<void> {
+    if (!this.page) return;
+    const tab = this.page.locator("div, span, a, li, button").filter({ hasText: /^早盘$/ }).first();
+    if (await tab.isVisible({ timeout: 400 }).catch(() => false)) {
+      await tab.click({ delay: jitter(15, 35), timeout: 2000 }).catch(() => {});
+      await sleep(400);
+    }
   }
 
   private async openViaSidebarSearch(matchId: number, matchName?: string, outcomeName?: string): Promise<boolean> {
@@ -1236,19 +1350,19 @@ export class FBBrowserWorker {
     leagueId: number,
     matchName?: string,
     outcomeName?: string,
+    deadlineAt?: number,
   ): Promise<Locator | null> {
     if (!this.page) return null;
 
     const listTpls = this.selectors.matchUrlTemplates.filter((t) => t.includes("{leagueId}") && !t.includes("{matchId}"));
     for (const listTpl of listTpls) {
+      if (deadlineAt != null && Date.now() > deadlineAt) break;
       const targetUrl = listTpl.replace("{leagueId}", String(leagueId));
-      const hashPart = targetUrl.split("#")[1] || "";
-      const alreadyOn =
-        hashPart && this.page.url().includes(hashPart) && !this.page.url().includes("matchId=");
-      if (!alreadyOn) {
-        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-        await sleep(600);
+      const hashPart = "#" + (targetUrl.split("#")[1] || "/");
+      if (hashPart.includes("type=1")) {
+        await this.clickEarlyMarketTab();
       }
+      await this.setLocationHash(hashPart);
       const row = await this.scrollLeagueListFindMatch(matchId, matchName, outcomeName);
       if (row) {
         this.activeMatchId = matchId;
@@ -1263,39 +1377,60 @@ export class FBBrowserWorker {
     leagueId?: number,
     matchName?: string,
     outcomeName?: string,
+    deadlineAt?: number,
   ): Promise<Locator | null> {
     if (!this.page) throw new Error("page not initialized");
+    const timedOut = () => deadlineAt != null && Date.now() > deadlineAt;
+
+    // 热门赛事等当前页已经露出这场：立刻返回行，不要 page.goto 把盘口切走。
+    const visibleRow = await this.findMatchRowLocator(matchId, matchName, outcomeName);
+    if (visibleRow && (await visibleRow.isVisible({ timeout: 300 }).catch(() => false))) {
+      this.activeMatchId = matchId;
+      console.log(`[fb-worker] match ${matchId} already on screen, skip league goto`);
+      return visibleRow;
+    }
 
     if (await this.isOnMatchDetail(matchId, matchName)) {
       this.activeMatchId = matchId;
       return (await this.matchDetailLocator()) || this.page.locator("body");
     }
 
+    if (timedOut()) return visibleRow;
+
+    await this.clickEarlyMarketTab();
+    const afterTab = await this.findMatchRowLocator(matchId, matchName, outcomeName);
+    if (afterTab && (await afterTab.isVisible({ timeout: 300 }).catch(() => false))) {
+      this.activeMatchId = matchId;
+      return afterTab;
+    }
+
+    if (timedOut()) return afterTab;
+
     if (leagueId && leagueId > 0) {
-      const viaUrl = await this.navigateToMatchViaLeagueUrls(matchId, leagueId, matchName, outcomeName);
+      const viaUrl = await this.navigateToMatchViaLeagueUrls(
+        matchId,
+        leagueId,
+        matchName,
+        outcomeName,
+        deadlineAt,
+      );
       if (viaUrl) return viaUrl;
     }
 
-    const onExpectedLeague = !leagueId || leagueId <= 0 || this.page.url().includes(`leagueId=${leagueId}`);
-    if (onExpectedLeague) {
-      let row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
-      if (row && (await row.isVisible({ timeout: 350 }).catch(() => false))) {
-        row = (await this.openMatchFromList(matchId, matchName, outcomeName)) || row;
-        if (await this.isOnMatchDetail(matchId, matchName)) {
-          this.activeMatchId = matchId;
-          return (await this.matchDetailLocator()) || row;
-        }
-      }
-    }
+    if (timedOut()) return await this.findMatchRowLocator(matchId, matchName, outcomeName);
 
-    if ((!leagueId || leagueId <= 0) && (await this.openViaSidebarSearch(matchId, matchName, outcomeName))) {
+    if (await this.openViaSidebarSearch(matchId, matchName, outcomeName)) {
       await this.page.keyboard.press("Escape").catch(() => {});
       this.activeMatchId = matchId;
-      return (await this.matchDetailLocator()) || this.page.locator("body");
+      return (
+        (await this.findMatchRowLocator(matchId, matchName, outcomeName)) ||
+        (await this.matchDetailLocator()) ||
+        this.page.locator("body")
+      );
     }
 
     await this.page.keyboard.press("Escape").catch(() => {});
-    return null;
+    return await this.findMatchRowLocator(matchId, matchName, outcomeName);
   }
 
   private async betSlipItemCount(): Promise<number> {
@@ -1371,23 +1506,97 @@ export class FBBrowserWorker {
     return false;
   }
 
+  private async clickOddsByKeyword(req: FBPlaceBetReq): Promise<boolean> {
+    if (!this.page) return false;
+    const kws = this.searchKeywords(req.match_id, req.match_name, req.outcome_name);
+    const idx = req.selection_type === 1 ? 0 : req.selection_type === 2 ? 1 : req.selection_type === 3 ? 2 : 0;
+    const clicked = await Promise.race([
+      this.page.evaluate(
+        ({ kws: keys, idx: want }) => {
+          for (const kw of keys) {
+            if (!kw) continue;
+            const needle = kw.replace(/"/g, "");
+            const hit = document.evaluate(
+              `//*[contains(text(),"${needle}")]`,
+              document,
+              null,
+              XPathResult.FIRST_ORDERED_NODE_TYPE,
+              null,
+            ).singleNodeValue;
+            if (!hit) continue;
+            let el: HTMLElement | null = hit instanceof HTMLElement ? hit : hit.parentElement;
+            for (let i = 0; i < 12 && el; i++) {
+              const r = el.getBoundingClientRect();
+              if (r.height >= 48 && r.height <= 240 && r.width >= 160) {
+                const odds = el.querySelectorAll("[class*='odd'], [class*='odds']");
+                const target = (odds[want] || odds[0]) as HTMLElement | undefined;
+                if (target) {
+                  target.click();
+                  return `kw=${kw} cls=${String(el.className || "").slice(0, 80)}`;
+                }
+              }
+              el = el.parentElement;
+            }
+          }
+          return "";
+        },
+        { kws, idx },
+      ),
+      sleep(2500).then(() => ""),
+    ]).catch(() => "");
+    wlog(`clickOddsByKeyword result=${clicked || "none"}`);
+    if (!clicked) return false;
+    await sleep(400);
+    return (await this.betSlipItemCount()) > 0;
+  }
+
+  private async clickListRow1X2(row: Locator, req: FBPlaceBetReq): Promise<boolean> {
+    if (!this.page) return false;
+    const [home, away] = this.resolveTeamPair(req.match_id, req.match_name);
+    const [enHome, enAway] = splitMatchTeams(req.match_name);
+    let lineKw = "";
+    if (req.selection_type === 1) lineKw = (home || enHome).split(/\s+/)[0] || "";
+    else if (req.selection_type === 2) lineKw = (away || enAway).split(/\s+/)[0] || "";
+    else if (req.selection_type === 3) lineKw = "和";
+    const oddsSel = FBBrowserWorker.ODDS_CELL_SEL;
+
+    if (lineKw) {
+      const line = row
+        .locator("div, tr, li, span")
+        .filter({ hasText: lineKw })
+        .filter({ has: this.page.locator(oddsSel) })
+        .first();
+      if (await line.isVisible({ timeout: 500 }).catch(() => false)) {
+        const cell = line.locator(oddsSel).first();
+        await cell.scrollIntoViewIfNeeded().catch(() => {});
+        await cell.click({ delay: jitter(25, 60), force: true, timeout: 3000 }).catch(() => {});
+        await sleep(300);
+        if ((await this.betSlipItemCount()) > 0) return true;
+      }
+    }
+
+    // 热门/早盘列表独赢列自上而下：主、客、和
+    const idx = req.selection_type === 1 ? 0 : req.selection_type === 2 ? 1 : req.selection_type === 3 ? 2 : -1;
+    if (idx >= 0) {
+      const cell = row.locator(oddsSel).nth(idx);
+      if (await cell.isVisible({ timeout: 800 }).catch(() => false)) {
+        await cell.scrollIntoViewIfNeeded().catch(() => {});
+        await cell.click({ delay: jitter(25, 60), force: true, timeout: 3000 });
+        await sleep(300);
+        if ((await this.betSlipItemCount()) > 0) return true;
+      }
+    }
+    return false;
+  }
+
   private async clickSelectionOdds(req: FBPlaceBetReq, matchRow: Locator | null): Promise<boolean> {
     if (!this.page) return false;
 
     await this.dismissBlockingOverlays();
 
-    // Strategy 1: league list row 1X2 columns: [0]=Home, [1]=Draw, [2]=Away — no need to open detail
+    // Strategy 1: 列表行点独赢，不要点队名（点队名会打开右侧让球详情，注单栏是空的）
     if (matchRow && (await matchRow.isVisible({ timeout: 800 }).catch(() => false))) {
-      const idx = req.selection_type === 1 ? 0 : req.selection_type === 3 ? 1 : req.selection_type === 2 ? 2 : -1;
-      if (idx >= 0) {
-        const cell = matchRow.locator(".team-odds-item").nth(idx);
-        if (await cell.isVisible({ timeout: 1200 }).catch(() => false)) {
-          await cell.scrollIntoViewIfNeeded().catch(() => {});
-          await cell.click({ delay: jitter(25, 60), force: true, timeout: 3000 });
-          await sleep(300);
-          if ((await this.betSlipItemCount()) > 0) return true;
-        }
-      }
+      if (await this.clickListRow1X2(matchRow, req)) return true;
     }
 
     // Strategy 2: Match detail panel — 独赢 (1X2)

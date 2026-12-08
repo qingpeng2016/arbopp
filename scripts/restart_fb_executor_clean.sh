@@ -6,8 +6,13 @@ PROFILE="${APP}/profile/default"
 export DISPLAY="${DISPLAY:-:99}"
 
 echo ">>> stop executor :18080"
+systemctl stop fb-executor.service 2>/dev/null || true
+# 避免 systemd Restart=always 和 nohup 抢同一份 Chrome profile
+systemctl mask fb-executor.service 2>/dev/null || true
 fuser -k 18080/tcp 2>/dev/null || true
+pkill -f "tsx src/server.ts" 2>/dev/null || true
 pkill -f "${APP}.*tsx src/server.ts" 2>/dev/null || true
+pkill -f "fb_browser_executor.*tsx src/server.ts" 2>/dev/null || true
 sleep 2
 echo ">>> stop chrome using profile"
 pkill -f "chrome.*user-data-dir=${PROFILE}" 2>/dev/null || true
