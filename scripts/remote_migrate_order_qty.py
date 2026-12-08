@@ -5,8 +5,9 @@ import subprocess
 import sys
 
 CONF = sys.argv[1] if len(sys.argv) > 1 else "/www/wwwroot/arbopp/conf/test.conf.yaml"
-MIN_QTY = float(sys.argv[2]) if len(sys.argv) > 2 else 50.0
+MIN_QTY = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
 MAX_QTY = float(sys.argv[3]) if len(sys.argv) > 3 else MIN_QTY
+FB_MIN_STAKE = float(sys.argv[4]) if len(sys.argv) > 4 else 10.0
 
 text = open(CONF).read()
 
@@ -32,6 +33,14 @@ ON DUPLICATE KEY UPDATE
   updated_at = NOW();
 
 DELETE FROM config_strategy_threshold WHERE config_key IN ('min_amount', 'max_amount');
+
+INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
+VALUES ('fb_min_stake', {FB_MIN_STAKE:.8f}, 'DECIMAL', 'FB 最小投注本金', 1)
+ON DUPLICATE KEY UPDATE
+  config_value = VALUES(config_value),
+  description = VALUES(description),
+  status = VALUES(status),
+  updated_at = NOW();
 
 SELECT config_key, config_value FROM config_strategy_threshold
 WHERE config_key IN ('min_order_qty', 'max_order_qty', 'fb_min_stake')
