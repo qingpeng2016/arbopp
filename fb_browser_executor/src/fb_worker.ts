@@ -225,13 +225,18 @@ export class FBBrowserWorker {
     await this.closeExtraPages();
     await this.bindPageRoutes(this.page);
 
-    console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
-    await Promise.race([
-      this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch((err) => {
-        console.warn(`[fb-worker] home goto failed: ${String(err)}`);
-      }),
-      sleep(13000),
-    ]);
+    const opened = this.page.url();
+    if (this.isFbVipHost(opened)) {
+      wlog(`keep existing page ${opened}`);
+    } else {
+      console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
+      await Promise.race([
+        this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch((err) => {
+          console.warn(`[fb-worker] home goto failed: ${String(err)}`);
+        }),
+        sleep(13000),
+      ]);
+    }
     await Promise.race([
       this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 8000 }).catch(() => {}),
       sleep(8000),
@@ -239,6 +244,13 @@ export class FBBrowserWorker {
     await sleep(400);
     await Promise.race([this.closeExtraPages(), sleep(2000)]);
     await Promise.race([this.refreshSessionState(), sleep(2500)]);
+    if (!this.loggedIn) {
+      await Promise.race([
+        this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 6000 }).catch(() => {}),
+        sleep(6000),
+      ]);
+      await Promise.race([this.refreshSessionState(), sleep(2500)]);
+    }
     this.state = this.loggedIn || this.accountName.length > 0 ? "READY" : "NEED_AUTH";
 
     this.watchdogTimer = setInterval(() => {
@@ -595,7 +607,7 @@ export class FBBrowserWorker {
     }
     const slip = await page.locator(".menu-betting-box").first().innerText({ timeout: 1000 }).catch(() => "");
     const compactSlip = slip.replace(/\s+/g, "");
-    const ok = compactSlip.includes("独赢") && compactSlip.includes(side);
+    const ok = compactSlip.includes("确认投注") && compactSlip.includes(side);
     const odds = (slip.match(/\d+\.\d{2}/) || [""])[0];
     wlog(`pin page sel=${selection} ${label} detail=${detail} slip=${ok ? side + " " + odds : "no"}`);
     return {
@@ -748,6 +760,9 @@ export class FBBrowserWorker {
 
       // Stage 2: session + optional stake-only fast path (match tab prewarmed / 注单已定位)
       if (!this.loggedIn && !req.dry_run) {
+        await Promise.race([this.refreshSessionState(), sleep(1500)]);
+      }
+      if (!this.loggedIn && !req.dry_run) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
@@ -770,6 +785,7 @@ export class FBBrowserWorker {
       }
       const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
       const tFire = Date.now();
+      await this.dismissBetReceipt(this.page);
       wlog(`fire switch match=${req.match_id} sel=${req.selection_type} ${side}`);
       const pinned = await this.pinOutcome(this.page, req.selection_type);
       if (!pinned.ok) {
@@ -863,7 +879,7 @@ export class FBBrowserWorker {
     };
     resp.forensics_path = this.forensics.writeAuditJson(req.client_order_id, { req, resp });
     const onFbVip = this.page ? this.isFbVipHost(this.page.url()) : false;
-    if (!req.dry_run || onFbVip) {
+    if (resp.status !== "REJECTED_PRECHECK" && (!req.dry_run || onFbVip)) {
       this.idempotencyMap.set(req.client_order_id, resp);
     }
     return resp;
@@ -1601,6 +1617,31 @@ export class FBBrowserWorker {
     const marker = selection === 2 ? "客" : selection === 3 ? "和" : "主";
     const text = await this.page.locator(".menu-betting-box").first().innerText({ timeout: 400 }).catch(() => "");
     return text.includes("独赢") && text.includes(marker);
+  }
+
+  /** 上一单的「投注成功」还挡着注单时，先关掉，否则没有「确认投注」。 */
+  private async dismissBetReceipt(page: Page): Promise<void> {
+    const closed = await page
+      .evaluate(`(() => {
+        var box = document.querySelector(".menu-betting-box") || document.body;
+        var text = box.textContent || "";
+        if (text.indexOf("投注成功") < 0) return "none";
+        var btn = box.querySelector(".receipt-title-close-btn") || document.querySelector(".receipt-title-close-btn");
+        if (btn) { btn.click(); return "x"; }
+        var w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) {
+          var t = (w.currentNode.nodeValue || "").replace(/\\s/g, "");
+          if (t !== "保留投注选项") continue;
+          var el = w.currentNode.parentElement;
+          if (el) { el.click(); return "keep"; }
+        }
+        return "stuck";
+      })()`)
+      .catch(() => "err");
+    if (closed === "x" || closed === "keep") {
+      await sleep(180);
+      wlog(`dismiss receipt ${closed}`);
+    }
   }
 
   /** 触发链路：只动这一页的 .menu-betting-box，填金额并点确认。 */
