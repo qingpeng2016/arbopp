@@ -15,31 +15,6 @@ type Sender interface {
 	Flatten(side Side, boughtYes bool, mine, other float64)
 }
 
-// FireFBMockFirst 含 FB 的模拟盘：先 FB dry_run，失败则不模拟对腿。
-func FireFBMockFirst(snd Sender, yes, no ExecSide, yesBuyYes, noBuyYes bool, qty float64) (ra, rb watchgroup.SendResult, errA, errB error) {
-	fireOne := func(es ExecSide, buyYes bool) (watchgroup.SendResult, error) {
-		px := SidePx(es.Side, buyYes)
-		return snd.Send(es.Side, buyYes, px, qty)
-	}
-	if yes.Platform == appcommon.PlatformFB {
-		ra, errA = fireOne(yes, yesBuyYes)
-		if errA != nil {
-			return ra, rb, errA, errB
-		}
-		rb, errB = fireOne(no, noBuyYes)
-		return ra, rb, errA, errB
-	}
-	if no.Platform == appcommon.PlatformFB {
-		rb, errB = fireOne(no, noBuyYes)
-		if errB != nil {
-			return ra, rb, errA, errB
-		}
-		ra, errA = fireOne(yes, yesBuyYes)
-		return ra, rb, errA, errB
-	}
-	return Fire(snd, yes.Side, no.Side, yesBuyYes, noBuyYes, qty)
-}
-
 // Fire 并发双腿 LIMIT+FAK（flatten 暂时关闭）。
 func Fire(snd Sender, a, b Side, aBuyYes, bBuyYes bool, qty float64) (ra, rb watchgroup.SendResult, errA, errB error) {
 	pxA, pxB := SidePx(a, aBuyYes), SidePx(b, bBuyYes)
@@ -258,11 +233,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 					}
 					fireFn := func() {
 						snd := outcomeSender{r: r, send: sender}
-						if tradeMock {
-							yesRes, noRes, yesErr, noErr = FireFBMockFirst(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
-						} else {
-							yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
-						}
+						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 						if r.w.Ops.FireTimeListJSON != nil {
 							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 						}

@@ -112,6 +112,8 @@ export class FBBrowserWorker {
   private watchdogTimer: NodeJS.Timeout | null = null;
 
   private idempotencyMap = new Map<string, FBPlaceBetResp>();
+  /** matchId -> 页面上的中文主客队名。英文队名对不上列表。 */
+  private jumpTeamNames = new Map<number, [string, string]>();
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
@@ -454,12 +456,23 @@ export class FBBrowserWorker {
         timing.quote_verified_ms = Date.now();
       } else {
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
-        wlog(`click-first match=${req.match_id} sel=${req.selection_type} url=${this.page?.url() || ""}`);
-        let clickDetail = await this.clickOddsByKeyword(req);
+        wlog(`click-first match=${req.match_id} league=${req.league_id || 0} sel=${req.selection_type} url=${this.page?.url() || ""}`);
+        await this.jumpToMatch(req);
+        let clickDetail = await this.clickOddsOnMatch(req);
         timing.nav_done_ms = Date.now();
         let clicked = clickDetail.startsWith("clicked=");
         wlog(`clicked=${clicked} detail=${clickDetail} match=${req.match_id}`);
-        if (clicked && (await this.submitLeftSlip(req.stake, req.selection_type))) {
+        if (!clicked) {
+          return this.finish(req, timing, {
+            status: "REJECTED_PRECHECK",
+            platform_order_id: "",
+            accepted_odds: 0,
+            accepted_stake: 0,
+            reject_code: "ODDS_BUTTON_NOT_FOUND",
+            reject_reason: `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type}, ${clickDetail})`,
+          });
+        }
+        if (await this.submitLeftSlip(req.stake, req.selection_type)) {
           timing.submit_click_ms = Date.now();
           wlog(`left slip 投注成功 client=${req.client_order_id}`);
           return this.finish(req, timing, {
@@ -469,7 +482,7 @@ export class FBBrowserWorker {
             accepted_stake: req.stake,
           });
         }
-        // 已选中的格子再点一次会取消。注单没打开就再点一次。
+        // 点到了但注单没开：再点一次。已经选中的格子再点会取消，所以只在提交失败时重试。
         clickDetail = await this.clickOddsByKeyword(req);
         clicked = clickDetail.startsWith("clicked=");
         wlog(`retry clicked=${clicked} detail=${clickDetail}`);
@@ -1136,7 +1149,7 @@ export class FBBrowserWorker {
   }
 
   private resolveTeamPair(matchId: number, matchName?: string): [string, string] {
-    return this.teamsFromRecentMatchDetail(matchId) || splitMatchTeams(matchName);
+    return this.jumpTeamNames.get(matchId) || this.teamsFromRecentMatchDetail(matchId) || splitMatchTeams(matchName);
   }
 
   private searchKeywords(matchId: number, matchName?: string, outcomeName?: string): string[] {
@@ -1665,9 +1678,145 @@ export class FBBrowserWorker {
     return ok === "yes";
   }
 
+  private matchDetailId(rec: SniffRecord): number {
+    const body = rec.response_body as { data?: { id?: number; mid?: number } };
+    return Number(body?.data?.id ?? body?.data?.mid ?? 0);
+  }
+
+  /** 页面里的登录态拉这场中文队名。列表和搜索都是中文。 */
+  private async fetchChineseNames(matchId: number): Promise<[string, string] | null> {
+    if (!this.page) return null;
+    const raw = await this.evalPage(
+      `(async () => {
+        var token = "";
+        var stores = [localStorage, sessionStorage];
+        for (var s = 0; s < stores.length && !token; s++) {
+          var store = stores[s];
+          for (var i = 0; i < store.length; i++) {
+            var k = store.key(i) || "";
+            var v = store.getItem(k) || "";
+            if (v.length < 16 || v.length > 4000) continue;
+            if (/token|authorization/i.test(k)) { token = v; break; }
+          }
+        }
+        token = String(token).replace(/^[\\"']|[\\"']$/g, "");
+        var keys = [];
+        try { for (var i = 0; i < localStorage.length && keys.length < 12; i++) keys.push(localStorage.key(i)); } catch (e) {}
+        var headers = {"content-type":"application/json","accept":"application/json"};
+        if (token) headers["Authorization"] = token;
+        try {
+          var r = await fetch("https://sportapi.fastball2.com/v1/match/getMatchDetail", {
+            method: "POST", credentials: "omit", headers: headers,
+            body: JSON.stringify({languageType:"CMN", matchId: ${matchId}, oddsType: 1})
+          });
+          var j = await r.json();
+          var d = j && j.data;
+          if (!d) return "status=" + r.status + " token=" + (token ? "yes" : "no") + " keys=" + keys.join(",") + " body=" + JSON.stringify(j).slice(0, 120);
+          var home = "", away = "";
+          var mgs = d.mg || [];
+          for (var n = 0; n < mgs.length; n++) {
+            if (mgs[n].mty !== 1005 || mgs[n].pe !== 1001) continue;
+            var op = (((mgs[n].mks || [])[0]) || {}).op || [];
+            for (var k = 0; k < op.length; k++) {
+              if (op[k].ty === 1 && op[k].na) home = op[k].na;
+              if (op[k].ty === 2 && op[k].na) away = op[k].na;
+            }
+            if (home && away) break;
+          }
+          if (!home || !away) return "noname status=" + r.status;
+          return "names=" + home + "|" + away;
+        } catch (e) {
+          return "err " + String(e);
+        }
+      })()`,
+      8000,
+    );
+    wlog(`detail fetch match=${matchId} ${raw}`);
+    if (!raw.startsWith("names=")) return null;
+    const parts = raw.slice("names=".length).split("|");
+    if (parts.length < 2 || !parts[0] || !parts[1]) return null;
+    return [parts[0], parts[1]];
+  }
+
+  /** 地址栏 matchId 换不了当前列表。中文队名还没取到时不在这里空等。 */
+  private async jumpToMatch(req: FBPlaceBetReq): Promise<void> {
+    if (!this.page || req.match_id <= 0) return;
+    const wantId = req.match_id;
+    const known = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
+    if (known) this.jumpTeamNames.set(wantId, known);
+    const fetched = known || null;
+    if (fetched) this.jumpTeamNames.set(wantId, fetched);
+    const kw = (fetched?.[0] || splitMatchTeams(req.match_name)[0].split(/\s+/)[0] || "").trim();
+    if (kw.length < 2) {
+      wlog(`jump skip short name match=${wantId}`);
+      return;
+    }
+    const opened = await this.evalPage(
+      `(() => {
+        var t = document.querySelector(".menu-search-bar");
+        if (t) t.click();
+        return t ? "trigger" : "no-trigger";
+      })()`,
+      3000,
+    );
+    await sleep(300);
+    const focused = await this.evalPage(
+      `(() => {
+        var input = document.querySelector(".search-content-input, #menu-search-bar, input[placeholder='搜索']");
+        if (!input) return "no-input";
+        input.focus();
+        input.click();
+        return "input";
+      })()`,
+      3000,
+    );
+    wlog(`search open=${opened} focus=${focused} kw=${kw}`);
+    if (focused !== "input") return;
+    await this.page.keyboard.press("Control+A").catch(() => {});
+    await this.page.keyboard.press("Backspace").catch(() => {});
+    await this.page.keyboard.type(kw, { delay: 18 });
+    await sleep(1200);
+    const clicked = await this.evalPage(
+      `((kw) => {
+        var root = document.querySelector(".search-content") || document.body;
+        var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        var n = 0;
+        var t0 = Date.now();
+        var kwL = String(kw).toLowerCase();
+        while (w.nextNode() && n++ < 1500) {
+          if ((n & 63) === 0 && Date.now() - t0 > 400) return "timeout";
+          var t = (w.currentNode.nodeValue || "").trim();
+          if (t.length < 2 || t.length > 48) continue;
+          if (t.toLowerCase().indexOf(kwL) < 0) continue;
+          var el = w.currentNode.parentElement;
+          if (!el) continue;
+          el.click();
+          return "clicked " + t.slice(0, 40);
+        }
+        return "no-result";
+      })(${JSON.stringify(kw)})`,
+      3000,
+    );
+    wlog(`search click=${clicked}`);
+    await this.page.keyboard.press("Escape").catch(() => {});
+    const names = this.teamsFromRecentMatchDetail(wantId);
+    wlog(`jump names=${names ? names.join("|") : "none"} match=${wantId} url=${this.page.url()}`);
+    await sleep(500);
+  }
+
+  private async clickOddsOnMatch(req: FBPlaceBetReq): Promise<string> {
+    let detail = await this.clickOddsByKeyword(req);
+    if (detail.startsWith("clicked=") || !this.page) return detail;
+    await sleep(700);
+    detail = await this.clickOddsByKeyword(req);
+    wlog(`click retry ${detail}`);
+    return detail;
+  }
+
   private async clickOddsByKeyword(req: FBPlaceBetReq): Promise<string> {
     if (!this.page) return "err no page";
     const kws = this.searchKeywords(req.match_id, req.match_name, req.outcome_name).filter((k) => k.length >= 2);
+    wlog(`click keys=${kws.join("|")} match=${req.match_id}`);
     // 不读坐标、不全页 layout。列表独赢在文档顺序里是前三个赔率：主、客、和。
     const clickScript = `({keys, selection}) => {
       var t0 = Date.now();
