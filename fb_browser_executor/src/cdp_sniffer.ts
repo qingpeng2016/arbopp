@@ -46,6 +46,12 @@ export class CDPSniffer {
   private waiters: Set<Waiter> = new Set();
   private selectors: SelectorConfig;
   private verbose: boolean;
+  /** 页面自己请求比赛详情时带上的登录头，供 Node 侧再查其他比赛。 */
+  lastApiAuth = "";
+  lastApiAuthHeader = "authorization";
+  lastApiCookie = "";
+  lastApiBase = "";
+  private loggedDetailHeaderKeys = false;
 
   constructor(selectors: SelectorConfig, verbose = true) {
     this.selectors = selectors;
@@ -99,12 +105,39 @@ export class CDPSniffer {
     return null;
   }
 
+  private loggedSearch = false;
+
   private async handleResponse(resp: Response): Promise<void> {
     const url = resp.url();
+    if (!this.loggedSearch && /queryMatch|Recommend|search/i.test(url)) {
+      this.loggedSearch = true;
+      const post = resp.request().postData() || "";
+      console.log(`[sniff] search url=${url} body=${post.slice(0, 240)}`);
+    }
     const category = this.classifyUrl(url);
     if (!category) return;
 
     const req = resp.request();
+    if (category === "match_detail") {
+      const headerMap = req.allHeaders ? await req.allHeaders() : req.headers();
+      if (!this.loggedDetailHeaderKeys) {
+        this.loggedDetailHeaderKeys = true;
+        console.log(`[sniff] detail header keys=${Object.keys(headerMap).join(",")}`);
+      }
+      for (const [key, value] of Object.entries(headerMap)) {
+        if (!value) continue;
+        if (key.toLowerCase() === "cookie") this.lastApiCookie = value;
+        if (/authorization|^token$|x-token|player-token/i.test(key)) {
+          this.lastApiAuth = value;
+          this.lastApiAuthHeader = key;
+        }
+      }
+      try {
+        this.lastApiBase = new URL(url).origin;
+      } catch {
+        // ignore malformed url
+      }
+    }
     const contentType = (resp.headers()["content-type"] || "").toLowerCase();
     if (contentType && !contentType.includes("json") && !contentType.includes("text")) {
       return;

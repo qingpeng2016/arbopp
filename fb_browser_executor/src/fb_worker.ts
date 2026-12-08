@@ -114,6 +114,8 @@ export class FBBrowserWorker {
   private idempotencyMap = new Map<string, FBPlaceBetResp>();
   /** matchId -> 页面上的中文主客队名。英文队名对不上列表。 */
   private jumpTeamNames = new Map<number, [string, string]>();
+  private jumpLeagueNames = new Map<number, string>();
+  private jumpBeginAt = new Map<number, number>();
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
@@ -457,11 +459,20 @@ export class FBBrowserWorker {
       } else {
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
         wlog(`click-first match=${req.match_id} league=${req.league_id || 0} sel=${req.selection_type} url=${this.page?.url() || ""}`);
-        await this.jumpToMatch(req);
-        let clickDetail = await this.clickOddsOnMatch(req);
+        let clickDetail = await this.placeOnPage(req);
         timing.nav_done_ms = Date.now();
+        wlog(`placeOnPage=${clickDetail} match=${req.match_id}`);
+        if (clickDetail === "yes") {
+          timing.submit_click_ms = Date.now();
+          wlog(`left slip 投注成功 client=${req.client_order_id}`);
+          return this.finish(req, timing, {
+            status: "CONFIRMED",
+            platform_order_id: `DOM_${req.client_order_id}`,
+            accepted_odds: req.expected_odds,
+            accepted_stake: req.stake,
+          });
+        }
         let clicked = clickDetail.startsWith("clicked=");
-        wlog(`clicked=${clicked} detail=${clickDetail} match=${req.match_id}`);
         if (!clicked) {
           return this.finish(req, timing, {
             status: "REJECTED_PRECHECK",
@@ -1683,125 +1694,343 @@ export class FBBrowserWorker {
     return Number(body?.data?.id ?? body?.data?.mid ?? 0);
   }
 
-  /** 页面里的登录态拉这场中文队名。列表和搜索都是中文。 */
+  /** 用页面刚才请求详情时的登录头，在 Node 里查这场中文队名。不走页面 fetch，避免 CORS 把主线程卡住。 */
   private async fetchChineseNames(matchId: number): Promise<[string, string] | null> {
-    if (!this.page) return null;
-    const raw = await this.evalPage(
-      `(async () => {
-        var token = "";
-        var stores = [localStorage, sessionStorage];
-        for (var s = 0; s < stores.length && !token; s++) {
-          var store = stores[s];
-          for (var i = 0; i < store.length; i++) {
-            var k = store.key(i) || "";
-            var v = store.getItem(k) || "";
-            if (v.length < 16 || v.length > 4000) continue;
-            if (/token|authorization/i.test(k)) { token = v; break; }
-          }
+    if (!this.sniffer.lastApiBase) {
+      await this.sniffer.waitFor("match_detail", 1500).catch(() => null);
+    }
+    const auth = this.sniffer.lastApiAuth;
+    const base = this.sniffer.lastApiBase;
+    if (!base) {
+      wlog(`detail fetch no api base match=${matchId}`);
+      return null;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      origin: "https://www.fb.vip",
+      referer: "https://www.fb.vip/",
+    };
+    if (auth) headers[this.sniffer.lastApiAuthHeader] = auth;
+    if (this.sniffer.lastApiCookie) headers.cookie = this.sniffer.lastApiCookie;
+    try {
+      const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
+        signal: ctrl.signal,
+      });
+      const json = (await resp.json()) as {
+        data?: {
+          lg?: { na?: string };
+          ts?: Array<{ na?: string }>;
+          mg?: Array<{ mty?: number; pe?: number; mks?: Array<{ op?: Array<{ ty?: number; na?: string }> }> }>;
+        };
+      };
+      const data = json.data;
+      const leagueName = data?.lg?.na?.trim() || "";
+      const beginAt = Number((data as { bt?: number } | undefined)?.bt || 0);
+      if (beginAt > 0) this.jumpBeginAt.set(matchId, beginAt);
+      let home = data?.ts?.[0]?.na?.trim() || "";
+      let away = data?.ts?.[1]?.na?.trim() || "";
+      for (const mg of data?.mg || []) {
+        if (home && away) break;
+        if (mg.mty !== 1005 || mg.pe !== 1001) continue;
+        for (const op of mg.mks?.[0]?.op || []) {
+          if (op.ty === 1 && op.na) home = op.na.trim();
+          if (op.ty === 2 && op.na) away = op.na.trim();
         }
-        token = String(token).replace(/^[\\"']|[\\"']$/g, "");
-        var keys = [];
-        try { for (var i = 0; i < localStorage.length && keys.length < 12; i++) keys.push(localStorage.key(i)); } catch (e) {}
-        var headers = {"content-type":"application/json","accept":"application/json"};
-        if (token) headers["Authorization"] = token;
-        try {
-          var r = await fetch("https://sportapi.fastball2.com/v1/match/getMatchDetail", {
-            method: "POST", credentials: "omit", headers: headers,
-            body: JSON.stringify({languageType:"CMN", matchId: ${matchId}, oddsType: 1})
-          });
-          var j = await r.json();
-          var d = j && j.data;
-          if (!d) return "status=" + r.status + " token=" + (token ? "yes" : "no") + " keys=" + keys.join(",") + " body=" + JSON.stringify(j).slice(0, 120);
-          var home = "", away = "";
-          var mgs = d.mg || [];
-          for (var n = 0; n < mgs.length; n++) {
-            if (mgs[n].mty !== 1005 || mgs[n].pe !== 1001) continue;
-            var op = (((mgs[n].mks || [])[0]) || {}).op || [];
-            for (var k = 0; k < op.length; k++) {
-              if (op[k].ty === 1 && op[k].na) home = op[k].na;
-              if (op[k].ty === 2 && op[k].na) away = op[k].na;
-            }
-            if (home && away) break;
-          }
-          if (!home || !away) return "noname status=" + r.status;
-          return "names=" + home + "|" + away;
-        } catch (e) {
-          return "err " + String(e);
-        }
-      })()`,
-      8000,
-    );
-    wlog(`detail fetch match=${matchId} ${raw}`);
-    if (!raw.startsWith("names=")) return null;
-    const parts = raw.slice("names=".length).split("|");
-    if (parts.length < 2 || !parts[0] || !parts[1]) return null;
-    return [parts[0], parts[1]];
+      }
+      wlog(`detail fetch match=${matchId} status=${resp.status} names=${home}|${away} league=${leagueName} bt=${beginAt}`);
+      if (!home || !away) return null;
+      if (leagueName) this.jumpLeagueNames.set(matchId, leagueName);
+      return [home, away];
+    } catch (err) {
+      wlog(`detail fetch match=${matchId} err ${String(err)}`);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** 地址栏 matchId 换不了当前列表。中文队名还没取到时不在这里空等。 */
+  /**
+   * 早盘比赛不在滚球列表里。一次页面脚本里点开早盘、联赛、独赢并提交，
+   * 避免每次 evaluate 都在 CDP 上排队把 55 秒上限耗光。
+   */
+  private async placeOnPage(req: FBPlaceBetReq): Promise<string> {
+    if (!this.page || req.match_id <= 0) return "err no page";
+    const wantId = req.match_id;
+    const known = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
+    const fetched = known || (await this.fetchChineseNames(wantId));
+    if (!fetched) {
+      wlog(`jump no chinese name match=${wantId}`);
+      return "no chinese name";
+    }
+    this.jumpTeamNames.set(wantId, fetched);
+    const early = (this.jumpBeginAt.get(wantId) || 0) > Date.now() + 30 * 60 * 1000;
+    const league = this.jumpLeagueNames.get(wantId) || "";
+    const stakeText = Number.isInteger(req.stake) ? String(req.stake) : req.stake.toFixed(2);
+    const marker = req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";
+    const arg = JSON.stringify({
+      home: fetched[0].trim(),
+      away: fetched[1].trim(),
+      league,
+      early,
+      selection: req.selection_type,
+      stake: stakeText,
+      marker,
+    });
+    return this.evalPage(
+      `(async (a) => {
+        function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+        function visible(el) {
+          if (!el || !el.offsetParent) return false;
+          var p = el;
+          for (var i = 0; i < 8 && p; i++) {
+            var tag = p.tagName;
+            if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA") return false;
+            var cls = String(p.className || "");
+            if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return false;
+            p = p.parentElement;
+          }
+          return true;
+        }
+        function clickLabel(want, also) {
+          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var n = 0;
+          while (w.nextNode() && n++ < 5000) {
+            var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+            if (!t) continue;
+            var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
+            if (!hit) continue;
+            var el = w.currentNode.parentElement;
+            if (!visible(el)) continue;
+            if (also) {
+              var box = el;
+              var near = false;
+              for (var up = 0; up < 5 && box; up++) {
+                var tx = (box.textContent || "").replace(/\\s+/g, "");
+                if (tx.length > 80) break;
+                if (tx.indexOf(also) >= 0) { near = true; break; }
+                box = box.parentElement;
+              }
+              if (!near) continue;
+            }
+            var target = el;
+            var upEl = el;
+            for (var i = 0; i < 3 && upEl.parentElement; i++) {
+              if (!upEl.parentElement.offsetParent) break;
+              var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
+              if (pt.length > want.length + 6) break;
+              upEl = upEl.parentElement;
+              target = upEl;
+            }
+            target.click();
+            return t;
+          }
+          return "";
+        }
+        var closeBtn = document.querySelector(".receipt-title-close-btn");
+        if (closeBtn) closeBtn.click();
+        for (var c = 0; c < 8; c++) {
+          var gone = true;
+          var cw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var cn = 0;
+          while (cw.nextNode() && cn++ < 2500) {
+            if ((cw.currentNode.nodeValue || "").indexOf("投注成功") >= 0) { gone = false; break; }
+          }
+          if (gone) break;
+          await sleep(150);
+        }
+        if (a.early) clickLabel("早盘", "");
+        var leagueHit = "";
+        for (var i = 0; i < 16 && a.league; i++) {
+          leagueHit = clickLabel(a.league, "");
+          if (leagueHit) break;
+          await sleep(200);
+        }
+        function clickOdds() {
+          var t0 = Date.now();
+          var anchor = null;
+          var anchorText = "";
+          var scan = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var seen = 0;
+          while (scan.nextNode() && seen++ < 8000 && !anchor) {
+            if ((seen & 127) === 0 && Date.now() - t0 > 400) break;
+            var raw = scan.currentNode.nodeValue || "";
+            if (raw.length < 2 || raw.length > 24) continue;
+            var t = raw.trim();
+            if (t !== a.home && t !== a.away) continue;
+            var el = scan.currentNode.parentElement;
+            if (!el || !el.offsetParent) continue;
+            var skip = false;
+            var p = el;
+            for (var up = 0; up < 8 && p; up++) {
+              var cls = String(p.className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) { skip = true; break; }
+              p = p.parentElement;
+            }
+            if (skip) continue;
+            anchor = el;
+            anchorText = t;
+          }
+          if (!anchor) return "";
+          var column = null;
+          var box = anchor;
+          for (var up = 0; up < 8 && box && !column; up++) {
+            var nodes = box.querySelectorAll("div, span");
+            var n = nodes.length < 60 ? nodes.length : 60;
+            for (var j = 0; j < n; j++) {
+              if (nodes[j].children.length < 1 || nodes[j].children.length > 8) continue;
+              var tx = nodes[j].textContent || "";
+              if (tx.length < 8 || tx.length > 64) continue;
+              var nums = tx.match(/\\d+\\.\\d{2}/g);
+              if (nums && nums.length === 3) { column = nodes[j]; break; }
+            }
+            box = box.parentElement;
+          }
+          if (!column) return "";
+          var leaves = [];
+          var lw = document.createTreeWalker(column, NodeFilter.SHOW_TEXT);
+          var ls = 0;
+          while (lw.nextNode() && ls++ < 20) {
+            var v = (lw.currentNode.nodeValue || "").trim();
+            if (/^\\d+\\.\\d{2}$/.test(v) && lw.currentNode.parentElement) leaves.push(lw.currentNode.parentElement);
+          }
+          if (leaves.length < 3) return "";
+          var index = a.selection === 2 ? 2 : a.selection === 3 ? 1 : 0;
+          var target = leaves[index] || leaves[0];
+          target.click();
+          return "clicked=" + (target.textContent || "").trim() + " anchor=" + anchorText;
+        }
+        var odds = "";
+        for (var k = 0; k < 16; k++) {
+          odds = clickOdds();
+          if (odds) break;
+          await sleep(200);
+        }
+        if (!odds) return "miss league=" + (leagueHit || "no") + " names=" + a.home + "|" + a.away;
+        await sleep(350);
+        function findSlip() {
+          var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var steps = 0;
+          while (walker.nextNode() && steps++ < 8000) {
+            var raw = (walker.currentNode.nodeValue || "").replace(/\\s+/g, "");
+            if (raw !== "确认投注") continue;
+            var btn = walker.currentNode.parentElement;
+            var box = btn;
+            var text = "";
+            for (var up = 0; up < 8 && box; up++) {
+              var tx = box.textContent || "";
+              if (tx.length > 700) break;
+              if (tx.indexOf("独赢") >= 0) { text = tx; break; }
+              box = box.parentElement;
+            }
+            if (!text) return null;
+            return { btn: btn, box: box, text: text };
+          }
+          return null;
+        }
+        var slip = null;
+        for (var s = 0; s < 10; s++) {
+          slip = findSlip();
+          if (slip) break;
+          await sleep(150);
+        }
+        if (!slip) return odds + " submit=nobtn";
+        if (slip.text.indexOf(a.marker) < 0) return odds + " submit=nomark";
+        var input = slip.box.querySelector("input");
+        if (input) {
+          var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+          if (desc && desc.set) desc.set.call(input, a.stake);
+          else input.value = a.stake;
+          input.dispatchEvent(new InputEvent("input", { bubbles: true, data: a.stake, inputType: "insertText" }));
+        }
+        slip.btn.click();
+        for (var r = 0; r < 15; r++) {
+          await sleep(200);
+          var sw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var sn = 0;
+          while (sw.nextNode() && sn++ < 4000) {
+            if ((sw.currentNode.nodeValue || "").indexOf("投注成功") >= 0) return "yes";
+          }
+        }
+        return odds + " submit=no";
+      })(${arg})`,
+      8000,
+    );
+  }
+
+  /** 地址栏 matchId 换不了当前列表。用中文队名搜索再点开。 */
   private async jumpToMatch(req: FBPlaceBetReq): Promise<void> {
     if (!this.page || req.match_id <= 0) return;
     const wantId = req.match_id;
     const known = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
-    if (known) this.jumpTeamNames.set(wantId, known);
-    const fetched = known || null;
-    if (fetched) this.jumpTeamNames.set(wantId, fetched);
-    const kw = (fetched?.[0] || splitMatchTeams(req.match_name)[0].split(/\s+/)[0] || "").trim();
-    if (kw.length < 2) {
-      wlog(`jump skip short name match=${wantId}`);
+    const fetched = known || (await this.fetchChineseNames(wantId));
+    if (!fetched) {
+      wlog(`jump no chinese name match=${wantId}`);
       return;
     }
-    const opened = await this.evalPage(
+    this.jumpTeamNames.set(wantId, fetched);
+    const beginAt = this.jumpBeginAt.get(wantId) || 0;
+    if (beginAt > Date.now() + 30 * 60 * 1000) {
+      const tab = await this.clickExactText("早盘");
+      wlog(`jump early tab=${tab} match=${wantId}`);
+      await sleep(1200);
+    }
+    const leagueKw = this.jumpLeagueNames.get(wantId) || "";
+    if (leagueKw) {
+      const league = await this.clickExactText(leagueKw);
+      wlog(`jump league=${league} match=${wantId}`);
+      await sleep(700);
+    }
+    wlog(`jump names=${fetched.join("|")} match=${wantId} url=${this.page.url()}`);
+  }
+
+  /** 点页面上的短文字。不点搜索框，搜索框的 click 会把主线程卡住。 */
+  private async clickExactText(label: string): Promise<string> {
+    return this.evalPage(
       `(() => {
-        var t = document.querySelector(".menu-search-bar");
-        if (t) t.click();
-        return t ? "trigger" : "no-trigger";
-      })()`,
-      3000,
-    );
-    await sleep(300);
-    const focused = await this.evalPage(
-      `(() => {
-        var input = document.querySelector(".search-content-input, #menu-search-bar, input[placeholder='搜索']");
-        if (!input) return "no-input";
-        input.focus();
-        input.click();
-        return "input";
-      })()`,
-      3000,
-    );
-    wlog(`search open=${opened} focus=${focused} kw=${kw}`);
-    if (focused !== "input") return;
-    await this.page.keyboard.press("Control+A").catch(() => {});
-    await this.page.keyboard.press("Backspace").catch(() => {});
-    await this.page.keyboard.type(kw, { delay: 18 });
-    await sleep(1200);
-    const clicked = await this.evalPage(
-      `((kw) => {
-        var root = document.querySelector(".search-content") || document.body;
-        var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        var want = ${JSON.stringify(label)};
+        var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         var n = 0;
         var t0 = Date.now();
-        var kwL = String(kw).toLowerCase();
-        while (w.nextNode() && n++ < 1500) {
-          if ((n & 63) === 0 && Date.now() - t0 > 400) return "timeout";
-          var t = (w.currentNode.nodeValue || "").trim();
-          if (t.length < 2 || t.length > 48) continue;
-          if (t.toLowerCase().indexOf(kwL) < 0) continue;
+        while (w.nextNode() && n++ < 5000) {
+          if ((n & 127) === 0 && Date.now() - t0 > 350) break;
+          var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+          if (!t) continue;
+          var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
+          if (!hit) continue;
           var el = w.currentNode.parentElement;
           if (!el) continue;
-          el.click();
-          return "clicked " + t.slice(0, 40);
+          var skip = false;
+          var p = el;
+          for (var up = 0; up < 8 && p; up++) {
+            var tag = p.tagName;
+            if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA") { skip = true; break; }
+            var cls = String(p.className || "");
+            if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) { skip = true; break; }
+            p = p.parentElement;
+          }
+          if (skip || !el.offsetParent) continue;
+          var target = el;
+          var upEl = el;
+          for (var i = 0; i < 3 && upEl.parentElement; i++) {
+            if (!upEl.parentElement.offsetParent) break;
+            var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
+            if (pt.length > want.length + 6) break;
+            upEl = upEl.parentElement;
+            target = upEl;
+          }
+          target.click();
+          return "clicked " + t;
         }
-        return "no-result";
-      })(${JSON.stringify(kw)})`,
-      3000,
+        return "miss " + want;
+      })()`,
+      2500,
     );
-    wlog(`search click=${clicked}`);
-    await this.page.keyboard.press("Escape").catch(() => {});
-    const names = this.teamsFromRecentMatchDetail(wantId);
-    wlog(`jump names=${names ? names.join("|") : "none"} match=${wantId} url=${this.page.url()}`);
-    await sleep(500);
   }
 
   private async clickOddsOnMatch(req: FBPlaceBetReq): Promise<string> {
@@ -1832,7 +2061,8 @@ export class FBBrowserWorker {
         var t = raw.trim();
         if (t.length < 2 || t.length > 18) continue;
         var needle = "";
-        for (var k = 0; k < want.length; k++) if (t.indexOf(want[k]) >= 0) { needle = want[k]; break; }
+        if (want.length >= 2 && t.indexOf(want[0]) >= 0 && t.indexOf(want[1]) >= 0) needle = want[0];
+        else for (var k = 0; k < want.length; k++) if (t === want[k]) { needle = want[k]; break; }
         if (!needle) continue;
         var el = scan.currentNode.parentElement;
         if (!el) continue;
