@@ -444,28 +444,36 @@ export class FBBrowserWorker {
 
       let liveQuote: FBLiveQuoteSnap | undefined;
       let quoteRec: SniffRecord | null = null;
-      let betSlipVerify = await Promise.race([
-        this.readBetSlipVerify(),
-        sleep(800).then(() => null),
-      ]);
-      const slipReady =
-        betSlipVerify &&
-        betSlipVerify.item_count === 1 &&
-        this.betSlipMatchesReq(req, betSlipVerify);
+      // 不在点击前读右侧 menu-betting-box。那次 evaluate 一旦被 race 丢掉，
+      // 会占住 CDP，后面的找赔率脚本全部超时，订单就变成 ODDS_BUTTON_NOT_FOUND。
+      let betSlipVerify: FBBetSlipVerify | null = null;
+      const slipReady = false;
 
       if (slipReady) {
         timing.nav_done_ms = recvMs;
         timing.quote_verified_ms = Date.now();
       } else {
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
-        wlog(`click-first match=${req.match_id} url=${this.page?.url() || ""}`);
-        let clicked = await this.clickOddsByKeyword(req);
-        if (!clicked) {
-          clicked = await this.clickOddsByKeyword(req);
-        }
+        wlog(`click-first match=${req.match_id} sel=${req.selection_type} url=${this.page?.url() || ""}`);
+        let clickDetail = await this.clickOddsByKeyword(req);
         timing.nav_done_ms = Date.now();
-        wlog(`clicked=${clicked} match=${req.match_id}`);
-        if (clicked && (await this.submitLeftSlip(req.stake))) {
+        let clicked = clickDetail.startsWith("clicked=");
+        wlog(`clicked=${clicked} detail=${clickDetail} match=${req.match_id}`);
+        if (clicked && (await this.submitLeftSlip(req.stake, req.selection_type))) {
+          timing.submit_click_ms = Date.now();
+          wlog(`left slip 投注成功 client=${req.client_order_id}`);
+          return this.finish(req, timing, {
+            status: "CONFIRMED",
+            platform_order_id: `DOM_${req.client_order_id}`,
+            accepted_odds: req.expected_odds,
+            accepted_stake: req.stake,
+          });
+        }
+        // 已选中的格子再点一次会取消。注单没打开就再点一次。
+        clickDetail = await this.clickOddsByKeyword(req);
+        clicked = clickDetail.startsWith("clicked=");
+        wlog(`retry clicked=${clicked} detail=${clickDetail}`);
+        if (clicked && (await this.submitLeftSlip(req.stake, req.selection_type))) {
           timing.submit_click_ms = Date.now();
           wlog(`left slip 投注成功 client=${req.client_order_id}`);
           return this.finish(req, timing, {
@@ -476,14 +484,23 @@ export class FBBrowserWorker {
           });
         }
         if (!clicked) {
-          return await this.failWithScreenshot(
-            req,
-            timing,
-            "REJECTED_PRECHECK",
-            "ODDS_BUTTON_NOT_FOUND",
-            `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type})`,
-          );
+          return this.finish(req, timing, {
+            status: "REJECTED_PRECHECK",
+            platform_order_id: "",
+            accepted_odds: 0,
+            accepted_stake: 0,
+            reject_code: "ODDS_BUTTON_NOT_FOUND",
+            reject_reason: `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type}, ${clickDetail})`,
+          });
         }
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "SUBMIT_BUTTON_NOT_FOUND",
+          reject_reason: "clicked 1X2 but 确认投注 was not on the left slip",
+        });
 
         await this.page
           .locator(".menu-betting-box .straight-bet-item-info")
@@ -1527,139 +1544,196 @@ export class FBBrowserWorker {
     return out == null ? "" : String(out);
   }
 
-  /** 左侧注单（点赔率后出现）：填金额并点「确认投注」。 */
-  private async submitLeftSlip(stake: number): Promise<boolean> {
+  /** 跑完页面脚本再返回。race 丢掉的 evaluate 会占住 CDP，下一单必超时。 */
+  private async evalPage(expression: string, capMs: number): Promise<string> {
+    if (!this.page) return "err no page";
+    let settled = "";
+    const job = this.page
+      .evaluate(expression)
+      .then((v) => {
+        settled = v == null ? "" : String(v);
+        return settled;
+      })
+      .catch((err) => {
+        settled = `err ${String(err)}`;
+        return settled;
+      });
+    const raced = await Promise.race([job, sleep(capMs).then(() => "timeout")]);
+    if (raced === "timeout" && !settled) {
+      wlog(`eval still running after ${capMs}ms, waiting for it to finish`);
+      settled = await job;
+    }
+    return settled || raced;
+  }
+
+  /** 左侧注单：用 XPath 找「确认投注」，不扫全页、不读坐标。 */
+  private async submitLeftSlip(stake: number, selection: number): Promise<boolean> {
     if (!this.page) return false;
     const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
-    const inputPos = await this.evalExpr(`(() => {
-      var inputs = document.querySelectorAll("input");
-      var best = "";
-      var bestW = 0;
-      for (var i = 0; i < inputs.length; i++) {
-        var r = inputs[i].getBoundingClientRect();
-        if (r.left > 420 || r.width < 36 || r.height < 14 || r.top < 40) continue;
-        if (r.width > bestW) { bestW = r.width; best = Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2); }
-      }
-      return best;
-    })()`);
-    if (inputPos.includes(",")) {
-      const [x, y] = inputPos.split(",").map(Number);
-      await this.page.mouse.click(x, y).catch(() => {});
-      await this.page.keyboard.press("Control+A").catch(() => {});
-      await this.page.keyboard.type(stakeText, { delay: 25 }).catch(() => {});
-      await sleep(200);
-    }
-    const btnPos = await this.evalExpr(`(() => {
-      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      var n = 0;
-      while (walker.nextNode() && n++ < 20000) {
-        var t = (walker.currentNode.nodeValue || "").replace(/\\s/g, "");
-        if (t.indexOf("确认投注") < 0) continue;
-        var el = walker.currentNode.parentElement;
-        if (!el) continue;
-        var r = el.getBoundingClientRect();
-        if (r.width < 30 || r.height < 12) continue;
-        return Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2);
-      }
-      return "";
-    })()`);
-    wlog(`left slip input=${inputPos || "none"} confirm=${btnPos || "none"}`);
-    if (!btnPos.includes(",")) return false;
-    const [bx, by] = btnPos.split(",").map(Number);
-    await this.page.mouse.click(bx, by).catch(() => {});
-    await sleep(900);
-    const ok = await this.evalExpr(`(() => (document.body.innerText || "").indexOf("投注成功") >= 0 ? "yes" : "no")()`);
+    const marker = selection === 2 ? "客" : selection === 3 ? "和" : "主";
+    const prepare = await this.evalPage(
+      `(() => {
+        var marker = ${JSON.stringify(marker)};
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        var btn = null;
+        var steps = 0;
+        var t0 = Date.now();
+        while (walker.nextNode() && steps++ < 8000) {
+          if ((steps & 127) === 0 && Date.now() - t0 > 400) break;
+          var raw = (walker.currentNode.nodeValue || "").replace(/\\s+/g, "");
+          if (raw !== "确认投注") continue;
+          btn = walker.currentNode.parentElement;
+          break;
+        }
+        if (!btn) return "nobtn";
+        var box = btn;
+        var text = "";
+        for (var up = 0; up < 8 && box; up++) {
+          var tx = box.textContent || "";
+          if (tx.length > 700) break;
+          if (tx.indexOf("独赢") >= 0) { text = tx; break; }
+          box = box.parentElement;
+        }
+        if (!text) return "nobtn";
+        if (text.indexOf(marker) < 0) {
+          var dw = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+          var ds = 0;
+          while (dw.nextNode() && ds++ < 200) {
+            if ((dw.currentNode.nodeValue || "").replace(/\\s+/g, "") === "删除") {
+              if (dw.currentNode.parentElement) dw.currentNode.parentElement.click();
+              break;
+            }
+          }
+          return "nomark";
+        }
+        var input = box.querySelector("input");
+        if (input) {
+          input.focus();
+          input.click();
+        }
+        return "ready";
+      })()`,
+      2500,
+    );
+    wlog(`left slip prepare=${prepare} marker=${marker}`);
+    if (prepare !== "ready") return false;
+    await this.page.keyboard.press("Control+A").catch(() => {});
+    await this.page.keyboard.type(stakeText, { delay: 15 }).catch(() => {});
+    await sleep(120);
+    const submitted = await this.evalPage(
+      `(() => {
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        var steps = 0;
+        var t0 = Date.now();
+        while (walker.nextNode() && steps++ < 8000) {
+          if ((steps & 127) === 0 && Date.now() - t0 > 400) break;
+          if ((walker.currentNode.nodeValue || "").replace(/\\s+/g, "") !== "确认投注") continue;
+          var el = walker.currentNode.parentElement;
+          var b = el;
+          for (var up = 0; up < 8 && b; up++) {
+            var tx = b.textContent || "";
+            if (tx.length > 700) break;
+            if (tx.indexOf("独赢") >= 0 && tx.indexOf(${JSON.stringify(marker)}) >= 0) {
+              el.click();
+              return "clicked";
+            }
+            b = b.parentElement;
+          }
+          return "nobtn";
+        }
+        return "nobtn";
+      })()`,
+      2500,
+    );
+    wlog(`left slip submit=${submitted}`);
+    if (submitted !== "clicked") return false;
+    await sleep(700);
+    const ok = await this.evalPage(
+      `(() => {
+        var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        var n = 0;
+        var t0 = Date.now();
+        while (w.nextNode() && n++ < 8000) {
+          if ((n & 127) === 0 && Date.now() - t0 > 400) break;
+          if ((w.currentNode.nodeValue || "").indexOf("投注成功") >= 0) return "yes";
+        }
+        return "no";
+      })()`,
+      2500,
+    );
     wlog(`left slip result=${ok}`);
     return ok === "yes";
   }
 
-  private async clickOddsByKeyword(req: FBPlaceBetReq): Promise<boolean> {
-    if (!this.page) return false;
-    const kws = this.searchKeywords(req.match_id, req.match_name, req.outcome_name);
-    const ping = await Promise.race([
-      this.page.evaluate(() => document.title.slice(0, 40)),
-      sleep(4000).then(() => "timeout"),
-    ]).catch((err) => `err ${String(err)}`);
-    wlog(`eval ping=${ping}`);
-    // 字符串脚本，避免 tsx 注入 __name 导致页面里 ReferenceError。
+  private async clickOddsByKeyword(req: FBPlaceBetReq): Promise<string> {
+    if (!this.page) return "err no page";
+    const kws = this.searchKeywords(req.match_id, req.match_name, req.outcome_name).filter((k) => k.length >= 2);
+    // 不读坐标、不全页 layout。列表独赢在文档顺序里是前三个赔率：主、客、和。
     const clickScript = `({keys, selection}) => {
-      var want = (keys || []).filter(function (k) { return k && k.length >= 2; });
-      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      var t0 = Date.now();
+      var want = (keys || []).filter(function (k) { return k && String(k).length >= 2; });
       var anchor = null;
-      var steps = 0;
-      while (walker.nextNode() && steps++ < 15000) {
-        var t = (walker.currentNode.nodeValue || "").trim();
-        if (t.length < 2 || t.length > 24) continue;
-        for (var k = 0; k < want.length; k++) {
-          if (t.indexOf(want[k]) >= 0) { anchor = walker.currentNode.parentElement; break; }
+      var anchorText = "";
+      var scan = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      var seen = 0;
+      while (scan.nextNode() && seen++ < 8000 && !anchor) {
+        if ((seen & 127) === 0 && Date.now() - t0 > 500) break;
+        var raw = scan.currentNode.nodeValue || "";
+        if (raw.length < 2 || raw.length > 24) continue;
+        var t = raw.trim();
+        if (t.length < 2 || t.length > 18) continue;
+        var needle = "";
+        for (var k = 0; k < want.length; k++) if (t.indexOf(want[k]) >= 0) { needle = want[k]; break; }
+        if (!needle) continue;
+        var el = scan.currentNode.parentElement;
+        if (!el) continue;
+        var skip = false;
+        var p = el;
+        for (var up = 0; up < 8 && p; up++) {
+          var cls = String(p.className || "");
+          if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) { skip = true; break; }
+          p = p.parentElement;
         }
-        if (anchor) break;
+        if (skip) continue;
+        anchor = el;
+        anchorText = t;
       }
-      if (!anchor) return "miss anchor keys=" + want.join("|");
-      function oddsOf(root) {
-        var out = [];
-        var nodes = root.querySelectorAll("*");
-        var cap = Math.min(nodes.length, 800);
-        for (var i = 0; i < cap; i++) {
-          var el = nodes[i];
-          if (el.children.length > 0) continue;
-          var v = (el.textContent || "").trim();
-          if (/^\\d+\\.\\d{2}$/.test(v)) out.push(el);
-        }
-        return out;
-      }
+      if (!anchor) return "miss anchor keys=" + want.join("|") + " ms=" + (Date.now() - t0);
+      var column = null;
       var box = anchor;
-      var odds = [];
-      for (var up = 0; up < 10 && box; up++) {
-        odds = oddsOf(box);
-        if (odds.length >= 3 && (box.textContent || "").length < 1800) break;
+      for (var up = 0; up < 8 && box && !column; up++) {
+        var nodes = box.querySelectorAll("div, span");
+        var n = nodes.length < 60 ? nodes.length : 60;
+        for (var i = 0; i < n; i++) {
+          if (nodes[i].children.length < 1 || nodes[i].children.length > 8) continue;
+          var tx = nodes[i].textContent || "";
+          if (tx.length < 8 || tx.length > 64) continue;
+          var nums = tx.match(/\\d+\\.\\d{2}/g);
+          if (nums && nums.length === 3) { column = nodes[i]; break; }
+        }
         box = box.parentElement;
       }
-      if (odds.length < 3) return "miss odds=" + odds.length;
-      var cols = {};
-      for (var i = 0; i < odds.length; i++) {
-        var r = odds[i].getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) continue;
-        var x = Math.round(r.left / 30) * 30;
-        if (!cols[x]) cols[x] = [];
-        cols[x].push(odds[i]);
+      if (!column) return "miss col anchor=" + anchorText + " ms=" + (Date.now() - t0);
+      var leaves = [];
+      var lw = document.createTreeWalker(column, NodeFilter.SHOW_TEXT);
+      var ls = 0;
+      while (lw.nextNode() && ls++ < 20) {
+        var v = (lw.currentNode.nodeValue || "").trim();
+        if (/^\\d+\\.\\d{2}$/.test(v) && lw.currentNode.parentElement) leaves.push(lw.currentNode.parentElement);
       }
-      var xs = Object.keys(cols).map(function (n) { return Number(n); }).sort(function (a, b) { return a - b; });
-      var col = null;
-      for (var c = 0; c < xs.length; c++) {
-        if (cols[xs[c]].length >= 3) { col = cols[xs[c]]; break; }
-      }
-      if (!col) col = odds;
-      col.sort(function (a, b) { return a.getBoundingClientRect().top - b.getBoundingClientRect().top; });
-      var index = selection === 1 ? 0 : selection === 2 ? 1 : selection === 3 ? 2 : 0;
-      var target = col[index] || col[0];
-      var cell = target;
-      var cr = cell.getBoundingClientRect();
-      var x = Math.round(cr.left + cr.width / 2);
-      var y = Math.round(cr.top + cr.height / 2);
-      cell.click();
-      return "xy=" + x + "," + y + " odds=" + (target.textContent || "").trim() + " col=" + col.length;
+      if (leaves.length < 3) return "miss odds=" + leaves.length + " anchor=" + anchorText + " ms=" + (Date.now() - t0);
+      // 这一列在文档里的顺序是主、和、客，画面上才排成主、客、和。
+      var index = selection === 2 ? 2 : selection === 3 ? 1 : 0;
+      var target = leaves[index] || leaves[0];
+      target.click();
+      return "clicked=odds=" + (target.textContent || "").trim() + " sel=" + selection + " anchor=" + anchorText + " ms=" + (Date.now() - t0);
     }`;
     const argJson = JSON.stringify({ keys: kws, selection: req.selection_type });
-    const clicked = await Promise.race([
-      this.page.evaluate(`(${clickScript})(${argJson})`),
-      sleep(8000).then(() => "timeout"),
-    ]).catch((err) => `err ${String(err)}`);
-    wlog(`clickOddsByKeyword result=${clicked}`);
-    if (!clicked || clicked.startsWith("miss") || clicked === "timeout" || clicked.startsWith("err")) return false;
-    const xy = /xy=(\d+),(\d+)/.exec(String(clicked));
-    if (xy) {
-      await this.page.mouse.click(Number(xy[1]), Number(xy[2]), { delay: 40 }).catch((err) => {
-        wlog(`mouse click failed ${String(err)}`);
-      });
-    }
-    await sleep(500);
-    const n = await Promise.race([
-      this.page.evaluate(() => document.querySelectorAll(".menu-betting-box .straight-bet-item-info").length),
-      sleep(800).then(() => 0),
-    ]).catch(() => 0);
-    wlog(`betslip items=${n}`);
-    return n > 0 || /xy=\d+,\d+/.test(String(clicked));
+    const detail = await this.evalPage(`(${clickScript})(${argJson})`, 4000);
+    wlog(`clickOddsByKeyword result=${detail}`);
+    if (!detail.startsWith("clicked=")) return detail || "miss";
+    await sleep(350);
+    return detail;
   }
 
   private async clickListRow1X2(row: Locator, req: FBPlaceBetReq): Promise<boolean> {
