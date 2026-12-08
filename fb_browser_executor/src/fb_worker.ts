@@ -1772,7 +1772,9 @@ export class FBBrowserWorker {
       return "no chinese name";
     }
     this.jumpTeamNames.set(wantId, fetched);
-    const early = (this.jumpBeginAt.get(wantId) || 0) > Date.now() + 30 * 60 * 1000;
+    const beginAt = this.jumpBeginAt.get(wantId) || 0;
+    // 开球仍在未来 → 早盘；已开赛 → 滚球（原先要求 >30min 才走早盘，开球前几分钟会误进滚球列表）
+    const early = beginAt > 0 && beginAt > Date.now();
     const league = this.jumpLeagueNames.get(wantId) || "";
     const stakeText = Number.isInteger(req.stake) ? String(req.stake) : req.stake.toFixed(2);
     const marker = req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";

@@ -277,9 +277,23 @@ kill_all_run_user_processes() {
   return 0
 }
 
+# 116 等机器若装过 migrate_setup_116，会与 deploy 各起一套 go run，必须停掉并 disable。
+stop_systemd_managed_bot() {
+  local unit="prediction-arbitrage.service"
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  if systemctl list-unit-files "\${unit}" 2>/dev/null | grep -q "\${unit}"; then
+    echo ">>> [服务器] 停用 systemd bot（避免与 deploy 双开）: \${unit}"
+    systemctl stop "\${unit}" 2>/dev/null || true
+    systemctl disable "\${unit}" 2>/dev/null || true
+  fi
+}
+
 kill_all_run_bot_processes() {
   local sig="\${1:-TERM}" pid cmd
   echo ">>> [服务器] 清理 run_bot=true 进程（\${APP_DIR}）"
+  stop_systemd_managed_bot
   if [[ -f "\${PID_FILE}" ]]; then
     pid=\$(tr -d '[:space:]' <"\${PID_FILE}" 2>/dev/null || true)
     if [[ -n "\${pid}" ]]; then
@@ -411,7 +425,7 @@ start_mall() {
   local node_args=()
   cd "\${APP_DIR}" || { echo "ERROR: 无法 cd \${APP_DIR}" >&2; exit 1; }
   mkdir -p "\${BIN_DIR}" "\${LOG_DIR}"
-  if [[ -n "\${RUN_NODE}" && "\${RUN_NODE}" != "ALL" ]]; then
+  if [[ -n "\${RUN_NODE}" ]]; then
     node_args=(--node="\${RUN_NODE}")
     export RUN_NODE="\${RUN_NODE}"
   fi
