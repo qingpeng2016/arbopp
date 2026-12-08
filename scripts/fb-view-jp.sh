@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Mac：SSH 隧道 + 查看东京机 (18.176.194.218) fb.vip Chrome（Xvfb :99）
+# Mac：SSH 隧道 + 查看东京 FB 机 fb.vip Chrome（Xvfb :99）
+# 默认新机 54.95.66.116；旧 218：FB_VIEW_HOST=18.176.194.218 FB_VIEW_SSH_KEY=~/aws/arb-aws-key-jd.pem
 set -euo pipefail
 
-HOST="${FB_VIEW_HOST:-18.176.194.218}"
+HOST="${FB_VIEW_HOST:-54.95.66.116}"
 USER="${FB_VIEW_USER:-ubuntu}"
-KEY="${FB_VIEW_SSH_KEY:-$HOME/aws/arb-aws-key-jd.pem}"
+KEY="${FB_VIEW_SSH_KEY:-$HOME/.ssh/id_rsa}"
 LOCAL_NOVNC_PORT="${FB_VIEW_NOVNC_PORT:-16080}"
 LOCAL_VNC_PORT="${FB_VIEW_VNC_PORT:-15900}"
 LOCAL_EXECUTOR_PORT="${FB_VIEW_EXECUTOR_PORT:-18080}"
 
 if [[ ! -f "$KEY" ]]; then
   echo "找不到 SSH 密钥: $KEY" >&2
+  echo "新机默认 ~/.ssh/id_rsa；旧 218 请: FB_VIEW_HOST=18.176.194.218 FB_VIEW_SSH_KEY=\$HOME/aws/arb-aws-key-jd.pem $0" >&2
   exit 1
 fi
 
@@ -31,9 +33,9 @@ kill_port "${LOCAL_EXECUTOR_PORT}"
 pkill -f "127.0.0.1:${LOCAL_NOVNC_PORT}:127.0.0.1:6080" 2>/dev/null || true
 pkill -f "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:5900" 2>/dev/null || true
 
-SSH_OPTS=(-i "$KEY" -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
+SSH_OPTS=(-i "$KEY" -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
 
-echo "建立 SSH 隧道 → ${USER}@${HOST} ..."
+echo "建立 SSH 隧道 → ${USER}@${HOST} （noVNC 本地端口 ${LOCAL_NOVNC_PORT}）..."
 ssh -N -f "${SSH_OPTS[@]}" \
   -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:5900" \
   -L "127.0.0.1:${LOCAL_NOVNC_PORT}:127.0.0.1:6080" \

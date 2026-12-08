@@ -361,8 +361,16 @@ export class FBBrowserWorker {
           league_id: req.league_id,
           dry_run: true,
         };
-        await this.clickSelectionOdds(pinReq, null);
+        const pinned = await this.clickSelectionOdds(pinReq, row);
         await this.ensureSingleBetTab();
+        await this.ensureBetSlipVisible();
+        if (!pinned || (await this.betSlipItemCount()) < 1) {
+          return {
+            ok: false,
+            url: this.page?.url() || "",
+            reason: `prewarm pin failed (1X2 not in bet slip, match=${req.match_id})`,
+          };
+        }
       }
       return { ok: true, url: this.page?.url() || "" };
     } catch (err) {
@@ -1347,6 +1355,17 @@ export class FBBrowserWorker {
     }
 
     return false;
+  }
+
+  /** 右侧注单栏滚入视口（VNC 里才能看到金额框）；并关掉搜索抽屉遮挡。 */
+  private async ensureBetSlipVisible(): Promise<void> {
+    if (!this.page) return;
+    await this.dismissBlockingOverlays();
+    const slip = this.page.locator(".menu-betting-box").first();
+    if (await slip.count().catch(() => 0)) {
+      await slip.scrollIntoViewIfNeeded().catch(() => {});
+      await sleep(150);
+    }
   }
 
   /** 注单栏默认可能是「串关」；未切到单注时金额输入框不出现。 */

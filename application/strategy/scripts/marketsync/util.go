@@ -3,9 +3,11 @@ package marketsync
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/batch"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/common"
+	mysqlclient "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/mysql"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
@@ -24,6 +26,12 @@ func (j *MarketSync) batchUpsertFixtureOutcomes(ctx context.Context, fo *batch.F
 	if fo == nil {
 		return nil
 	}
+	return mysqlclient.WithDeadlockRetry(func() error {
+		return j.batchUpsertFixtureOutcomesOnce(ctx, fo)
+	})
+}
+
+func (j *MarketSync) batchUpsertFixtureOutcomesOnce(ctx context.Context, fo *batch.FixtureOutcome) error {
 	fixtures := dedupeFixtures(fo.Fixtures)
 	if len(fixtures) > 0 {
 		if err := j.marketRepo.BatchUpsert(ctx, nil, fixtures); err != nil {
@@ -45,7 +53,50 @@ func (j *MarketSync) fillOutcomeMarketRowIDs(ctx context.Context, outcomes []*pe
 	if j.marketRepo == nil {
 		return nil
 	}
+	type marketScope struct {
+		platform string
+		category string
+		sub      string
+	}
+	idsByScope := make(map[marketScope]map[string]struct{})
+	for _, o := range outcomes {
+		if o == nil || o.PlatformMarketID == "" {
+			continue
+		}
+		sc := marketScope{o.Platform, derefStr(o.Category), derefStr(o.SubCategory)}
+		if idsByScope[sc] == nil {
+			idsByScope[sc] = make(map[string]struct{})
+		}
+		idsByScope[sc][o.PlatformMarketID] = struct{}{}
+	}
 	cache := make(map[string]uint)
+	const inChunk = 100
+	for sc, idSet := range idsByScope {
+		idList := make([]string, 0, len(idSet))
+		for id := range idSet {
+			idList = append(idList, id)
+		}
+		sort.Strings(idList)
+		for i := 0; i < len(idList); i += inChunk {
+			end := i + inChunk
+			if end > len(idList) {
+				end = len(idList)
+			}
+			chunk := idList[i:end]
+			_, list, err := j.marketRepo.List(ctx, nil, map[string]interface{}{
+				"platform = ?":          sc.platform,
+				"category = ?":          sc.category,
+				"sub_category = ?":      sc.sub,
+				"platform_market_id IN ?": chunk,
+			}, "id asc", "")
+			if err != nil {
+				return fmt.Errorf("resolve market_row_id batch platform=%s: %w", sc.platform, err)
+			}
+			for _, m := range list {
+				cache[fixtureUpsertKey(&m)] = m.ID
+			}
+		}
+	}
 	for _, o := range outcomes {
 		if o == nil || o.PlatformMarketID == "" {
 			continue
@@ -55,19 +106,8 @@ func (j *MarketSync) fillOutcomeMarketRowIDs(ctx context.Context, outcomes []*pe
 			o.MarketRowID = id
 			continue
 		}
-		where := map[string]interface{}{
-			"platform = ?":      o.Platform,
-			"platform_market_id = ?": o.PlatformMarketID,
-			"category = ?":      derefStr(o.Category),
-			"sub_category = ?":  derefStr(o.SubCategory),
-		}
-		m, err := j.marketRepo.FindOne(ctx, nil, where, "id asc")
-		if err != nil {
-			return fmt.Errorf("resolve market_row_id platform=%s platform_market_id=%s: %w",
-				o.Platform, o.PlatformMarketID, err)
-		}
-		cache[ck] = m.ID
-		o.MarketRowID = m.ID
+		return fmt.Errorf("resolve market_row_id missing after upsert platform=%s platform_market_id=%s",
+			o.Platform, o.PlatformMarketID)
 	}
 	return nil
 }
