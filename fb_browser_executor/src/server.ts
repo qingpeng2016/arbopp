@@ -63,6 +63,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/v1/fb/go-home") {
+      const out = await worker.goHome();
+      sendJson(res, out.ok ? 200 : 409, out);
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/v1/fb/prewarm") {
       const body = await readJsonBody<FBPrewarmReq>(req);
       const out = await worker.prewarm(body);
@@ -98,7 +104,9 @@ async function main(): Promise<void> {
   await worker.start();
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
-    console.log(`[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`);
+    console.log(
+      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/prewarm | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
+    );
   });
 }
 

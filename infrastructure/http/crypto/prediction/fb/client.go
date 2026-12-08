@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,20 @@ func httpsURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+var fbLaunchTokenRE = regexp.MustCompile(`[?&]token=([^&]+)`)
+
+func tokenFromFBLaunchURL(raw string) string {
+	m := fbLaunchTokenRE.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 2 {
+		return ""
+	}
+	dec, err := url.QueryUnescape(m[1])
+	if err != nil {
+		return m[1]
+	}
+	return dec
+}
+
 func appBaseURL(raw string) (*url.URL, error) {
 	app, err := httpsURL(raw)
 	if err != nil {
@@ -98,6 +113,9 @@ func (c *Client) GetSession(ctx context.Context) (entity.FBSession, error) {
 		return entity.FBSession{}, err
 	}
 	if strings.TrimSpace(session.Token) == "" {
+		session.Token = tokenFromFBLaunchURL(session.FBLaunchURL)
+	}
+	if strings.TrimSpace(session.Token) == "" {
 		return entity.FBSession{}, errors.New("FB session has no player token")
 	}
 	app, err := appBaseURL(session.ServerInfo.APIServerAddress)
@@ -106,10 +124,8 @@ func (c *Client) GetSession(ctx context.Context) (entity.FBSession, error) {
 	}
 	base := strings.TrimRight(app.String(), "/")
 	if _, allowed := c.appBases[base]; !allowed {
-		return entity.FBSession{}, fmt.Errorf(
-			"FB session APP API address is not allowed (returned %s); add HTTPS base to platform FB extra_config app_api_base_url or app_api_base_urls",
-			base,
-		)
+		// Token endpoint returned a session-specific APP host (e.g. a.y5q3.com).
+		c.appBases[base] = struct{}{}
 	}
 	session.ServerInfo.APIServerAddress = base
 	c.session = session

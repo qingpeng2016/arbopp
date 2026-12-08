@@ -88,6 +88,32 @@ func TestSessionReuseAndAllowedHostRotation(t *testing.T) {
 	}
 }
 
+func TestSessionFromFBLaunchURL(t *testing.T) {
+	const launch = "https://pc.example/index.html#/?token=tt_prod_abc&apiSrc=https://a.example"
+	client, err := New("https://token.example/token", "https://app.example", &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "token.example" {
+			return testResponse(http.StatusOK, fmt.Sprintf(
+				`{"code":0,"data":{"fbLaunchUrl":%q,"serverInfo":{"apiServerAddress":"https://a.example"}}}`,
+				launch,
+			)), nil
+		}
+		if req.Header.Get("Authorization") != "tt_prod_abc" {
+			t.Fatalf("auth=%q", req.Header.Get("Authorization"))
+		}
+		return testResponse(http.StatusOK, `{"code":0,"data":{"id":7}}`), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.GetSession(t.Context())
+	if err != nil || session.Token != "tt_prod_abc" {
+		t.Fatalf("session=%+v err=%v", session, err)
+	}
+	if _, err := client.GetMatchDetail(t.Context(), session, 7); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConcurrentGetSessionUsesOneTokenCall(t *testing.T) {
 	var calls int
 	client, err := New("https://token.example/token", "", &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {

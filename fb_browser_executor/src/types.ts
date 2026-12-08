@@ -107,6 +107,7 @@ export interface FBHealthResp {
   current_url: string;
   active_match_id: number;
   match_tabs?: number;
+  match_tab_ids?: number[];
   busy: boolean;
   idempotency_size: number;
   recent_sniff_count: number;

@@ -20,7 +20,7 @@ import (
 const (
 	fbPollInterval    = 3 * time.Second
 	fbPollSelections  = 18
-	fbPollTimeout     = 4 * time.Second
+	fbPollTimeout     = 12 * time.Second
 	fbDetailBatchSize = 3
 )
 

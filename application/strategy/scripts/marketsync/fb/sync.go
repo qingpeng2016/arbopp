@@ -188,7 +188,8 @@ func parseCategory(raw string) (categoryConfig, error) {
 		return cfg, errors.New("FB market_category.config_json requires a positive sport_id")
 	}
 	if len(cfg.MatchTypes) == 0 {
-		cfg.MatchTypes = []int{1, 3, 4} // live, today, early
+		// Default excludes live (1): many FB merchants return API 14010 for global in-play getList.
+		cfg.MatchTypes = []int{3, 4} // today, early
 	}
 	for _, t := range cfg.MatchTypes {
 		switch t {
@@ -224,6 +225,14 @@ func parseCategory(raw string) (categoryConfig, error) {
 	return cfg, nil
 }
 
+func fbListLiveUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "API code 14010") || strings.Contains(msg, "API code 14011")
+}
+
 func (s Syncer) listFixtures(ctx context.Context, session httpentity.FBSession, cfg categoryConfig) ([]httpentity.FBMatch, error) {
 	leagues := cfg.Items
 	if len(leagues) == 0 {
@@ -252,6 +261,15 @@ func (s Syncer) listBucket(ctx context.Context, session httpentity.FBSession, pa
 	for params.Current = 1; params.Current <= maxPages; params.Current++ {
 		page, err := s.API.ListMatches(ctx, session, params)
 		if err != nil {
+			// Live list (type=1) is often disabled at merchant/API tier (code 14010); do not fail today/early sync.
+			if params.Type == 1 && params.Current == 1 && fbListLiveUnavailable(err) {
+				logger.InfoZ(ctx, "market_sync-fb-list-skip-live",
+					zap.Int("sport_id", params.SportID),
+					zap.Int64("league_id", params.LeagueID),
+					zap.Error(err),
+				)
+				return nil, nil
+			}
 			return nil, fmt.Errorf("page %d: %w", params.Current, err)
 		}
 		if page.Current != 0 && page.Current != params.Current {

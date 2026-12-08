@@ -4,8 +4,9 @@ import "encoding/json"
 
 // FBSession is a player session returned by the configured token endpoint.
 type FBSession struct {
-	Token      string `json:"token"`
-	ServerInfo struct {
+	Token        string `json:"token"`
+	FBLaunchURL  string `json:"fbLaunchUrl"`
+	ServerInfo   struct {
 		APIServerAddress string `json:"apiServerAddress"`
 	} `json:"serverInfo"`
 }

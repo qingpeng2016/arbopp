@@ -123,6 +123,7 @@ export class FBBrowserWorker {
       current_url: this.page?.url() || "",
       active_match_id: this.activeMatchId,
       match_tabs: this.matchTabs.size,
+      match_tab_ids: [...this.matchTabs.keys()].sort((a, b) => a - b),
       busy: this.busy,
       idempotency_size: this.idempotencyMap.size,
       recent_sniff_count: this.sniffer.getRecent(150).length,
@@ -176,7 +177,13 @@ export class FBBrowserWorker {
 
     this.watchdogTimer = setInterval(() => {
       if (!this.busy) {
-        void this.refreshSessionState();
+        void (async () => {
+          await this.refreshSessionState();
+          const url = this.page?.url() || "";
+          if (!this.loggedIn && (url.includes("leagueId=") || url.includes("matchId="))) {
+            await this.goHome();
+          }
+        })();
       }
     }, this.cfg.watchdogIntervalMs);
 
@@ -257,23 +264,96 @@ export class FBBrowserWorker {
     this.activeMatchId = matchId;
   }
 
+  /** 回到首页并关闭比赛 tab，避免未登录时停在联赛深链白屏。 */
+  async goHome(): Promise<{ ok: boolean; logged_in: boolean; url: string; reason?: string }> {
+    if (!this.context) {
+      return { ok: false, logged_in: false, url: "", reason: "browser not initialized" };
+    }
+    if (this.busy) {
+      return { ok: false, logged_in: this.loggedIn, url: this.page?.url() || "", reason: "worker busy" };
+    }
+    try {
+      const prevUrl = this.page?.url() || "";
+      if (this.loggedIn && this.page === this.homePage && !prevUrl.includes("leagueId=")) {
+        return { ok: true, logged_in: true, url: prevUrl };
+      }
+
+      for (const [, slot] of this.matchTabs) {
+        if (!slot.page.isClosed()) {
+          await slot.page.close().catch(() => {});
+        }
+      }
+      this.matchTabs.clear();
+      this.activeMatchId = 0;
+
+      let page = this.homePage;
+      if (!page || page.isClosed()) {
+        page = this.context.pages()[0] || (await this.context.newPage());
+        this.homePage = page;
+        await this.bindPageRoutes(page);
+      }
+      this.page = page;
+      await page.bringToFront();
+      if (!page.url().includes("fb.vip")) {
+        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+      } else if (!page.url().includes("#/")) {
+        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+      } else if (page.url().includes("leagueId=") || page.url().includes("type=5")) {
+        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+      }
+      await page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
+      await sleep(500);
+      await this.refreshSessionState();
+      return { ok: true, logged_in: this.loggedIn, url: page.url() };
+    } catch (err) {
+      return { ok: false, logged_in: this.loggedIn, url: this.page?.url() || "", reason: String(err) };
+    }
+  }
+
+  private async ensureHomeSession(): Promise<boolean> {
+    await this.refreshSessionState();
+    if (this.loggedIn) {
+      return true;
+    }
+    const out = await this.goHome();
+    return out.logged_in;
+  }
+
   async prewarm(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
     if (this.busy) {
       return { ok: false, url: this.page?.url() || "", reason: "worker busy (place-bet in progress)" };
     }
     if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
     try {
+      if (!(await this.ensureHomeSession())) {
+        return {
+          ok: false,
+          url: this.page?.url() || this.selectors.baseUrl,
+          reason: "NEED_AUTH: open fb.vip home in noVNC and log in once",
+        };
+      }
       await this.activateMatchTab(req.match_id, req.league_id);
-      await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
-      if (req.pin_selection && req.selection_type && req.selection_type >= 1 && req.selection_type <= 3) {
+      const row = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
+      if (!row) {
+        return {
+          ok: false,
+          url: this.page?.url() || "",
+          reason: `match ${req.match_id} not visible after navigation (league=${req.league_id || 0})`,
+        };
+      }
+      let pinSel = req.selection_type;
+      if (!pinSel || pinSel < 1 || pinSel > 3) {
+        pinSel = 1;
+      }
+      if (req.pin_selection) {
         await this.clearBetSlip();
         const pinReq: FBPlaceBetReq = {
-          client_order_id: `prewarm_${req.match_id}_${req.selection_type}`,
+          client_order_id: `prewarm_${req.match_id}_${pinSel}`,
           match_id: req.match_id,
           market_id: req.market_id || 0,
           market_type: 1005,
           period: 1001,
-          selection_type: req.selection_type,
+          selection_type: pinSel,
           stake: 1,
           expected_odds: 1.01,
           min_odds: 0,
