@@ -1,8 +1,10 @@
 {
   "baseUrl": "https://www.fb.vip/pc/index.html#/",
   "matchUrlTemplates": [
-    "https://www.fb.vip/pc/index.html#/?type=5&leagueId={leagueId}&matchId={matchId}",
-    "https://www.fb.vip/pc/index.html#/?type=5&leagueId={leagueId}"
+    "https://www.fb.vip/pc/index.html#/?sportId=0&type=1&leagueId={leagueId}",
+    "https://www.fb.vip/pc/index.html#/?type=1&leagueId={leagueId}",
+    "https://www.fb.vip/pc/index.html#/?type=5&leagueId={leagueId}",
+    "https://www.fb.vip/pc/index.html#/?type=5&leagueId={leagueId}&matchId={matchId}"
   ],
   "apiMatchers": {
     "quoteCheckPaths": [

@@ -25,6 +25,8 @@ export interface FBPlaceBetReq {
   odds_accept_policy?: "NONE" | "HIGHER_ONLY";
   deadline_ms?: number;
   dry_run?: boolean;
+  /** 测试用：填完金额后停住，即使在 fb.vip 也不点确认投注 */
+  stop_before_submit?: boolean;
   match_name?: string;
   outcome_name?: string;
   league_name?: string;

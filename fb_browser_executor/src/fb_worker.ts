@@ -100,8 +100,6 @@ export class FBBrowserWorker {
   private lastError = "";
   private updatedAtMs = Date.now();
   private watchdogTimer: NodeJS.Timeout | null = null;
-  private homePage: Page | null = null;
-  private matchTabs = new Map<number, { page: Page; leagueId: number; lastUsedMs: number }>();
 
   private idempotencyMap = new Map<string, FBPlaceBetResp>();
 
@@ -146,8 +144,8 @@ export class FBBrowserWorker {
       balance_text: this.balanceText,
       current_url: this.page?.url() || "",
       active_match_id: this.activeMatchId,
-      match_tabs: this.matchTabs.size,
-      match_tab_ids: [...this.matchTabs.keys()].sort((a, b) => a - b),
+      match_tabs: this.context?.pages().filter((p) => !p.isClosed()).length ?? 0,
+      match_tab_ids: this.activeMatchId > 0 ? [this.activeMatchId] : [],
       busy: this.busy,
       idempotency_size: this.idempotencyMap.size,
       recent_sniff_count: this.sniffer.getRecent(150).length,
@@ -164,6 +162,8 @@ export class FBBrowserWorker {
       "--disable-blink-features=AutomationControlled",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-session-crashed-bubble",
+      "--disable-restore-session-state",
     ];
     if (process.platform === "linux") {
       launchArgs.push("--disable-dev-shm-usage", "--disable-gpu", "--disable-gpu-compositing");
@@ -189,19 +189,26 @@ export class FBBrowserWorker {
     }
 
     this.context = await chromium.launchPersistentContext(this.cfg.profileDir, launchOptions);
-    this.page = this.context.pages()[0] || (await this.context.newPage());
-    this.homePage = this.page;
+    this.page = this.context.pages().find((p) => !p.isClosed()) || (await this.context.newPage());
+    this.context.on("page", (p) => {
+      if (this.page && p !== this.page) {
+        void p.close().catch(() => {});
+      }
+    });
+    await this.closeExtraPages();
     await this.bindPageRoutes(this.page);
 
     console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
     await this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
     await this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 20000 }).catch(() => {});
     await sleep(800);
+    await this.closeExtraPages();
     await this.refreshSessionState();
 
     this.watchdogTimer = setInterval(() => {
       if (!this.busy) {
         void (async () => {
+          await this.closeExtraPages();
           await this.refreshSessionState();
           const url = this.page?.url() || "";
           if (!this.loggedIn && (url.includes("leagueId=") || url.includes("matchId="))) {
@@ -225,12 +232,12 @@ export class FBBrowserWorker {
       await this.context.close().catch(() => {});
       this.context = null;
       this.page = null;
-      this.homePage = null;
-      this.matchTabs.clear();
     }
   }
 
   private async bindPageRoutes(page: Page): Promise<void> {
+    page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(15000);
     if (this.selectors.blockResourcePatterns.length > 0) {
       for (const pat of this.selectors.blockResourcePatterns) {
         await page.route(pat, (route) => route.abort()).catch(() => {});
@@ -239,75 +246,29 @@ export class FBBrowserWorker {
     this.sniffer.attach(page);
   }
 
-  private async ensureMatchTab(matchId: number, leagueId = 0): Promise<Page> {
-    if (!this.context) throw new Error("browser context not initialized");
-    let slot = this.matchTabs.get(matchId);
-    if (slot && !slot.page.isClosed()) {
-      slot.lastUsedMs = Date.now();
-      if (leagueId > 0) slot.leagueId = leagueId;
-      return slot.page;
+  /** 始终只用一个 Chrome 页：关掉多余 tab，避免多场比赛各开一页抢注单。 */
+  private async closeExtraPages(): Promise<void> {
+    if (!this.context) return;
+    const keep = this.page && !this.page.isClosed() ? this.page : null;
+    for (const p of this.context.pages()) {
+      if (keep && p === keep) continue;
+      await p.close().catch(() => {});
     }
-    while (this.matchTabs.size >= this.cfg.maxMatchTabs) {
-      this.evictOldestMatchTab();
-    }
-    const page = await this.context.newPage();
-    await this.bindPageRoutes(page);
-    let opened = false;
-    if (leagueId > 0) {
-      const tpl = this.selectors.matchUrlTemplates.find((t) => t.includes("{matchId}") && t.includes("{leagueId}"));
-      if (tpl) {
-        const targetUrl = tpl.replace("{leagueId}", String(leagueId)).replace("{matchId}", String(matchId));
-        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-        const ok = await this.waitForMatchDetailApi(matchId, 8000);
-        opened = ok;
-      }
-      if (!opened) {
-        const listTpl = this.selectors.matchUrlTemplates.find((t) => t.includes("{leagueId}") && !t.includes("{matchId}"));
-        if (listTpl) {
-          const targetUrl = listTpl.replace("{leagueId}", String(leagueId));
-          await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-          await sleep(800);
-          opened = true;
-        }
-      }
-    }
-    if (!opened) {
-      await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-    }
-    slot = { page, leagueId, lastUsedMs: Date.now() };
-    this.matchTabs.set(matchId, slot);
-    return page;
-  }
-
-  private evictOldestMatchTab(): void {
-    let oldestId = 0;
-    let oldestMs = Number.POSITIVE_INFINITY;
-    for (const [id, slot] of this.matchTabs) {
-      if (slot.lastUsedMs < oldestMs) {
-        oldestMs = slot.lastUsedMs;
-        oldestId = id;
-      }
-    }
-    if (!oldestId) return;
-    const slot = this.matchTabs.get(oldestId);
-    this.matchTabs.delete(oldestId);
-    if (slot && !slot.page.isClosed()) {
-      void slot.page.close().catch(() => {});
-    }
-    if (this.activeMatchId === oldestId) {
-      this.activeMatchId = 0;
+    if (!this.page || this.page.isClosed()) {
+      this.page = this.context.pages()[0] || (await this.context.newPage());
+      await this.bindPageRoutes(this.page);
     }
   }
 
-  private async activateMatchTab(matchId: number, leagueId?: number): Promise<void> {
-    const lid = leagueId && leagueId > 0 ? leagueId : this.matchTabs.get(matchId)?.leagueId || 0;
-    const page = await this.ensureMatchTab(matchId, lid);
-    await page.bringToFront();
-    this.page = page;
+  private async activateMatchTab(matchId: number, _leagueId?: number): Promise<void> {
+    await this.closeExtraPages();
     this.activeMatchId = matchId;
+    if (this.page && !this.page.isClosed()) {
+      await this.page.bringToFront().catch(() => {});
+    }
   }
 
-  /** 回到首页并关闭比赛 tab，避免未登录时停在联赛深链白屏。 */
+  /** 回到首页，避免未登录时停在联赛深链白屏。 */
   async goHome(): Promise<{ ok: boolean; logged_in: boolean; url: string; reason?: string }> {
     if (!this.context) {
       return { ok: false, logged_in: false, url: "", reason: "browser not initialized" };
@@ -316,32 +277,19 @@ export class FBBrowserWorker {
       return { ok: false, logged_in: this.loggedIn, url: this.page?.url() || "", reason: "worker busy" };
     }
     try {
-      const prevUrl = this.page?.url() || "";
-      if (this.loggedIn && this.page === this.homePage && !prevUrl.includes("leagueId=")) {
+      await this.closeExtraPages();
+      const page = this.page;
+      if (!page) {
+        return { ok: false, logged_in: false, url: "", reason: "page not initialized" };
+      }
+      const prevUrl = page.url();
+      if (this.loggedIn && prevUrl.includes("fb.vip") && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
         return { ok: true, logged_in: true, url: prevUrl };
       }
 
-      for (const [, slot] of this.matchTabs) {
-        if (!slot.page.isClosed()) {
-          await slot.page.close().catch(() => {});
-        }
-      }
-      this.matchTabs.clear();
       this.activeMatchId = 0;
-
-      let page = this.homePage;
-      if (!page || page.isClosed()) {
-        page = this.context.pages()[0] || (await this.context.newPage());
-        this.homePage = page;
-        await this.bindPageRoutes(page);
-      }
-      this.page = page;
       await page.bringToFront();
-      if (!page.url().includes("fb.vip")) {
-        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-      } else if (!page.url().includes("#/")) {
-        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-      } else if (page.url().includes("leagueId=") || page.url().includes("type=5")) {
+      if (!page.url().includes("fb.vip") || !page.url().includes("#/") || page.url().includes("leagueId=") || page.url().includes("type=5")) {
         await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
       }
       await page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
@@ -379,56 +327,11 @@ export class FBBrowserWorker {
           reason: "NEED_AUTH: open fb.vip home in noVNC and log in once",
         };
       }
-      await this.activateMatchTab(req.match_id, req.league_id);
-      let row = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
-      const detailOk = await this.isOnMatchDetail(req.match_id, req.match_name);
-      const urlOk = (this.page?.url() || "").includes(`matchId=${req.match_id}`);
-      if (!detailOk && !urlOk) {
-        return {
-          ok: false,
-          url: this.page?.url() || "",
-          reason: `match ${req.match_id} detail not open after navigation (league=${req.league_id || 0})`,
-        };
+      const nPages = this.context.pages().filter((p) => !p.isClosed()).length;
+      if (nPages > 1) {
+        await this.closeExtraPages();
       }
-      if (!row) {
-        row = (await this.matchDetailLocator()) || (this.page ? this.page.locator("body") : null);
-      }
-      if (!row) {
-        return { ok: false, url: "", reason: "page not initialized after navigation" };
-      }
-      let pinSel = req.selection_type;
-      if (!pinSel || pinSel < 1 || pinSel > 3) {
-        pinSel = 1;
-      }
-      if (req.pin_selection) {
-        await this.clearBetSlip();
-        const pinReq: FBPlaceBetReq = {
-          client_order_id: `prewarm_${req.match_id}_${pinSel}`,
-          match_id: req.match_id,
-          market_id: req.market_id || 0,
-          market_type: 1005,
-          period: 1001,
-          selection_type: pinSel,
-          stake: 1,
-          expected_odds: 1.01,
-          min_odds: 0,
-          match_name: req.match_name,
-          outcome_name: req.outcome_name,
-          league_name: req.league_name,
-          league_id: req.league_id,
-          dry_run: true,
-        };
-        const pinned = await this.clickSelectionOdds(pinReq, row);
-        await this.ensureSingleBetTab();
-        await this.ensureBetSlipVisible();
-        if (!pinned || (await this.betSlipItemCount()) < 1) {
-          return {
-            ok: false,
-            url: this.page?.url() || "",
-            reason: `prewarm pin failed (1X2 not in bet slip, match=${req.match_id})`,
-          };
-        }
-      }
+      // 单页模式：预热只保登录。切比赛 / 点 1X2 放到 place-bet，避免两场互相抢页面。
       return { ok: true, url: this.page?.url() || "" };
     } catch (err) {
       return { ok: false, url: this.page?.url() || "", reason: String(err) };
@@ -537,6 +440,9 @@ export class FBBrowserWorker {
 
         // Stage 4: Click 1X2 odds
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
+        if (Date.now() > deadlineAt) {
+          return await this.failWithScreenshot(req, timing, "REJECTED_PRECHECK", "DEADLINE_EXCEEDED", "timeout after navigation");
+        }
         const clicked = await this.clickSelectionOdds(req, matchRow);
         if (!clicked) {
           return await this.failWithScreenshot(
@@ -721,7 +627,8 @@ export class FBBrowserWorker {
 
       // Stage 6A: Dry-run stops before submit — except on fb.vip (FB 自带模拟盘，策略 dry_run 仍点确认投注).
       const pageUrl = this.page.url();
-      const deferSubmit = Boolean(req.dry_run) && !this.isFbVipHost(pageUrl);
+      const deferSubmit =
+        Boolean(req.stop_before_submit) || (Boolean(req.dry_run) && !this.isFbVipHost(pageUrl));
       if (deferSubmit) {
         await sleep(180);
         const screenshot = await this.forensics.captureScreenshot(this.page, req.client_order_id, "dryrun");
@@ -1002,7 +909,7 @@ export class FBBrowserWorker {
     for (const sel of closeSelectors) {
       const btn = this.page.locator(sel).first();
       if (await btn.isVisible({ timeout: 120 }).catch(() => false)) {
-        await btn.click({ delay: jitter(10, 25) }).catch(() => {});
+        await btn.click({ delay: jitter(10, 25), timeout: 1500 }).catch(() => {});
         await sleep(100);
       }
     }
@@ -1176,7 +1083,7 @@ export class FBBrowserWorker {
       const tok = s.split(/\s+/)[0];
       if (tok && tok.length >= 2) out.add(tok);
     }
-    return [...out].sort((a, b) => (hasCJK(b) ? 1 : 0) - (hasCJK(a) ? 1 : 0));
+    return [...out].sort((a, b) => (hasCJK(b) ? 1 : 0) - (hasCJK(a) ? 1 : 0)).slice(0, 3);
   }
 
   private async findMatchRowLocator(
@@ -1185,14 +1092,8 @@ export class FBBrowserWorker {
     outcomeName?: string,
   ): Promise<Locator | null> {
     if (!this.page) return null;
-    const [home, away] = this.resolveTeamPair(matchId, matchName);
     for (const kw of this.searchKeywords(matchId, matchName, outcomeName)) {
-      let loc = this.page.locator(".match-main", { hasText: kw });
-      if (away && kw !== away) {
-        loc = loc.filter({ hasText: away });
-      } else if (home && kw !== home && away) {
-        loc = loc.filter({ hasText: home });
-      }
+      const loc = this.page.locator(".match-main", { hasText: kw });
       if ((await loc.count().catch(() => 0)) > 0) return loc.first();
     }
     return null;
@@ -1247,20 +1148,14 @@ export class FBBrowserWorker {
   }
 
   private async isOnMatchDetail(matchId: number, matchName?: string): Promise<boolean> {
-    if (await this.waitForMatchDetailApi(matchId, 600)) return true;
     const url = this.page?.url() || "";
-    const onMatchUrl = url.includes(`matchId=${matchId}`);
-    if (onMatchUrl) {
-      if (await this.waitForMatchDetailApi(matchId, 2500)) return true;
-      if (await this.hasMatchOddsPanel()) return true;
-    }
+    if (url.includes(`matchId=${matchId}`)) return true;
     const detail = await this.matchDetailLocator();
-    if (!detail) return onMatchUrl && (await this.waitForMatchDetailApi(matchId, 1500));
+    if (!detail) return false;
     const [home, away] = this.resolveTeamPair(matchId, matchName);
     if (!home && !away) return true;
     const text = await detail.innerText().catch(() => "");
-    if (teamNameInText(home, text) || teamNameInText(away, text)) return true;
-    return onMatchUrl && (await this.waitForMatchDetailApi(matchId, 1200));
+    return teamNameInText(home, text) || teamNameInText(away, text);
   }
 
   private async scrollLeagueListFindMatch(
@@ -1269,7 +1164,7 @@ export class FBBrowserWorker {
     outcomeName?: string,
   ): Promise<Locator | null> {
     if (!this.page) return null;
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < 8; i++) {
       const row = await this.findMatchRowLocator(matchId, matchName, outcomeName);
       if (row && (await row.isVisible({ timeout: 300 }).catch(() => false))) {
         return row;
@@ -1344,48 +1239,20 @@ export class FBBrowserWorker {
   ): Promise<Locator | null> {
     if (!this.page) return null;
 
-    const deepTpls = this.selectors.matchUrlTemplates.filter((t) => t.includes("{matchId}") && t.includes("{leagueId}"));
-    for (const tpl of deepTpls) {
-      const targetUrl = tpl.replace("{leagueId}", String(leagueId)).replace("{matchId}", String(matchId));
-      const hashPart = targetUrl.split("#")[1] || targetUrl;
-      if (!this.page.url().includes(hashPart)) {
-        const waiter = this.waitForMatchDetailApi(matchId, 10000);
-        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
-        await waiter;
-        await sleep(500);
-      } else {
-        await this.waitForMatchDetailApi(matchId, 3000);
-      }
-      if (await this.waitForMatchDetailApi(matchId, 500)) {
-        this.activeMatchId = matchId;
-        if (await this.isOnMatchDetail(matchId, matchName)) {
-          return (await this.matchDetailLocator()) || this.page.locator("body");
-        }
-      }
-    }
-
     const listTpls = this.selectors.matchUrlTemplates.filter((t) => t.includes("{leagueId}") && !t.includes("{matchId}"));
-    for (const tpl of listTpls) {
-      const targetUrl = tpl.replace("{leagueId}", String(leagueId));
-      const hashPart = targetUrl.split("#")[1] || targetUrl;
-      if (!this.page.url().includes(hashPart) || this.page.url().includes("matchId=")) {
-        const waiter = this.page
-          .waitForResponse(
-            (resp) =>
-              resp.url().includes("/v1/match/getList") &&
-              (resp.request().postData() || "").includes(String(leagueId)),
-            { timeout: 8000 },
-          )
-          .catch(() => null);
-        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
-        await waiter;
+    for (const listTpl of listTpls) {
+      const targetUrl = listTpl.replace("{leagueId}", String(leagueId));
+      const hashPart = targetUrl.split("#")[1] || "";
+      const alreadyOn =
+        hashPart && this.page.url().includes(hashPart) && !this.page.url().includes("matchId=");
+      if (!alreadyOn) {
+        await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
         await sleep(600);
       }
       const row = await this.scrollLeagueListFindMatch(matchId, matchName, outcomeName);
-      const opened = row ? await this.openMatchFromList(matchId, matchName, outcomeName) : null;
-      if (opened || (await this.isOnMatchDetail(matchId, matchName))) {
+      if (row) {
         this.activeMatchId = matchId;
-        return opened || (await this.matchDetailLocator()) || row;
+        return row;
       }
     }
     return null;
@@ -1421,7 +1288,7 @@ export class FBBrowserWorker {
       }
     }
 
-    if (await this.openViaSidebarSearch(matchId, matchName, outcomeName)) {
+    if ((!leagueId || leagueId <= 0) && (await this.openViaSidebarSearch(matchId, matchName, outcomeName))) {
       await this.page.keyboard.press("Escape").catch(() => {});
       this.activeMatchId = matchId;
       return (await this.matchDetailLocator()) || this.page.locator("body");
@@ -1449,56 +1316,12 @@ export class FBBrowserWorker {
     const [homeTeam, awayTeam] = this.resolveTeamPair(req.match_id, req.match_name);
     const scopes = [
       ".match-detail",
-      ".match-info-wrap",
-      ".right-content",
-      ".match-content-right",
       ".match-play",
+      ".match-info-wrap",
       ".match-main-wrap",
-      "body",
     ];
 
-    const labelForSel =
-      req.outcome_name?.trim() ||
-      (req.selection_type === 1 ? homeTeam : req.selection_type === 2 ? awayTeam : req.selection_type === 3 ? "和" : "");
-    if (labelForSel) {
-      const nameTokens = new Set<string>();
-      nameTokens.add(labelForSel);
-      for (const part of labelForSel.split(/\s+/)) {
-        if (part.length >= 3) nameTokens.add(part);
-      }
-      if (req.selection_type === 3) {
-        nameTokens.add("和");
-        nameTokens.add("平局");
-        nameTokens.add("Draw");
-      }
-      for (const scopeSel of scopes) {
-        const scope = this.page.locator(scopeSel).first();
-        if (!(await scope.isVisible({ timeout: 200 }).catch(() => false))) continue;
-        for (const kw of keywords) {
-          const blocks = scope.locator("[class*='market'], [class*='play'], section, .collapse-item").filter({
-            hasText: kw,
-          });
-          const bc = await blocks.count().catch(() => 0);
-          for (let bi = 0; bi < bc; bi++) {
-            const block = blocks.nth(bi);
-            await block.scrollIntoViewIfNeeded().catch(() => {});
-            for (const tok of nameTokens) {
-              const cell = block.locator(".team-odds-item, .match-odd-item, [class*='odd-item']").filter({
-                hasText: tok,
-              });
-              if ((await cell.count().catch(() => 0)) === 0) continue;
-              const pick = cell.first();
-              if (!(await pick.isVisible({ timeout: 700 }).catch(() => false))) continue;
-              await pick.click({ delay: jitter(25, 60), force: true, timeout: 4000 });
-              await sleep(350);
-              if ((await this.betSlipItemCount()) > 0) return true;
-            }
-          }
-        }
-      }
-    }
-
-    for (let scrollRound = 0; scrollRound < 5; scrollRound++) {
+    for (let scrollRound = 0; scrollRound < 2; scrollRound++) {
       for (const scopeSel of scopes) {
         const scope = this.page.locator(scopeSel).first();
         if (!(await scope.isVisible({ timeout: 200 }).catch(() => false))) continue;
@@ -1553,22 +1376,23 @@ export class FBBrowserWorker {
 
     await this.dismissBlockingOverlays();
 
-    // Strategy 1: Match detail panel — 独赢 (1X2); avoids list rows blocked by search drawer overlays
-    if (await this.click1X2OnDetailPage(req)) {
-      return true;
-    }
-
-    // Strategy 2: .match-main row 1X2 columns: [0]=Home, [1]=Draw, [2]=Away
-    if (matchRow && (await matchRow.isVisible({ timeout: 1000 }).catch(() => false))) {
+    // Strategy 1: league list row 1X2 columns: [0]=Home, [1]=Draw, [2]=Away — no need to open detail
+    if (matchRow && (await matchRow.isVisible({ timeout: 800 }).catch(() => false))) {
       const idx = req.selection_type === 1 ? 0 : req.selection_type === 3 ? 1 : req.selection_type === 2 ? 2 : -1;
       if (idx >= 0) {
         const cell = matchRow.locator(".team-odds-item").nth(idx);
-        if (await cell.isVisible({ timeout: 1500 }).catch(() => false)) {
+        if (await cell.isVisible({ timeout: 1200 }).catch(() => false)) {
           await cell.scrollIntoViewIfNeeded().catch(() => {});
-          await cell.click({ delay: jitter(25, 60), force: true });
-          return true;
+          await cell.click({ delay: jitter(25, 60), force: true, timeout: 3000 });
+          await sleep(300);
+          if ((await this.betSlipItemCount()) > 0) return true;
         }
       }
+    }
+
+    // Strategy 2: Match detail panel — 独赢 (1X2)
+    if (await this.click1X2OnDetailPage(req)) {
+      return true;
     }
 
     // Strategy 3: Calibrated custom selector template in config/selectors.json
