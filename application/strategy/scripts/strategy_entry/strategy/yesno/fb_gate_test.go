@@ -8,15 +8,13 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
-func TestFBMinPayoutQtyFromMinStake(t *testing.T) {
+func TestFBMinPayoutQtyFromBookOnly(t *testing.T) {
 	fb := ExecSide{
 		Platform: appcommon.PlatformFB,
 		Side:     Side{YesPx: 0.27548209, YesSz: 100},
 	}
-	got := fb.FBMinPayoutQty(true, 10)
-	want := 10 / 0.27548209
-	if got < want-0.02 || got > want+0.02 {
-		t.Fatalf("FBMinPayoutQty=%v want ~%v", got, want)
+	if got := fb.FBMinPayoutQty(true); got != 0 {
+		t.Fatalf("no book smin → FBMinPayoutQty=%v want 0", got)
 	}
 }
 

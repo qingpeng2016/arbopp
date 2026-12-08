@@ -32,8 +32,6 @@ type FireOpportunityResolver func(ctx context.Context, mapKey, arbOppNo, extData
 // 约定：WS 热路径（盘口→选腿→发单）只读内存；机会/订单在 Fire 后异步落库。
 type Ops struct {
 	StrategyParams func() (maxCost, minOrderQty, maxOrderQty float64)
-	// FBMinStake config fb_min_stake；无 smin 盘口时限额兜底。
-	FBMinStake func() float64
 	OneX2Limits    func() (yesTripleMax, noTripleMax float64)
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。
 	FillShareMismatchPct func() float64

@@ -89,13 +89,13 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				sizeInput.AskSizes = []float64{yesSize, noSize}
 				sizeInput.PriceOnly = []bool{yes.QuoteWithoutSize(true), no.QuoteWithoutSize(false)}
 				sizeInput.LegMinQty = []float64{
-					yes.FBMinPayoutQty(true, lim.FBMinStake),
-					no.FBMinPayoutQty(false, lim.FBMinStake),
+					yes.FBMinPayoutQty(true),
+					no.FBMinPayoutQty(false),
 				}
 			}
 			chk := CheckOrderSize(sizeInput)
 			if chk.OK {
-				chk = ApplyLegOrderGates(chk, yes, no, true, false, lim.FBMinStake)
+				chk = ApplyLegOrderGates(chk, yes, no, true, false)
 			}
 			qty := chk.Qty
 			if !chk.OK {

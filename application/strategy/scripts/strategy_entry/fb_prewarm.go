@@ -31,8 +31,12 @@ func (e *Entry) maybePrewarmFBWatch(w *watch) {
 	e.fbPrewarmAt[req.MatchID] = time.Now()
 	e.fbPrewarmMu.Unlock()
 
+	parent := w.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		_ = e.fbExecutor.PrewarmMatch(ctx, req)
 	}()

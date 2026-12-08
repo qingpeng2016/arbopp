@@ -33,7 +33,7 @@ func passLegGate(snap map[string]any) LegOrderGateResult {
 }
 
 // CheckLegOrderGate 按当前 best_ask（限价）预估该平台 order_qty / 支出金额是否满足规则。
-func (s ExecSide) CheckLegOrderGate(buyYes bool, netQty, fbMinStake float64) LegOrderGateResult {
+func (s ExecSide) CheckLegOrderGate(buyYes bool, netQty float64) LegOrderGateResult {
 	plat := strings.ToUpper(strings.TrimSpace(s.Platform))
 	px := SidePx(s.Side, buyYes)
 	base := map[string]any{
@@ -56,7 +56,7 @@ func (s ExecSide) CheckLegOrderGate(buyYes bool, netQty, fbMinStake float64) Leg
 
 	switch plat {
 	case appcommon.PlatformFB:
-		return s.checkFBOrderGate(buyYes, netQty, px, fbMinStake, base)
+		return s.checkFBOrderGate(buyYes, netQty, px, base)
 	case appcommon.PlatformPolymarket:
 		return s.checkPolyOrderGate(buyYes, netQty, orderQty, px, base)
 	case appcommon.PlatformSxbet:
@@ -66,7 +66,7 @@ func (s ExecSide) CheckLegOrderGate(buyYes bool, netQty, fbMinStake float64) Leg
 	}
 }
 
-func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px, fbMinStake float64, base map[string]any) LegOrderGateResult {
+func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px float64, base map[string]any) LegOrderGateResult {
 	if !buyYes {
 		return failLegGate("fb_buy_no_unsupported", base)
 	}
@@ -76,18 +76,15 @@ func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px, fbMinStake float64, 
 	}
 	base["decimal_odds"] = odds
 
-	minPayout := s.FBMinPayoutQty(buyYes, fbMinStake)
+	minPayout := s.FBMinPayoutQty(buyYes)
 	base["min_payout_qty"] = minPayout
 	if minPayout > 0 && netQty+1e-12 < minPayout {
 		return failLegGate("below_platform_min_payout_qty", base)
 	}
 
-	minStake := fbMinStake
+	minStake := 0.0
 	if minPayout > 0 && odds > 0 {
-		fromBook := math.Floor(minPayout/odds + 1e-12)
-		if fromBook > minStake {
-			minStake = fromBook
-		}
+		minStake = math.Floor(minPayout/odds + 1e-12)
 	}
 	base["min_stake"] = minStake
 
@@ -151,31 +148,31 @@ type legGateSpec struct {
 }
 
 // ApplyLegOrderGates 在两腿限价与 net_qty 上预检；失败时覆写 OrderSizeCheckResult。
-func ApplyLegOrderGates(chk OrderSizeCheckResult, yes, no ExecSide, yesBuyYes, noBuyYes bool, fbMinStake float64) OrderSizeCheckResult {
+func ApplyLegOrderGates(chk OrderSizeCheckResult, yes, no ExecSide, yesBuyYes, noBuyYes bool) OrderSizeCheckResult {
 	return applyLegOrderGates(chk, []legGateSpec{
 		{"yes", yes, yesBuyYes},
 		{"no", no, noBuyYes},
-	}, fbMinStake)
+	})
 }
 
 // ApplyTripleLegOrderGates 1X2 三路同质 buyYes 预检。
-func ApplyTripleLegOrderGates(chk OrderSizeCheckResult, legs [3]ExecSide, buyYes bool, fbMinStake float64) OrderSizeCheckResult {
+func ApplyTripleLegOrderGates(chk OrderSizeCheckResult, legs [3]ExecSide, buyYes bool) OrderSizeCheckResult {
 	specs := []legGateSpec{
 		{"leg1", legs[0], buyYes},
 		{"leg2", legs[1], buyYes},
 		{"leg3", legs[2], buyYes},
 	}
-	return applyLegOrderGates(chk, specs, fbMinStake)
+	return applyLegOrderGates(chk, specs)
 }
 
-func applyLegOrderGates(chk OrderSizeCheckResult, specs []legGateSpec, fbMinStake float64) OrderSizeCheckResult {
+func applyLegOrderGates(chk OrderSizeCheckResult, specs []legGateSpec) OrderSizeCheckResult {
 	if !chk.OK || !(chk.Qty > 0) {
 		return chk
 	}
 	qty := chk.Qty
 	gateLegs := make([]map[string]any, 0, len(specs))
 	for _, leg := range specs {
-		r := leg.side.CheckLegOrderGate(leg.buyYes, qty, fbMinStake)
+		r := leg.side.CheckLegOrderGate(leg.buyYes, qty)
 		snap := r.Snapshot
 		if snap == nil {
 			snap = map[string]any{}

@@ -59,14 +59,14 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		sizeInput.AskSizes = []float64{legs[0].size, legs[1].size, legs[2].size}
 		sizeInput.PriceOnly = []bool{a.QuoteWithoutSize(buyYes), b.QuoteWithoutSize(buyYes), c.QuoteWithoutSize(buyYes)}
 		sizeInput.LegMinQty = []float64{
-			a.FBMinPayoutQty(buyYes, lim.FBMinStake),
-			b.FBMinPayoutQty(buyYes, lim.FBMinStake),
-			c.FBMinPayoutQty(buyYes, lim.FBMinStake),
+			a.FBMinPayoutQty(buyYes),
+			b.FBMinPayoutQty(buyYes),
+			c.FBMinPayoutQty(buyYes),
 		}
 	}
 	chk := yesno.CheckOrderSize(sizeInput)
 	if chk.OK {
-		chk = yesno.ApplyTripleLegOrderGates(chk, [3]yesno.ExecSide{a, b, c}, buyYes, lim.FBMinStake)
+		chk = yesno.ApplyTripleLegOrderGates(chk, [3]yesno.ExecSide{a, b, c}, buyYes)
 	}
 	qty := chk.Qty
 	if !chk.OK {

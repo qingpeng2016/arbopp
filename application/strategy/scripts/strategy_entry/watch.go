@@ -142,8 +142,14 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 	}
 	if len(w.fbSelections) > 0 && e != nil && e.fbExecutor != nil {
 		go func() {
-			time.Sleep(3 * time.Second)
-			e.maybePrewarmFBWatch(w)
+			t := time.NewTimer(3 * time.Second)
+			defer t.Stop()
+			select {
+			case <-w.Ctx.Done():
+				return
+			case <-t.C:
+				e.maybePrewarmFBWatch(w)
+			}
 		}()
 	}
 	w.Ops = watchgroup.Ops{
@@ -153,12 +159,6 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			p := w.entry.Params()
 			return p.MaxCost, p.MinOrderQty, p.MaxOrderQty
-		},
-		FBMinStake: func() float64 {
-			if w.entry == nil {
-				return 0
-			}
-			return w.entry.Params().FBMinStake
 		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {

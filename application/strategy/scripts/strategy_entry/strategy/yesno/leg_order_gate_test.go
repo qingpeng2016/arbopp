@@ -6,19 +6,18 @@ import (
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 )
 
-func TestCheckLegOrderGateFBStakeMin(t *testing.T) {
-	px := 0.25 // odds 4
+func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
+	px := 0.25 // odds 4 → stake = floor(qty/4)
 	fb := ExecSide{
 		Platform: appcommon.PlatformFB,
 		Side:     Side{YesPx: px},
 	}
-	r := fb.CheckLegOrderGate(true, 30, 10)
-	if r.OK || r.FailReason != "below_platform_min_payout_qty" {
-		t.Fatalf("want payout fail, got %+v", r)
+	r := fb.CheckLegOrderGate(true, 10)
+	if !r.OK {
+		t.Fatalf("qty=10 without book smin should pass, %+v", r)
 	}
-	r2 := fb.CheckLegOrderGate(true, 40, 10)
-	if !r2.OK {
-		t.Fatalf("want ok at 40 payout, %+v", r2)
+	if st, _ := r.Snapshot["stake"].(float64); st != 2 {
+		t.Fatalf("stake=%v want 2", r.Snapshot["stake"])
 	}
 }
 
@@ -27,11 +26,11 @@ func TestCheckLegOrderGatePolyNotional(t *testing.T) {
 		Platform: appcommon.PlatformPolymarket,
 		Side:     Side{YesPx: 0.05, YesSz: 100},
 	}
-	r := poly.CheckLegOrderGate(true, 10, 0)
+	r := poly.CheckLegOrderGate(true, 10)
 	if r.OK || r.FailReason != "poly_notional_below_min" {
 		t.Fatalf("10@0.05=$0.50 want notional fail, got %+v", r)
 	}
-	r2 := poly.CheckLegOrderGate(true, 25, 0)
+	r2 := poly.CheckLegOrderGate(true, 25)
 	if !r2.OK {
 		t.Fatalf("25@0.05=$1.25 want ok, %+v", r2)
 	}
@@ -41,12 +40,12 @@ func TestApplyLegOrderGatesBlocksFireUnlessBothOK(t *testing.T) {
 	chk := OrderSizeCheckResult{OK: true, Qty: 10}
 	yes := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{YesPx: 0.5, YesSz: 100}}
 	no := ExecSide{Platform: appcommon.PlatformSxbet, Side: Side{NoPx: 0.4, NoSz: 100}}
-	out := ApplyLegOrderGates(chk, yes, no, true, false, 0)
+	out := ApplyLegOrderGates(chk, yes, no, true, false)
 	if !out.OK {
 		t.Fatalf("10 shares both legs should pass, %+v", out)
 	}
 	chk2 := OrderSizeCheckResult{OK: true, Qty: 1}
-	out2 := ApplyLegOrderGates(chk2, yes, no, true, false, 0)
+	out2 := ApplyLegOrderGates(chk2, yes, no, true, false)
 	if out2.OK || out2.FailReason != "poly_notional_below_min" {
 		t.Fatalf("want poly notional fail, %+v", out2)
 	}

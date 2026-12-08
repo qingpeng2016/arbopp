@@ -24,8 +24,7 @@ func main() {
 	}{
 		{
 			"min_max_order_qty",
-			`UPDATE config_strategy_threshold SET min_order_qty=10, max_order_qty=10, fb_min_stake=10
- WHERE min_order_qty IS NULL OR max_order_qty IS NULL OR fb_min_stake IS NULL LIMIT 1`,
+			`DELETE FROM config_strategy_threshold WHERE config_key='fb_min_stake'`,
 		},
 	}
 

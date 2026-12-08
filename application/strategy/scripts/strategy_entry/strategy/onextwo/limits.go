@@ -15,6 +15,5 @@ type Limits struct {
 	NoTripleMax          float64
 	MinOrderQty          float64
 	MaxOrderQty          float64
-	FBMinStake           float64
 	FillShareMismatchPct float64
 }

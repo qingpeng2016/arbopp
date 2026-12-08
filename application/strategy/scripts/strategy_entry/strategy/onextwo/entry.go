@@ -79,9 +79,6 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.StrategyParams != nil {
 		_, lim.MinOrderQty, lim.MaxOrderQty = r.w.Ops.StrategyParams()
 	}
-	if r.w.Ops.FBMinStake != nil {
-		lim.FBMinStake = r.w.Ops.FBMinStake()
-	}
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}

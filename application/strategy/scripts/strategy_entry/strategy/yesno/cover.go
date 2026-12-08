@@ -12,7 +12,6 @@ type Limits struct {
 	MaxCost              float64
 	MinOrderQty          float64 // config min_order_qty（净兑付份额）
 	MaxOrderQty          float64 // config max_order_qty
-	FBMinStake           float64 // config fb_min_stake；FB 最小本金→最小兑付份额门禁
 	FillShareMismatchPct float64 // 下单结果：成交份额 (max-min)/max 上限
 }
 

@@ -160,7 +160,6 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				params := defaultParams()
 				params.MaxCost, params.MinOrderQty, params.MaxOrderQty = .9, 1, 20
 				params.SimOrdersEnabled = true
-				params.FBMinStake = 1
 				if tc.triple {
 					params.OneX2YesMax = .9
 				}

@@ -27,15 +27,12 @@ func main() {
 		fmt.Printf("OK %s\n", label)
 	}
 
-	minQ, maxQ, stake := 10.0, 10.0, 10.0
+	minQ, maxQ := 10.0, 10.0
 	if v := os.Getenv("MIN_ORDER_QTY"); v != "" {
 		fmt.Sscanf(v, "%f", &minQ)
 	}
 	if v := os.Getenv("MAX_ORDER_QTY"); v != "" {
 		fmt.Sscanf(v, "%f", &maxQ)
-	}
-	if v := os.Getenv("FB_MIN_STAKE"); v != "" {
-		fmt.Sscanf(v, "%f", &stake)
 	}
 
 	exec("min_max_order_qty", `
@@ -45,10 +42,7 @@ VALUES
   ('max_order_qty', ?, 'DECIMAL', '最大下单份额（卖一不足时截断）', 1)
 ON DUPLICATE KEY UPDATE config_value=VALUES(config_value), status=VALUES(status), updated_at=NOW()`, minQ, maxQ)
 	exec("drop_legacy_amount", `DELETE FROM config_strategy_threshold WHERE config_key IN ('min_amount', 'max_amount')`)
-	exec("fb_min_stake", `
-INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
-VALUES ('fb_min_stake', ?, 'DECIMAL', 'FB 最小投注本金', 1)
-ON DUPLICATE KEY UPDATE config_value=VALUES(config_value), status=VALUES(status), updated_at=NOW()`, stake)
+	exec("drop_fb_min_stake", `DELETE FROM config_strategy_threshold WHERE config_key='fb_min_stake'`)
 
 	exec("pre_event_240", `
 INSERT INTO config_strategy (group_name, item_key, item_value, value_type, description, is_enabled)
@@ -66,7 +60,7 @@ UPDATE platform SET extra_config = JSON_SET(
 ) WHERE slug='FB'`)
 
 	rows, _ := db.Query(`SELECT config_key, config_value FROM config_strategy_threshold
-WHERE config_key IN ('min_order_qty','max_order_qty','fb_min_stake') ORDER BY config_key`)
+WHERE config_key IN ('min_order_qty','max_order_qty') ORDER BY config_key`)
 	for rows.Next() {
 		var k string
 		var v float64
