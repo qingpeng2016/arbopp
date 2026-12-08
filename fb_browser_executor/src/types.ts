@@ -105,6 +105,29 @@ export interface FBTrioResp {
   reason?: string;
 }
 
+export interface FBMarketLockReq {
+  match_id: number;
+  market_id?: number;
+  market_type?: number;
+  period?: number;
+  selection_type: number;
+}
+
+export interface FBMarketLockResp {
+  ok: boolean;
+  match_id: number;
+  selection_type: number;
+  locked: boolean;
+  home?: string;
+  away?: string;
+  market_id?: number;
+  sale_status?: number;
+  odds?: number;
+  api_locked?: boolean;
+  ui_locked?: boolean;
+  reason?: string;
+}
+
 export interface FBPrewarmReq {
   match_id: number;
   league_id?: number;

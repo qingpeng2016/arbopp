@@ -12,6 +12,8 @@ import type {
   FBPlaceBetReq,
   FBPlaceBetResp,
   FBPlaceBetTiming,
+  FBMarketLockReq,
+  FBMarketLockResp,
   FBPrewarmReq,
   FBTrioPage,
   FBTrioResp,
@@ -443,6 +445,246 @@ export class FBBrowserWorker {
     this.heldPages = [];
   }
 
+  private async lookupFavoriteMatch(matchId: number): Promise<{
+    home: string;
+    away: string;
+    league: string;
+    sportId: number;
+    ms: number;
+    ss: number;
+    reason?: string;
+  }> {
+    const base = this.sniffer.lastApiBase || "https://sportapi.fastball2.com";
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          origin: "https://www.fb.vip",
+          referer: "https://www.fb.vip/",
+        },
+        body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
+        signal: ctrl.signal,
+      });
+      const text = await resp.text();
+      if (text.trimStart().startsWith("<")) {
+        return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: "detail blocked" };
+      }
+      const json = JSON.parse(text) as {
+        data?: { id?: number; sid?: number; ms?: number; ss?: number; lg?: { na?: string }; ts?: Array<{ na?: string }> };
+      };
+      const data = json.data;
+      if (!data || Number(data.id) !== matchId) {
+        return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: "match id not found" };
+      }
+      const home = data.ts?.[0]?.na?.trim() || "";
+      const away = data.ts?.[1]?.na?.trim() || "";
+      if (home && away) this.jumpTeamNames.set(matchId, [home, away]);
+      return {
+        home,
+        away,
+        league: data.lg?.na?.trim() || "",
+        sportId: Number(data.sid || 1),
+        ms: Number(data.ms ?? -1),
+        ss: Number(data.ss ?? -1),
+      };
+    } catch (err) {
+      return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: String(err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async quote1x2FromApi(
+    matchId: number,
+    marketId: number | undefined,
+    period: number,
+    marketType: number,
+    selectionType: number,
+  ): Promise<{ market_id: number; sale_status: number; odds: number } | null> {
+    const base = this.sniffer.lastApiBase || "https://sportapi.fastball2.com";
+    try {
+      const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          origin: "https://www.fb.vip",
+          referer: "https://www.fb.vip/",
+        },
+        body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
+      });
+      const text = await resp.text();
+      if (text.trimStart().startsWith("<")) return null;
+      const data = (JSON.parse(text) as { data?: { mg?: Array<{ mty?: number; pe?: number; mks?: Array<{ id?: number; ss?: number; op?: Array<{ ty?: number; od?: number }> }> }> } })
+        .data;
+      for (const mg of data?.mg || []) {
+        if (mg.mty !== marketType || mg.pe !== period) continue;
+        for (const mk of mg.mks || []) {
+          if (marketId && Number(mk.id) !== marketId) continue;
+          const op = (mk.op || []).find((o) => o.ty === selectionType);
+          const odds = Number(op?.od ?? 0);
+          return { market_id: Number(mk.id || marketId || 0), sale_status: Number(mk.ss ?? -1), odds };
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async checkMarketLocked(req: FBMarketLockReq): Promise<FBMarketLockResp> {
+    const matchId = Number(req.match_id || 0);
+    const selectionType = Number(req.selection_type || 0);
+    if (!matchId || selectionType < 1 || selectionType > 3) {
+      return { ok: false, match_id: matchId, selection_type: selectionType, locked: true, reason: "invalid args" };
+    }
+    return this.runSerialized(() => this.checkMarketLockedInner(req));
+  }
+
+  private async checkMarketLockedInner(req: FBMarketLockReq): Promise<FBMarketLockResp> {
+    const matchId = Number(req.match_id || 0);
+    const selectionType = Number(req.selection_type || 0);
+    const period = Number(req.period || 1001);
+    const marketType = Number(req.market_type || 1005);
+      const teams = await this.lookupFavoriteMatch(matchId);
+      const quote = await this.quote1x2FromApi(matchId, req.market_id, period, marketType, selectionType);
+      const apiLocked = !quote || quote.sale_status !== 1 || quote.odds <= 0;
+      let uiLocked = false;
+      let uiReason = "";
+      if (this.page && teams.home) {
+        const ui = await this.probeUiOutcomeLock(this.page, selectionType, teams.home, teams.away);
+        uiLocked = ui.locked;
+        uiReason = ui.reason || "";
+      }
+      const locked = apiLocked || uiLocked;
+      return {
+        ok: true,
+        match_id: matchId,
+        selection_type: selectionType,
+        locked,
+        home: teams.home,
+        away: teams.away,
+        market_id: quote?.market_id || req.market_id,
+        sale_status: quote?.sale_status,
+        odds: quote?.odds,
+        api_locked: apiLocked,
+        ui_locked: uiLocked,
+        reason: locked
+          ? [apiLocked ? "api sale closed or no odds" : "", uiLocked ? uiReason || "ui shows lock icon" : ""].filter(Boolean).join("; ")
+          : undefined,
+      };
+  }
+
+  private async probeUiOutcomeLock(
+    page: Page,
+    selection: number,
+    home: string,
+    away: string,
+  ): Promise<{ locked: boolean; reason?: string }> {
+    const raw = String(
+      await page.evaluate(`(() => {
+        var sel = ${Number(selection)};
+        var home = ${JSON.stringify(home)};
+        var away = ${JSON.stringify(away)};
+        function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+        function inSlip(el) {
+          var p = el;
+          for (var i = 0; i < 8 && p; i++) {
+            var cls = String(p.className || "");
+            if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+            p = p.parentElement;
+          }
+          return false;
+        }
+        function findAnchor() {
+          var nh = norm(home), na = norm(away);
+          var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+          var best = null, bestArea = 1e15;
+          for (var i = 0; i < rows.length; i++) {
+            var el = rows[i];
+            if (!el.offsetParent || inSlip(el)) continue;
+            var t = norm(el.innerText || "");
+            if (t.indexOf(nh) < 0) continue;
+            if (na && t.indexOf(na) < 0) continue;
+            var r = el.getBoundingClientRect();
+            if (r.height < 36 || r.height > 280 || r.width < 120) continue;
+            var area = r.width * r.height;
+            if (area < bestArea) { best = el; bestArea = area; }
+          }
+          return best;
+        }
+        function headerFor(tr) {
+          var headers = [];
+          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var steps = 0;
+          while (w.nextNode() && steps++ < 8000) {
+            var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+            if (t !== "独赢") continue;
+            var el = w.currentNode.parentElement;
+            if (!el || !el.offsetParent || inSlip(el)) continue;
+            var hr = el.getBoundingClientRect();
+            if (hr.bottom > tr.top + 24) continue;
+            headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
+          }
+          headers.sort(function (a, b) { return b.bottom - a.bottom; });
+          return headers[0] || null;
+        }
+        function columnSlots(tr, header) {
+          var slots = [];
+          var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var os = 0;
+          while (ow.nextNode() && os++ < 8000) {
+            var v = (ow.currentNode.nodeValue || "").trim();
+            if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+            var node = ow.currentNode.parentElement;
+            if (!node || !node.offsetParent || inSlip(node)) continue;
+            var r = node.getBoundingClientRect();
+            if (r.top < tr.top - 16 || r.top > tr.top + 130) continue;
+            if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
+            slots.push({ y: r.top, kind: "odds", el: node });
+          }
+          var locks = document.querySelectorAll(".is-lock, i.icon-lock");
+          for (var li = 0; li < locks.length; li++) {
+            var lk = locks[li];
+            var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
+            if (!host || !host.offsetParent || inSlip(host)) continue;
+            var lr = host.getBoundingClientRect();
+            if (lr.top < tr.top - 16 || lr.top > tr.top + 130) continue;
+            if (Math.abs((lr.left + lr.width / 2) - header.hc) > 56) continue;
+            slots.push({ y: lr.top, kind: "lock", el: host });
+          }
+          slots.sort(function (a, b) { return a.y - b.y; });
+          var out = [];
+          for (var k = 0; k < slots.length; k++) {
+            var last = out[out.length - 1];
+            if (last && Math.abs(last.y - slots[k].y) < 10) continue;
+            out.push(slots[k]);
+            if (out.length >= 3) break;
+          }
+          return out;
+        }
+        var anchor = findAnchor();
+        if (!anchor) return JSON.stringify({ locked: true, reason: "match row not on favorites page" });
+        var header = headerFor(anchor.getBoundingClientRect());
+        if (!header) return JSON.stringify({ locked: true, reason: "1x2 column missing" });
+        var col = columnSlots(anchor.getBoundingClientRect(), header);
+        var slot = col[sel - 1];
+        if (!slot) return JSON.stringify({ locked: true, reason: "slot missing col=" + col.length });
+        if (slot.kind === "lock") return JSON.stringify({ locked: true, reason: "lock icon on slot" });
+        return JSON.stringify({ locked: false });
+      })()`),
+    );
+    try {
+      return JSON.parse(raw) as { locked: boolean; reason?: string };
+    } catch {
+      return { locked: true, reason: raw.slice(0, 120) };
+    }
+  }
+
   private async quickChineseNames(matchId: number): Promise<{ home: string; away: string }> {
     const cached = this.jumpTeamNames.get(matchId);
     if (cached && hasCJK(cached[0])) return { home: cached[0], away: cached[1] };
@@ -498,7 +740,7 @@ export class FBBrowserWorker {
     }
   }
 
-  private async pinOutcome(page: Page, selection: number): Promise<FBTrioPage> {
+  private async pinOutcome(page: Page, selection: number, home = "", away = ""): Promise<FBTrioPage> {
     const side: FBTrioPage["side"] = selection === 2 ? "客" : selection === 3 ? "和" : "主";
     const label: FBTrioPage["label"] = selection === 2 ? "NO" : selection === 3 ? "和" : "YES";
     page.setDefaultTimeout(12000);
@@ -508,6 +750,9 @@ export class FBBrowserWorker {
       detail = String(
         await page.evaluate(`(async () => {
           var sel = ${sel};
+          var home = ${JSON.stringify(home)};
+          var away = ${JSON.stringify(away)};
+          function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
           function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
           function inSlip(el) {
             var p = el;
@@ -570,19 +815,156 @@ export class FBBrowserWorker {
             }
             return col;
           }
-          var col = duoColumn();
-          if (col.length < 3) {
+          function findAnchor() {
+            var nh = norm(home), na = norm(away);
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+            var best = null, bestArea = 1e15;
+            for (var ri = 0; ri < rows.length; ri++) {
+              var el = rows[ri];
+              if (!el.offsetParent || inSlip(el)) continue;
+              var t = norm(el.innerText || "");
+              if (nh && t.indexOf(nh) < 0) continue;
+              if (na && t.indexOf(na) < 0) continue;
+              var r = el.getBoundingClientRect();
+              if (r.height < 36 || r.height > 280 || r.width < 120) continue;
+              var area = r.width * r.height;
+              if (area < bestArea) { best = el; bestArea = area; }
+            }
+            return best;
+          }
+          function cellLocked(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              if (p.classList && p.classList.contains("is-lock")) return true;
+              if (p.querySelector && p.querySelector(".icon-lock")) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function duoForTeam(teamEl) {
+            var tr = teamEl.getBoundingClientRect();
+            var headers = [];
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 8000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              var hr = el.getBoundingClientRect();
+              if (hr.bottom > tr.top + 24) continue;
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
+            }
+            headers.sort(function (a, b) { return b.bottom - a.bottom; });
+            var header = headers[0];
+            if (!header) return [];
+            var odds = [];
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 8000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.width < 8 || r.height < 8) continue;
+              if (r.top < tr.top - 16 || r.top > tr.top + 120) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
+              odds.push({ el: node, y: r.top, v: v });
+            }
+            odds.sort(function (a, b) { return a.y - b.y; });
+            var col = [];
+            for (var k = 0; k < odds.length; k++) {
+              var last = col[col.length - 1];
+              if (last && Math.abs(last.y - odds[k].y) < 10) continue;
+              col.push(odds[k]);
+              if (col.length >= 3) break;
+            }
+            return col;
+          }
+          function columnWithLocks(teamEl) {
+            var tr = teamEl.getBoundingClientRect();
+            var headers = [];
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 8000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              var hr = el.getBoundingClientRect();
+              if (hr.bottom > tr.top + 24) continue;
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
+            }
+            headers.sort(function (a, b) { return b.bottom - a.bottom; });
+            var header = headers[0];
+            if (!header) return [];
+            var slots = [];
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 8000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.top < tr.top - 16 || r.top > tr.top + 130) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
+              slots.push({ y: r.top, kind: "odds", el: node, v: v });
+            }
+            var locks = document.querySelectorAll(".is-lock, i.icon-lock");
+            for (var li = 0; li < locks.length; li++) {
+              var lk = locks[li];
+              var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
+              if (!host || !host.offsetParent || inSlip(host)) continue;
+              var lr = host.getBoundingClientRect();
+              if (lr.top < tr.top - 16 || lr.top > tr.top + 130) continue;
+              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 56) continue;
+              slots.push({ y: lr.top, kind: "lock", el: host, v: "" });
+            }
+            slots.sort(function (a, b) { return a.y - b.y; });
+            var out = [];
+            for (var k = 0; k < slots.length; k++) {
+              var last = out[out.length - 1];
+              if (last && Math.abs(last.y - slots[k].y) < 10) continue;
+              out.push(slots[k]);
+              if (out.length >= 3) break;
+            }
+            return out;
+          }
+          var col = [];
+          if (home) {
+            var team = findAnchor();
+            if (!team) {
+              clickExact("我的关注");
+              await sleep(500);
+              team = findAnchor();
+            }
+            if (!team) return "miss team=" + home + "|" + away;
+            team.scrollIntoView({ block: "center" });
+            await sleep(220);
+            team = findAnchor() || team;
+            col = columnWithLocks(team);
+          } else {
+            col = duoColumn().map(function (c) { return { y: c.y, kind: "odds", el: c.el, v: c.v }; });
+          }
+          if (col.length < 3 && home) {
             clickExact("我的关注");
             await sleep(500);
             for (var n = 0; n < 8 && col.length < 3; n++) {
-              col = duoColumn();
+              team = findAnchor();
+              col = team ? columnWithLocks(team) : [];
               if (col.length >= 3) break;
               await sleep(200);
             }
           }
-          if (sel < 1) return col.length ? "odds=" + col.map(function (c) { return c.v; }).join(",") : "miss col=0";
+          if (sel < 1) {
+            var oddsOnly = col.filter(function (c) { return c.kind === "odds"; });
+            return oddsOnly.length ? "odds=" + oddsOnly.map(function (c) { return c.v; }).join(",") : "miss col=0";
+          }
           var target = col[sel - 1];
           if (!target) return "miss col=" + col.length;
+          if (target.kind === "lock" || cellLocked(target.el)) return "locked=slot index=" + sel;
           target.el.click();
           return "clicked=" + target.v + " index=" + sel;
         })()`),
@@ -605,9 +987,21 @@ export class FBBrowserWorker {
         reason: ready ? undefined : detail || "favorites column missing",
       };
     }
+    if (/^locked=/.test(detail)) {
+      wlog(`pin locked ${detail}`);
+      return {
+        selection_type: selection,
+        label,
+        side,
+        ok: false,
+        odds: "",
+        reason: detail,
+      };
+    }
     const slip = await page.locator(".menu-betting-box").first().innerText({ timeout: 1000 }).catch(() => "");
     const compactSlip = slip.replace(/\s+/g, "");
-    const ok = compactSlip.includes("确认投注") && compactSlip.includes(side);
+    const wantTeam = (selection === 2 ? away : home).replace(/\s+/g, "");
+    const ok = compactSlip.includes("确认投注") && compactSlip.includes(side) && (!wantTeam || compactSlip.includes(wantTeam));
     const odds = (slip.match(/\d+\.\d{2}/) || [""])[0];
     wlog(`pin page sel=${selection} ${label} detail=${detail} slip=${ok ? side + " " + odds : "no"}`);
     return {
@@ -784,18 +1178,56 @@ export class FBBrowserWorker {
         });
       }
       const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
-      const tFire = Date.now();
-      await this.dismissBetReceipt(this.page);
-      wlog(`fire switch match=${req.match_id} sel=${req.selection_type} ${side}`);
-      const pinned = await this.pinOutcome(this.page, req.selection_type);
-      if (!pinned.ok) {
+      let named = this.jumpTeamNames.get(req.match_id);
+      if (!named) {
+        const looked = await this.lookupFavoriteMatch(req.match_id);
+        if (looked.home && looked.away) {
+          named = [looked.home, looked.away];
+          this.jumpTeamNames.set(req.match_id, named);
+        }
+      }
+      const home = named?.[0] || "";
+      const away = named?.[1] || "";
+      if (!home) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "SLIP_NOT_READY",
-          reject_reason: pinned.reason || `failed to switch ${side} on favorites page`,
+          reject_code: "MATCH_NAME_MISSING",
+          reject_reason: `could not resolve team names for match ${req.match_id}`,
+        });
+      }
+      const tFire = Date.now();
+      await this.dismissBetReceipt(this.page);
+      wlog(`fire switch match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side}`);
+      const lockSnap = await this.checkMarketLockedInner({
+        match_id: req.match_id,
+        market_id: req.market_id,
+        market_type: req.market_type,
+        period: req.period,
+        selection_type: req.selection_type,
+      });
+      if (lockSnap.locked) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "MARKET_LOCKED",
+          reject_reason: lockSnap.reason || "1X2 selection is locked (封盘)",
+        });
+      }
+      const pinned = await this.pinOutcome(this.page, req.selection_type, home, away);
+      if (!pinned.ok) {
+        const locked = (pinned.reason || "").startsWith("locked=");
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: locked ? "MARKET_LOCKED" : "SLIP_NOT_READY",
+          reject_reason: locked ? "1X2 selection is locked (封盘)" : pinned.reason || `failed to switch ${side} on favorites page`,
         });
       }
       timing.nav_done_ms = Date.now();
