@@ -174,6 +174,8 @@ export class FBBrowserWorker {
       "--no-default-browser-check",
       "--disable-session-crashed-bubble",
       "--disable-restore-session-state",
+      "--disable-features=Translate,TranslateUI",
+      "--disable-translate",
     ];
     if (process.platform === "linux") {
       launchArgs.push("--disable-dev-shm-usage", "--disable-gpu", "--disable-gpu-compositing");
@@ -458,27 +460,21 @@ export class FBBrowserWorker {
         const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
         wlog(`click-first match=${req.match_id} url=${this.page?.url() || ""}`);
         let clicked = await this.clickOddsByKeyword(req);
-        let matchRow: Locator | null = null;
         if (!clicked) {
-          const navDeadline = Math.min(deadlineAt - 8000, Date.now() + 6000);
-          const navBudget = Math.max(1200, navDeadline - Date.now());
-          matchRow = await Promise.race([
-            this.navigateToMatch(
-              req.match_id,
-              req.league_id,
-              req.match_name,
-              req.outcome_name,
-              navDeadline,
-            ),
-            sleep(navBudget).then(() => null),
-          ]);
-          if (!matchRow) {
-            matchRow = await this.findMatchRowLocator(req.match_id, req.match_name, req.outcome_name);
-          }
-          clicked = await this.clickSelectionOdds(req, matchRow);
+          clicked = await this.clickOddsByKeyword(req);
         }
         timing.nav_done_ms = Date.now();
         wlog(`clicked=${clicked} match=${req.match_id}`);
+        if (clicked && (await this.submitLeftSlip(req.stake))) {
+          timing.submit_click_ms = Date.now();
+          wlog(`left slip 投注成功 client=${req.client_order_id}`);
+          return this.finish(req, timing, {
+            status: "CONFIRMED",
+            platform_order_id: `DOM_${req.client_order_id}`,
+            accepted_odds: req.expected_odds,
+            accepted_stake: req.stake,
+          });
+        }
         if (!clicked) {
           return await this.failWithScreenshot(
             req,
@@ -711,25 +707,41 @@ export class FBBrowserWorker {
       const betRespPromise = this.sniffer.waitFor("bet", remainingMs).catch(() => null);
       const receiptDomPromise = this.waitForBetReceiptDom(remainingMs);
 
-      const submitBtn = await this.firstVisible(this.selectors.selectors.submitButton, 1200);
+      const submitBtn = await Promise.race([
+        this.firstVisible(this.selectors.selectors.submitButton, 1200),
+        sleep(1500).then(() => null),
+      ]);
       if (!submitBtn) {
-        await this.clearBetSlip();
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "SUBMIT_BUTTON_NOT_FOUND",
-          "could not find .submit-btn in betslip",
-          liveQuote,
-          betSlipVerify,
+        const clickedSubmit = await Promise.race([
+          this.page.evaluate(() => {
+            const btn = document.querySelector(".menu-betting-box .submit-btn") as HTMLElement | null;
+            if (!btn) return false;
+            btn.click();
+            return true;
+          }),
+          sleep(800).then(() => false),
+        ]).catch(() => false);
+        if (!clickedSubmit) {
+          await this.clearBetSlip();
+          return await this.failWithScreenshot(
+            req,
+            timing,
+            "REJECTED_PRECHECK",
+            "SUBMIT_BUTTON_NOT_FOUND",
+            "could not find .submit-btn in betslip",
+            liveQuote,
+            betSlipVerify,
+          );
+        }
+        timing.submit_click_ms = Date.now();
+        wlog(`clicking 确认投注 via evaluate client=${req.client_order_id}`);
+      } else {
+        timing.submit_click_ms = Date.now();
+        wlog(
+          `clicking 确认投注 client=${req.client_order_id} stake=${req.stake} dry_run=${Boolean(req.dry_run)} fb.vip=${onFbVip}`,
         );
+        await submitBtn.click({ delay: jitter(25, 65) });
       }
-
-      timing.submit_click_ms = Date.now();
-      console.log(
-        `[fb-worker] clicking 确认投注 client=${req.client_order_id} stake=${req.stake} dry_run=${Boolean(req.dry_run)} fb.vip=${onFbVip}`,
-      );
-      await submitBtn.click({ delay: jitter(25, 65) });
 
       const firstHit = await Promise.race([
         betRespPromise.then((rec) => (rec ? ({ kind: "http" as const, rec }) : null)),
@@ -1506,48 +1518,148 @@ export class FBBrowserWorker {
     return false;
   }
 
+  private async evalExpr(expr: string): Promise<string> {
+    if (!this.page) return "";
+    const out = await Promise.race([
+      this.page.evaluate(expr),
+      sleep(2500).then(() => ""),
+    ]).catch((err) => `err ${String(err)}`);
+    return out == null ? "" : String(out);
+  }
+
+  /** 左侧注单（点赔率后出现）：填金额并点「确认投注」。 */
+  private async submitLeftSlip(stake: number): Promise<boolean> {
+    if (!this.page) return false;
+    const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
+    const inputPos = await this.evalExpr(`(() => {
+      var inputs = document.querySelectorAll("input");
+      var best = "";
+      var bestW = 0;
+      for (var i = 0; i < inputs.length; i++) {
+        var r = inputs[i].getBoundingClientRect();
+        if (r.left > 420 || r.width < 36 || r.height < 14 || r.top < 40) continue;
+        if (r.width > bestW) { bestW = r.width; best = Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2); }
+      }
+      return best;
+    })()`);
+    if (inputPos.includes(",")) {
+      const [x, y] = inputPos.split(",").map(Number);
+      await this.page.mouse.click(x, y).catch(() => {});
+      await this.page.keyboard.press("Control+A").catch(() => {});
+      await this.page.keyboard.type(stakeText, { delay: 25 }).catch(() => {});
+      await sleep(200);
+    }
+    const btnPos = await this.evalExpr(`(() => {
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      var n = 0;
+      while (walker.nextNode() && n++ < 20000) {
+        var t = (walker.currentNode.nodeValue || "").replace(/\\s/g, "");
+        if (t.indexOf("确认投注") < 0) continue;
+        var el = walker.currentNode.parentElement;
+        if (!el) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 30 || r.height < 12) continue;
+        return Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2);
+      }
+      return "";
+    })()`);
+    wlog(`left slip input=${inputPos || "none"} confirm=${btnPos || "none"}`);
+    if (!btnPos.includes(",")) return false;
+    const [bx, by] = btnPos.split(",").map(Number);
+    await this.page.mouse.click(bx, by).catch(() => {});
+    await sleep(900);
+    const ok = await this.evalExpr(`(() => (document.body.innerText || "").indexOf("投注成功") >= 0 ? "yes" : "no")()`);
+    wlog(`left slip result=${ok}`);
+    return ok === "yes";
+  }
+
   private async clickOddsByKeyword(req: FBPlaceBetReq): Promise<boolean> {
     if (!this.page) return false;
     const kws = this.searchKeywords(req.match_id, req.match_name, req.outcome_name);
-    const idx = req.selection_type === 1 ? 0 : req.selection_type === 2 ? 1 : req.selection_type === 3 ? 2 : 0;
+    const ping = await Promise.race([
+      this.page.evaluate(() => document.title.slice(0, 40)),
+      sleep(4000).then(() => "timeout"),
+    ]).catch((err) => `err ${String(err)}`);
+    wlog(`eval ping=${ping}`);
+    // 字符串脚本，避免 tsx 注入 __name 导致页面里 ReferenceError。
+    const clickScript = `({keys, selection}) => {
+      var want = (keys || []).filter(function (k) { return k && k.length >= 2; });
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      var anchor = null;
+      var steps = 0;
+      while (walker.nextNode() && steps++ < 15000) {
+        var t = (walker.currentNode.nodeValue || "").trim();
+        if (t.length < 2 || t.length > 24) continue;
+        for (var k = 0; k < want.length; k++) {
+          if (t.indexOf(want[k]) >= 0) { anchor = walker.currentNode.parentElement; break; }
+        }
+        if (anchor) break;
+      }
+      if (!anchor) return "miss anchor keys=" + want.join("|");
+      function oddsOf(root) {
+        var out = [];
+        var nodes = root.querySelectorAll("*");
+        var cap = Math.min(nodes.length, 800);
+        for (var i = 0; i < cap; i++) {
+          var el = nodes[i];
+          if (el.children.length > 0) continue;
+          var v = (el.textContent || "").trim();
+          if (/^\\d+\\.\\d{2}$/.test(v)) out.push(el);
+        }
+        return out;
+      }
+      var box = anchor;
+      var odds = [];
+      for (var up = 0; up < 10 && box; up++) {
+        odds = oddsOf(box);
+        if (odds.length >= 3 && (box.textContent || "").length < 1800) break;
+        box = box.parentElement;
+      }
+      if (odds.length < 3) return "miss odds=" + odds.length;
+      var cols = {};
+      for (var i = 0; i < odds.length; i++) {
+        var r = odds[i].getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        var x = Math.round(r.left / 30) * 30;
+        if (!cols[x]) cols[x] = [];
+        cols[x].push(odds[i]);
+      }
+      var xs = Object.keys(cols).map(function (n) { return Number(n); }).sort(function (a, b) { return a - b; });
+      var col = null;
+      for (var c = 0; c < xs.length; c++) {
+        if (cols[xs[c]].length >= 3) { col = cols[xs[c]]; break; }
+      }
+      if (!col) col = odds;
+      col.sort(function (a, b) { return a.getBoundingClientRect().top - b.getBoundingClientRect().top; });
+      var index = selection === 1 ? 0 : selection === 2 ? 1 : selection === 3 ? 2 : 0;
+      var target = col[index] || col[0];
+      var cell = target;
+      var cr = cell.getBoundingClientRect();
+      var x = Math.round(cr.left + cr.width / 2);
+      var y = Math.round(cr.top + cr.height / 2);
+      cell.click();
+      return "xy=" + x + "," + y + " odds=" + (target.textContent || "").trim() + " col=" + col.length;
+    }`;
+    const argJson = JSON.stringify({ keys: kws, selection: req.selection_type });
     const clicked = await Promise.race([
-      this.page.evaluate(
-        ({ kws: keys, idx: want }) => {
-          for (const kw of keys) {
-            if (!kw) continue;
-            const needle = kw.replace(/"/g, "");
-            const hit = document.evaluate(
-              `//*[contains(text(),"${needle}")]`,
-              document,
-              null,
-              XPathResult.FIRST_ORDERED_NODE_TYPE,
-              null,
-            ).singleNodeValue;
-            if (!hit) continue;
-            let el: HTMLElement | null = hit instanceof HTMLElement ? hit : hit.parentElement;
-            for (let i = 0; i < 12 && el; i++) {
-              const r = el.getBoundingClientRect();
-              if (r.height >= 48 && r.height <= 240 && r.width >= 160) {
-                const odds = el.querySelectorAll("[class*='odd'], [class*='odds']");
-                const target = (odds[want] || odds[0]) as HTMLElement | undefined;
-                if (target) {
-                  target.click();
-                  return `kw=${kw} cls=${String(el.className || "").slice(0, 80)}`;
-                }
-              }
-              el = el.parentElement;
-            }
-          }
-          return "";
-        },
-        { kws, idx },
-      ),
-      sleep(2500).then(() => ""),
-    ]).catch(() => "");
-    wlog(`clickOddsByKeyword result=${clicked || "none"}`);
-    if (!clicked) return false;
-    await sleep(400);
-    return (await this.betSlipItemCount()) > 0;
+      this.page.evaluate(`(${clickScript})(${argJson})`),
+      sleep(8000).then(() => "timeout"),
+    ]).catch((err) => `err ${String(err)}`);
+    wlog(`clickOddsByKeyword result=${clicked}`);
+    if (!clicked || clicked.startsWith("miss") || clicked === "timeout" || clicked.startsWith("err")) return false;
+    const xy = /xy=(\d+),(\d+)/.exec(String(clicked));
+    if (xy) {
+      await this.page.mouse.click(Number(xy[1]), Number(xy[2]), { delay: 40 }).catch((err) => {
+        wlog(`mouse click failed ${String(err)}`);
+      });
+    }
+    await sleep(500);
+    const n = await Promise.race([
+      this.page.evaluate(() => document.querySelectorAll(".menu-betting-box .straight-bet-item-info").length),
+      sleep(800).then(() => 0),
+    ]).catch(() => 0);
+    wlog(`betslip items=${n}`);
+    return n > 0 || /xy=\d+,\d+/.test(String(clicked));
   }
 
   private async clickListRow1X2(row: Locator, req: FBPlaceBetReq): Promise<boolean> {
@@ -1649,13 +1761,29 @@ export class FBBrowserWorker {
 
   private async fillStakeInput(stake: number): Promise<boolean> {
     if (!this.page) return false;
+    const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
+    const typed = await Promise.race([
+      this.page.evaluate((text) => {
+        const input = document.querySelector(
+          ".menu-betting-box .amount-input-box input.input-value, .menu-betting-box input",
+        ) as HTMLInputElement | null;
+        if (!input) return "";
+        input.focus();
+        input.value = text;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        return input.value;
+      }, stakeText),
+      sleep(1200).then(() => ""),
+    ]).catch(() => "");
+    if (this.stakeInputMatches(stake, typed)) return true;
+
     const slip = this.page.locator(".menu-betting-box").first();
     await slip.scrollIntoViewIfNeeded().catch(() => {});
 
     const input = await this.firstVisible(this.selectors.selectors.stakeInput, 2500);
     if (!input) return false;
 
-    const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
     await input.scrollIntoViewIfNeeded().catch(() => {});
     await input.click({ delay: jitter(20, 45) });
     await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
