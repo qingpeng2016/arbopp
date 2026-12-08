@@ -19,7 +19,8 @@ export FB_CHROME_CHANNEL="${FB_CHROME_CHANNEL:-chrome}"
 export FB_HEADLESS="${FB_HEADLESS:-false}"
 export FB_PORT="${FB_PORT:-18080}"
 export FB_NO_SANDBOX="${FB_NO_SANDBOX:-true}"
-export FB_MAX_MATCH_TABS="${FB_MAX_MATCH_TABS:-8}"
+# 2 vCPU 机器：6+ 比赛 Tab 易把负载顶满；默认 4
+export FB_MAX_MATCH_TABS="${FB_MAX_MATCH_TABS:-4}"
 
 nohup npm run start >>/var/log/fb-executor.log 2>&1 &
 echo ">>> waiting health"
