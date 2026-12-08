@@ -86,7 +86,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/v1/fb/place-bet") {
       const body = await readJsonBody<FBPlaceBetReq>(req);
       // Go 客户端超时 60s。原先 deadline+2.5s（最多 45s）会在页面还在提交时先回 DEADLINE，策略把订单写成 ERROR。
-      const capMs = Math.min(58000, Math.max(8000, Number(body.deadline_ms || 6000) + 20000));
+      const capMs = Math.min(120000, Math.max(8000, Number(body.deadline_ms || 6000) + 85000));
       let finished = false;
       const out = await Promise.race([
         worker.placeBet(body).then((resp) => {

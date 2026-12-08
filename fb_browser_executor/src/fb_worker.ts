@@ -1762,8 +1762,11 @@ export class FBBrowserWorker {
   private async placeOnPage(req: FBPlaceBetReq): Promise<string> {
     if (!this.page || req.match_id <= 0) return "err no page";
     const wantId = req.match_id;
-    const known = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
-    const fetched = known || (await this.fetchChineseNames(wantId));
+    let fetched = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
+    if (!fetched || !this.jumpBeginAt.has(wantId)) {
+      const got = await this.fetchChineseNames(wantId);
+      if (got) fetched = got;
+    }
     if (!fetched) {
       wlog(`jump no chinese name match=${wantId}`);
       return "no chinese name";
@@ -1778,6 +1781,7 @@ export class FBBrowserWorker {
       away: fetched[1].trim(),
       league,
       early,
+      stop: Boolean(req.stop_before_submit),
       selection: req.selection_type,
       stake: stakeText,
       marker,
@@ -1798,85 +1802,81 @@ export class FBBrowserWorker {
           return true;
         }
         function clickLabel(want, also) {
-          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          var n = 0;
-          while (w.nextNode() && n++ < 5000) {
-            var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
-            if (!t) continue;
-            var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
-            if (!hit) continue;
-            var el = w.currentNode.parentElement;
-            if (!visible(el)) continue;
-            if (also) {
-              var box = el;
-              var near = false;
-              for (var up = 0; up < 5 && box; up++) {
-                var tx = (box.textContent || "").replace(/\\s+/g, "");
-                if (tx.length > 80) break;
-                if (tx.indexOf(also) >= 0) { near = true; break; }
-                box = box.parentElement;
-              }
-              if (!near) continue;
+          var safe = String(want || "").replace(/'/g, "");
+          var node = firstText("//text()[starts-with(normalize-space(.),'" + safe + "')]");
+          if (!node) return "";
+          var t = (node.nodeValue || "").replace(/\\s+/g, "");
+          var hit = t === want || (want.length >= 4 && t.indexOf(want) >= 0 && t.length <= want.length + 3);
+          if (!hit && (want === "滚球" || want === "早盘") && t.indexOf(want) === 0 && t.length <= want.length + 2) hit = true;
+          if (!hit) return "";
+          var el = node.parentElement;
+          if (!visible(el)) return "";
+          if (also) {
+            var box = el;
+            var near = false;
+            for (var up = 0; up < 5 && box; up++) {
+              var tx = (box.textContent || "").replace(/\\s+/g, "");
+              if (tx.length > 80) break;
+              if (tx.indexOf(also) >= 0) { near = true; break; }
+              box = box.parentElement;
             }
-            var target = el;
-            var upEl = el;
-            for (var i = 0; i < 3 && upEl.parentElement; i++) {
-              if (!upEl.parentElement.offsetParent) break;
-              var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
-              if (pt.length > want.length + 6) break;
-              upEl = upEl.parentElement;
-              target = upEl;
-            }
-            target.click();
-            return t;
+            if (!near) return "";
           }
-          return "";
+          var target = el;
+          var upEl = el;
+          for (var i = 0; i < 3 && upEl.parentElement; i++) {
+            if (!upEl.parentElement.offsetParent) break;
+            var pt = (upEl.parentElement.textContent || "").replace(/\\s+/g, "");
+            if (pt.length > want.length + 6) break;
+            upEl = upEl.parentElement;
+            target = upEl;
+          }
+          target.click();
+          return t;
+        }
+        function firstText(xpath) {
+          var r = document.evaluate(xpath, document.body, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
+          for (var i = 0; i < 6; i++) {
+            var n = r.iterateNext();
+            if (!n) return null;
+            var el = n.parentElement;
+            if (!el) continue;
+            if (xpath.indexOf("投注成功") >= 0 || xpath.indexOf("确认投注") >= 0 || visible(el)) return n;
+          }
+          return null;
+        }
+        function hasSuccess() {
+          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          for (var i = 0; i < 800; i++) {
+            if (!w.nextNode()) return false;
+            if ((w.currentNode.nodeValue || "").indexOf("投注成功") >= 0) return true;
+          }
+          return false;
         }
         var closeBtn = document.querySelector(".receipt-title-close-btn");
         if (closeBtn) closeBtn.click();
-        for (var c = 0; c < 8; c++) {
-          var gone = true;
-          var cw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          var cn = 0;
-          while (cw.nextNode() && cn++ < 2500) {
-            if ((cw.currentNode.nodeValue || "").indexOf("投注成功") >= 0) { gone = false; break; }
-          }
-          if (gone) break;
-          await sleep(150);
-        }
-        if (a.early) clickLabel("早盘", "");
+        for (var c = 0; c < 4 && hasSuccess(); c++) await sleep(150);
+        function onEarlyHash() { return location.href.indexOf("type=5") >= 0; }
         var leagueHit = "";
-        for (var i = 0; i < 16 && a.league; i++) {
-          leagueHit = clickLabel(a.league, "");
-          if (leagueHit) break;
-          await sleep(200);
-        }
-        function clickOdds() {
-          var t0 = Date.now();
-          var anchor = null;
-          var anchorText = "";
-          var scan = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          var seen = 0;
-          while (scan.nextNode() && seen++ < 8000 && !anchor) {
-            if ((seen & 127) === 0 && Date.now() - t0 > 400) break;
-            var raw = scan.currentNode.nodeValue || "";
-            if (raw.length < 2 || raw.length > 24) continue;
-            var t = raw.trim();
-            if (t !== a.home && t !== a.away) continue;
-            var el = scan.currentNode.parentElement;
-            if (!el || !el.offsetParent) continue;
-            var skip = false;
-            var p = el;
-            for (var up = 0; up < 8 && p; up++) {
-              var cls = String(p.className || "");
-              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) { skip = true; break; }
-              p = p.parentElement;
-            }
-            if (skip) continue;
-            anchor = el;
-            anchorText = t;
+        if (a.early) {
+          clickLabel("早盘", "");
+          for (var i = 0; i < 16 && a.league; i++) {
+            leagueHit = clickLabel(a.league, "");
+            if (leagueHit) break;
+            await sleep(200);
           }
-          if (!anchor) return "";
+        } else if (onEarlyHash()) {
+          if (!clickLabel("滚球", "")) clickLabel("滚球盘", "");
+          for (var w = 0; w < 8 && onEarlyHash(); w++) await sleep(150);
+        }
+        if (a.stop) return "stopped league=" + (leagueHit || "no");
+        function clickOdds() {
+          var home = String(a.home || "").replace(/'/g, "");
+          var away = String(a.away || "").replace(/'/g, "");
+          var node = firstText("//text()[normalize-space(.)='" + home + "' or normalize-space(.)='" + away + "']");
+          if (!node || !node.parentElement || !node.parentElement.offsetParent) return "";
+          var anchor = node.parentElement;
+          var anchorText = (node.nodeValue || "").trim();
           var column = null;
           var box = anchor;
           for (var up = 0; up < 8 && box && !column; up++) {
@@ -1906,38 +1906,44 @@ export class FBBrowserWorker {
           return "clicked=" + (target.textContent || "").trim() + " anchor=" + anchorText;
         }
         var odds = "";
-        for (var k = 0; k < 16; k++) {
+        var oddsTries = a.early ? 8 : 6;
+        for (var k = 0; k < oddsTries; k++) {
           odds = clickOdds();
           if (odds) break;
           await sleep(200);
         }
-        if (!odds) return "miss league=" + (leagueHit || "no") + " names=" + a.home + "|" + a.away;
-        await sleep(350);
-        function findSlip() {
-          var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          var steps = 0;
-          while (walker.nextNode() && steps++ < 8000) {
-            var raw = (walker.currentNode.nodeValue || "").replace(/\\s+/g, "");
-            if (raw !== "确认投注") continue;
-            var btn = walker.currentNode.parentElement;
-            var box = btn;
-            var text = "";
-            for (var up = 0; up < 8 && box; up++) {
-              var tx = box.textContent || "";
-              if (tx.length > 700) break;
-              if (tx.indexOf("独赢") >= 0) { text = tx; break; }
-              box = box.parentElement;
+        if (!odds && !a.early && a.league) {
+          leagueHit = clickLabel(a.league, "");
+          if (leagueHit) {
+            for (var k2 = 0; k2 < 6; k2++) {
+              odds = clickOdds();
+              if (odds) break;
+              await sleep(200);
             }
-            if (!text) return null;
-            return { btn: btn, box: box, text: text };
           }
-          return null;
+        }
+        if (!odds) return "miss league=" + (leagueHit || "no") + " early=" + (a.early ? "1" : "0") + " names=" + a.home + "|" + a.away;
+        await sleep(250);
+        function findSlip() {
+          var node = firstText("//text()[normalize-space(.)='确认投注']");
+          if (!node || !node.parentElement) return null;
+          var btn = node.parentElement;
+          var box = btn;
+          var text = "";
+          for (var up = 0; up < 8 && box; up++) {
+            var tx = box.textContent || "";
+            if (tx.length > 700) break;
+            if (tx.indexOf("独赢") >= 0) { text = tx; break; }
+            box = box.parentElement;
+          }
+          if (!text) return null;
+          return { btn: btn, box: box, text: text };
         }
         var slip = null;
-        for (var s = 0; s < 10; s++) {
+        for (var s = 0; s < 8; s++) {
           slip = findSlip();
           if (slip) break;
-          await sleep(150);
+          await sleep(120);
         }
         if (!slip) return odds + " submit=nobtn";
         if (slip.text.indexOf(a.marker) < 0) return odds + " submit=nomark";
@@ -1949,13 +1955,9 @@ export class FBBrowserWorker {
           input.dispatchEvent(new InputEvent("input", { bubbles: true, data: a.stake, inputType: "insertText" }));
         }
         slip.btn.click();
-        for (var r = 0; r < 15; r++) {
-          await sleep(200);
-          var sw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          var sn = 0;
-          while (sw.nextNode() && sn++ < 4000) {
-            if ((sw.currentNode.nodeValue || "").indexOf("投注成功") >= 0) return "yes";
-          }
+        for (var r = 0; r < 10; r++) {
+          if (hasSuccess()) return "yes";
+          await sleep(150);
         }
         return odds + " submit=no";
       })(${arg})`,
