@@ -16,7 +16,7 @@ db:
   max_open_conn: 200
   log_mode: false
 
-# 本机库（仅 bot_schedule_config）。不配则与 db 相同。1
+# 本机库（仅 bot_schedule_config）。不配则与 db 相同。2
 # db_local:
 #   user: "mm"
 #   password: "2kHjniEMBGh7rRWz"
