@@ -37,7 +37,7 @@ func NewFBExecutorFromPlatform(catalog *PlatformCatalog) httprepo.FBExecutorRepo
 	if baseURL == "" {
 		baseURL = "http://127.0.0.1:18080"
 	}
-	client, err := fb.NewExecutorClient(baseURL, secret, &http.Client{Timeout: 8 * time.Second})
+	client, err := fb.NewExecutorClient(baseURL, secret, &http.Client{Timeout: 45 * time.Second})
 	if err != nil {
 		notification.SendErrorLog(context.Background(), "platform-fb-executor-invalid-config", zap.Error(err))
 		return nil

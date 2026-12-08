@@ -1,7 +1,7 @@
 import http from "node:http";
 import { loadAppConfig } from "./config.js";
 import { FBBrowserWorker } from "./fb_worker.js";
-import type { FBPlaceBetReq, FBPrewarmReq, SniffRecord } from "./types.js";
+import type { FBPlaceBetReq, FBPrewarmReq, FBTrioResp, SniffRecord } from "./types.js";
 
 const cfg = loadAppConfig();
 const worker = new FBBrowserWorker(cfg);
@@ -65,6 +65,20 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/v1/fb/go-home") {
       const out = await worker.goHome();
+      sendJson(res, out.ok ? 200 : 409, out);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/v1/fb/arm-trio") {
+      const body = await readJsonBody<FBPrewarmReq>(req);
+      const out: FBTrioResp = await worker.armTrio(body);
+      if (!out.ok) {
+        console.warn(`[fb-server] arm-trio failed match_id=${body.match_id}: ${out.reason ?? "unknown"}`);
+      } else {
+        console.log(
+          `[fb-server] arm-trio ok match_id=${body.match_id} ${out.pages.map((p) => `${p.label}@${p.odds}`).join(" ")}`,
+        );
+      }
       sendJson(res, out.ok ? 200 : 409, out);
       return;
     }
@@ -144,7 +158,7 @@ async function main(): Promise<void> {
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
     console.log(
-      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/prewarm | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
+      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
     );
   });
   await worker.start();

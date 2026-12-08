@@ -13,6 +13,8 @@ import type {
   FBPlaceBetResp,
   FBPlaceBetTiming,
   FBPrewarmReq,
+  FBTrioPage,
+  FBTrioResp,
   SniffRecord,
   WorkerState,
 } from "./types.js";
@@ -118,6 +120,11 @@ export class FBBrowserWorker {
   private jumpBeginAt = new Map<number, number>();
   /** prewarm 已点好 1X2、左侧注单就绪，触发时亚秒提交 */
   private slipPinned: { matchId: number; selection: number; atMs: number } | null = null;
+  /** 同一场的三页：1=主/YES，2=客/NO，3=和。各页注单独立。 */
+  private trio: { matchId: number; slots: Map<number, Page> } | null = null;
+  /** arm 打开的页面。点选失败也留着，避免刚打开就被关掉。 */
+  private heldPages: Page[] = [];
+  private allowExtraPages = false;
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
@@ -209,6 +216,8 @@ export class FBBrowserWorker {
     this.context = await chromium.launchPersistentContext(this.cfg.profileDir, launchOptions);
     this.page = this.context.pages().find((p) => !p.isClosed()) || (await this.context.newPage());
     this.context.on("page", (p) => {
+      if (this.allowExtraPages) return;
+      if (this.trio && [...this.trio.slots.values()].includes(p)) return;
       if (this.page && p !== this.page) {
         void p.close().catch(() => {});
       }
@@ -273,12 +282,21 @@ export class FBBrowserWorker {
     this.sniffer.attach(page);
   }
 
-  /** 始终只用一个 Chrome 页：关掉多余 tab，避免多场比赛各开一页抢注单。 */
+  /** 关掉多余 tab。三页注单（主/客/和）保留。 */
   private async closeExtraPages(): Promise<void> {
     if (!this.context) return;
-    const keep = this.page && !this.page.isClosed() ? this.page : null;
+    const keep = new Set<Page>();
+    if (this.page && !this.page.isClosed()) keep.add(this.page);
+    for (const p of this.heldPages) {
+      if (!p.isClosed()) keep.add(p);
+    }
+    if (this.trio) {
+      for (const p of this.trio.slots.values()) {
+        if (!p.isClosed()) keep.add(p);
+      }
+    }
     for (const p of this.context.pages()) {
-      if (keep && p === keep) continue;
+      if (keep.has(p)) continue;
       await p.close().catch(() => {});
     }
     if (!this.page || this.page.isClosed()) {
@@ -338,14 +356,256 @@ export class FBBrowserWorker {
   }
 
   async prewarm(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
+    const out = await this.armTrio(req);
+    const failed = out.pages.filter((p) => !p.ok).map((p) => `${p.label}:${p.reason || "miss"}`);
+    return {
+      ok: out.ok,
+      url: this.page?.url() || "",
+      reason: out.ok ? undefined : out.reason || failed.join("; ") || "arm trio failed",
+    };
+  }
+
+  async armTrio(req: FBPrewarmReq): Promise<FBTrioResp> {
     if (this.state === "BOOTING" || this.busy) {
       return {
-        ok: this.loggedIn,
-        url: this.page?.url() || "",
+        ok: false,
+        match_id: req.match_id,
+        pages: [],
         reason: this.busy ? "worker busy" : "worker booting",
       };
     }
-    return this.prewarmInner(req);
+    if (!this.context || !this.page) {
+      return { ok: false, match_id: req.match_id, pages: [], reason: "page not initialized" };
+    }
+    return this.runSerialized(() => this.armTrioLocked(req));
+  }
+
+  private async armTrioLocked(req: FBPrewarmReq): Promise<FBTrioResp> {
+    const empty = (reason: string): FBTrioResp => ({ ok: false, match_id: req.match_id, pages: [], reason });
+    if (!this.context || !this.page) return empty("page not initialized");
+    if (!(await this.ensureHomeSession())) return empty("NEED_AUTH");
+    this.busy = true;
+    const prevState = this.state;
+    this.state = "BUSY";
+    this.allowExtraPages = true;
+    try {
+      await this.dropTrioExtras();
+      this.trio = null;
+      this.heldPages = [];
+      const seen = await this.pinOutcome(this.page, 0);
+      const prices = seen.odds.split(",").map((s) => s.trim()).filter(Boolean);
+      const labels: Array<FBTrioPage["label"]> = ["YES", "NO", "和"];
+      const sides: Array<FBTrioPage["side"]> = ["主", "客", "和"];
+      const pages: FBTrioPage[] = [0, 1, 2].map((i) => ({
+        selection_type: i + 1,
+        label: labels[i],
+        side: sides[i],
+        ok: Boolean(prices[i]),
+        odds: prices[i] || "",
+        reason: prices[i] ? undefined : seen.reason || "favorites column missing",
+      }));
+      this.activeMatchId = req.match_id;
+      const ok = pages.every((p) => p.ok);
+      wlog(`arm favorites match=${req.match_id} ${pages.map((p) => `${p.label}:${p.odds || p.reason}`).join(" ")}`);
+      return { ok, match_id: req.match_id, pages, reason: ok ? undefined : "favorites page does not show one match 1x2 column" };
+    } catch (err) {
+      return empty(String(err));
+    } finally {
+      this.allowExtraPages = false;
+      this.busy = false;
+      this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
+      await this.closeExtraPages();
+    }
+  }
+
+  private async dropTrioExtras(): Promise<void> {
+    const close = new Set<Page>();
+    if (this.trio) {
+      for (const p of this.trio.slots.values()) close.add(p);
+    }
+    for (const p of this.heldPages) close.add(p);
+    for (const p of close) {
+      if (p !== this.page && !p.isClosed()) await p.close().catch(() => {});
+    }
+    this.trio = null;
+    this.heldPages = [];
+  }
+
+  private async quickChineseNames(matchId: number): Promise<{ home: string; away: string }> {
+    const cached = this.jumpTeamNames.get(matchId);
+    if (cached && hasCJK(cached[0])) return { home: cached[0], away: cached[1] };
+    if (!this.page) return { home: "", away: "" };
+    const apiBase = this.sniffer.lastApiBase || "";
+    this.page.setDefaultTimeout(6000);
+    const raw = await this.page
+      .evaluate(async (arg: { matchId: number; apiBase: string }) => {
+        let origin = arg.apiBase || "";
+        if (!origin) {
+          const entries = performance.getEntriesByType("resource");
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const name = entries[i].name || "";
+            if (name.indexOf("/v1/") < 0) continue;
+            try {
+              origin = new URL(name).origin;
+              break;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!origin) return "";
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2500);
+        try {
+          const resp = await fetch(origin + "/v1/match/getMatchDetail", {
+            method: "POST",
+            credentials: "include",
+            signal: ctrl.signal,
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({ languageType: "CMN", matchId: arg.matchId, oddsType: 1 }),
+          });
+          const text = await resp.text();
+          if (!text || text.trim().charAt(0) === "<") return "";
+          return text;
+        } catch {
+          return "";
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { matchId, apiBase })
+      .catch(() => "");
+    this.page.setDefaultTimeout(5000);
+    if (!raw) return { home: "", away: "" };
+    try {
+      const json = JSON.parse(raw) as { data?: { ts?: Array<{ na?: string }> } };
+      const home = (json.data?.ts?.[0]?.na || "").trim();
+      const away = (json.data?.ts?.[1]?.na || "").trim();
+      return { home, away };
+    } catch {
+      return { home: "", away: "" };
+    }
+  }
+
+  private async pinOutcome(page: Page, selection: number): Promise<FBTrioPage> {
+    const side: FBTrioPage["side"] = selection === 2 ? "客" : selection === 3 ? "和" : "主";
+    const label: FBTrioPage["label"] = selection === 2 ? "NO" : selection === 3 ? "和" : "YES";
+    page.setDefaultTimeout(12000);
+    let detail = "";
+    const sel = Number(selection);
+    try {
+      detail = String(
+        await page.evaluate(`(async () => {
+          var sel = ${sel};
+          function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          function inSlip(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              var cls = String(p.className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function clickExact(want) {
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 4000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== want) continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              el.click();
+              return true;
+            }
+            return false;
+          }
+          function duoColumn() {
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var header = null;
+            var steps = 0;
+            while (w.nextNode() && steps++ < 5000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              header = el;
+              break;
+            }
+            if (!header) return [];
+            var hr = header.getBoundingClientRect();
+            var hc = hr.left + hr.width / 2;
+            var odds = [];
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 3000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.width < 8 || r.height < 8 || r.top < hr.bottom - 4) continue;
+              var oc = r.left + r.width / 2;
+              if (Math.abs(oc - hc) > 56) continue;
+              odds.push({ el: node, y: r.top, v: v });
+            }
+            odds.sort(function (a, b) { return a.y - b.y; });
+            var col = [];
+            for (var k = 0; k < odds.length; k++) {
+              var last = col[col.length - 1];
+              if (last && Math.abs(last.y - odds[k].y) < 10) continue;
+              col.push(odds[k]);
+              if (col.length >= 3) break;
+            }
+            return col;
+          }
+          var col = duoColumn();
+          if (col.length < 3) {
+            clickExact("我的关注");
+            await sleep(500);
+            for (var n = 0; n < 8 && col.length < 3; n++) {
+              col = duoColumn();
+              if (col.length >= 3) break;
+              await sleep(200);
+            }
+          }
+          if (sel < 1) return col.length ? "odds=" + col.map(function (c) { return c.v; }).join(",") : "miss col=0";
+          var target = col[sel - 1];
+          if (!target) return "miss col=" + col.length;
+          target.el.click();
+          return "clicked=" + target.v + " index=" + sel;
+        })()`),
+      );
+    } catch (err) {
+      detail = `err ${String(err)}`;
+    } finally {
+      page.setDefaultTimeout(5000);
+    }
+    if (selection < 1) {
+      const listed = /^odds=(.*)$/.exec(detail)?.[1] || "";
+      const ready = listed.split(",").filter(Boolean).length >= 3;
+      wlog(`favorites column ${ready ? listed : detail}`);
+      return {
+        selection_type: 0,
+        label: "YES",
+        side: "主",
+        ok: ready,
+        odds: listed,
+        reason: ready ? undefined : detail || "favorites column missing",
+      };
+    }
+    const slip = await page.locator(".menu-betting-box").first().innerText({ timeout: 1000 }).catch(() => "");
+    const compactSlip = slip.replace(/\s+/g, "");
+    const ok = compactSlip.includes("独赢") && compactSlip.includes(side);
+    const odds = (slip.match(/\d+\.\d{2}/) || [""])[0];
+    wlog(`pin page sel=${selection} ${label} detail=${detail} slip=${ok ? side + " " + odds : "no"}`);
+    return {
+      selection_type: selection,
+      label,
+      side,
+      ok,
+      odds,
+      reason: ok ? undefined : detail || "slip mismatch",
+    };
   }
 
   private async prewarmInner(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
@@ -376,6 +636,17 @@ export class FBBrowserWorker {
         return { ok: true, url: this.page?.url() || "" };
       }
       const sel = selType >= 1 && selType <= 3 ? selType : 1;
+      const pinned = this.slipPinned;
+      if (
+        pinned &&
+        pinned.matchId === req.match_id &&
+        pinned.selection === sel &&
+        Date.now() - pinned.atMs < 3 * 60_000 &&
+        (await this.betSlipItemCount()) > 0
+      ) {
+        wlog(`prewarm skip cached slip match=${req.match_id} sel=${sel}`);
+        return { ok: true, url: this.page?.url() || "" };
+      }
       const pinReq: FBPlaceBetReq = {
         client_order_id: `prewarm-${req.match_id}-${sel}`,
         match_id: req.match_id,
@@ -395,7 +666,7 @@ export class FBBrowserWorker {
         deadline_ms: 90_000,
       };
       this.activeMatchId = req.match_id;
-      const detail = await this.placeOnPage(pinReq);
+      const detail = await this.pinSlip(pinReq);
       wlog(`prewarm pin match=${req.match_id} sel=${sel} detail=${detail}`);
       const ok = detail.startsWith("clicked=") || (detail.includes("stopped") && detail.includes("clicked="));
       const slipN = await this.betSlipItemCount();
@@ -487,45 +758,50 @@ export class FBBrowserWorker {
         });
       }
 
-      const slipReady = await this.slipReadyFor(req);
-
-      if (slipReady) {
-        timing.nav_done_ms = recvMs;
-        timing.quote_verified_ms = recvMs;
-        wlog(`fast-path submit match=${req.match_id} sel=${req.selection_type}`);
-        let ok =
-          (await this.fastSubmitSlip(req.stake, req.selection_type)) ||
-          (await this.submitLeftSlip(req.stake, req.selection_type));
-        if (ok) {
-          timing.submit_click_ms = Date.now();
-          this.slipPinned = null;
-          wlog(`fast-path 投注成功 client=${req.client_order_id}`);
-          return this.finish(req, timing, {
-            status: "CONFIRMED",
-            platform_order_id: `DOM_${req.client_order_id}`,
-            accepted_odds: req.expected_odds,
-            accepted_stake: req.stake,
-          });
-        }
-        this.slipPinned = null;
+      if (!this.page || this.page.isClosed()) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "SLIP_FAST_PATH_FAILED",
-          reject_reason: "prewarmed slip present but stake/submit failed; rerun prewarm",
+          reject_code: "SLIP_NOT_READY",
+          reject_reason: "favorites page is not open",
         });
       }
-
+      const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
+      const tFire = Date.now();
+      wlog(`fire switch match=${req.match_id} sel=${req.selection_type} ${side}`);
+      const pinned = await this.pinOutcome(this.page, req.selection_type);
+      if (!pinned.ok) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "SLIP_NOT_READY",
+          reject_reason: pinned.reason || `failed to switch ${side} on favorites page`,
+        });
+      }
+      timing.nav_done_ms = Date.now();
+      timing.quote_verified_ms = timing.nav_done_ms;
+      const fired = await this.fastSubmitSlip(req.stake, req.selection_type, this.page);
+      timing.submit_click_ms = Date.now();
+      wlog(`fire ${fired} client=${req.client_order_id} ${side} odds=${pinned.odds} ms=${Date.now() - tFire}`);
+      if (fired === "confirmed" || fired === "clicked") {
+        return this.finish(req, timing, {
+          status: fired === "confirmed" ? "CONFIRMED" : "PENDING_CONFIRM",
+          platform_order_id: `DOM_${req.client_order_id}`,
+          accepted_odds: Number(pinned.odds) || req.expected_odds,
+          accepted_stake: req.stake,
+        });
+      }
       return this.finish(req, timing, {
         status: "REJECTED_PRECHECK",
         platform_order_id: "",
         accepted_odds: 0,
         accepted_stake: 0,
-        reject_code: "SLIP_NOT_READY",
-        reject_reason:
-          "no pinned betslip for this match/selection — prewarm must finish before fire (target <1s on fire)",
+        reject_code: "SLIP_FAST_PATH_FAILED",
+        reject_reason: "selection switched but stake/confirm failed",
       });
     } catch (err) {
       this.lastError = String(err);
@@ -1327,26 +1603,49 @@ export class FBBrowserWorker {
     return text.includes("独赢") && text.includes(marker);
   }
 
-  /** 触发链路：只动左侧注单，目标亚秒级 */
-  private async fastSubmitSlip(stake: number, selection: number): Promise<boolean> {
-    if (!this.page) return false;
+  /** 触发链路：只动这一页的 .menu-betting-box，填金额并点确认。 */
+  private async fastSubmitSlip(
+    stake: number,
+    _selection: number,
+    page: Page | null = this.page,
+  ): Promise<"confirmed" | "clicked" | "miss"> {
+    if (!page) return "miss";
     const stakeText = Number.isInteger(stake) ? String(stake) : stake.toFixed(2);
-    const marker = selection === 2 ? "客" : selection === 3 ? "和" : "主";
-    const box = this.page.locator(".menu-betting-box").first();
-    if (!(await box.isVisible({ timeout: 500 }).catch(() => false))) return false;
-    const slipText = await box.innerText({ timeout: 400 }).catch(() => "");
-    if (!slipText.includes("独赢") || !slipText.includes(marker)) return false;
-    const input = box.locator("input").first();
-    await input.fill(stakeText, { timeout: 800 }).catch(() => {});
-    const btn = box.getByText("确认投注", { exact: true }).first();
-    await btn.click({ timeout: 800 }).catch(() => {});
     const t0 = Date.now();
-    while (Date.now() - t0 < 2500) {
-      const body = await this.page.locator("body").innerText({ timeout: 300 }).catch(() => "");
-      if (body.includes("投注成功")) return true;
-      await sleep(40);
+    const clicked = await page
+      .evaluate(`(() => {
+        var stakeArg = ${JSON.stringify(stakeText)};
+        var box = document.querySelector(".menu-betting-box");
+        if (!box) return false;
+        var input = box.querySelector("input");
+        if (input) {
+          var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+          if (d && d.set) d.set.call(input, stakeArg);
+          else input.value = stakeArg;
+          input.dispatchEvent(new InputEvent("input", { bubbles: true, data: stakeArg, inputType: "insertText" }));
+        }
+        var w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) {
+          if ((w.currentNode.nodeValue || "").replace(/\\s/g, "") !== "确认投注") continue;
+          var el = w.currentNode.parentElement;
+          if (el) { el.click(); return true; }
+        }
+        return false;
+      })()`)
+      .catch(() => false);
+    if (!clicked) return "miss";
+    const deadline = Date.now() + 1200;
+    while (Date.now() < deadline) {
+      const yes = await page
+        .evaluate(() => (document.body?.innerText || "").includes("投注成功"))
+        .catch(() => false);
+      if (yes) {
+        wlog(`fire slip ms=${Date.now() - t0}`);
+        return "confirmed";
+      }
+      await sleep(20);
     }
-    return false;
+    return "clicked";
   }
 
   /** 左侧注单：用 XPath 找「确认投注」，不扫全页、不读坐标。 */
@@ -1465,7 +1764,7 @@ export class FBBrowserWorker {
       return null;
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12_000);
+    const timer = setTimeout(() => ctrl.abort(), 3000);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json",
@@ -1481,7 +1780,12 @@ export class FBBrowserWorker {
         body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
         signal: ctrl.signal,
       });
-      const json = (await resp.json()) as {
+      const text = await resp.text();
+      if (text.trimStart().startsWith("<")) {
+        wlog(`detail fetch match=${matchId} blocked html (${text.slice(0, 40)})`);
+        return null;
+      }
+      const json = JSON.parse(text) as {
         data?: {
           lg?: { na?: string };
           ts?: Array<{ na?: string }>;
@@ -1523,7 +1827,9 @@ export class FBBrowserWorker {
         credentials: "include",
         headers: { "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({ languageType: "CMN", matchId: ${matchId}, oddsType: 1 }),
-      }).then(function (r) { return r.json(); }).then(function (j) {
+      }).then(function (r) { return r.text(); }).then(function (t) {
+        if (!t || t.trim().indexOf("<") === 0) return "";
+        var j = JSON.parse(t);
         var d = j && j.data;
         if (!d) return "";
         return JSON.stringify({
@@ -1533,7 +1839,7 @@ export class FBBrowserWorker {
           bt: d.bt || 0,
         });
       }).catch(function () { return ""; }))()`,
-      15_000,
+      8000,
     );
     if (!raw || raw === "timeout") return null;
     try {
@@ -1555,18 +1861,291 @@ export class FBBrowserWorker {
   private async resolveNamesForPlace(req: FBPlaceBetReq): Promise<[string, string] | null> {
     const wantId = req.match_id;
     let fetched = this.jumpTeamNames.get(wantId) || this.teamsFromRecentMatchDetail(wantId);
-    if (!fetched || !this.jumpBeginAt.has(wantId)) {
-      const got = (await this.fetchChineseNames(wantId)) || (await this.fetchChineseNamesInPage(wantId));
-      if (got) fetched = got;
+    if (fetched && !hasCJK(fetched[0]) && !hasCJK(fetched[1])) {
+      fetched = null;
     }
-    if (!fetched) {
-      const [h, a] = splitMatchTeams(req.match_name);
-      if (h && a) {
-        fetched = [h, a];
-        wlog(`place name fallback en ${h}|${a} match=${wantId}`);
+    const needChinese = !fetched || !hasCJK(fetched[0]);
+    if (needChinese) {
+      for (let i = 0; i < 4 && (!fetched || !hasCJK(fetched[0])); i++) {
+        const got = await this.fetchChineseNamesInPage(wantId);
+        if (got && hasCJK(got[0])) fetched = got;
+        else await sleep(200);
       }
     }
+    if (!fetched || !hasCJK(fetched[0])) {
+      const got = await this.fetchChineseNames(wantId);
+      if (got && hasCJK(got[0])) fetched = got;
+    }
+    if (!fetched || !hasCJK(fetched[0])) {
+      wlog(`no chinese team names match=${wantId} (node html-block or not logged in)`);
+      return null;
+    }
     return fetched;
+  }
+
+  /**
+   * 预热只做一件事：打开这场，点中 1X2。
+   * 队名从页面自己的接口域名取（不是 www 首页），点选按比赛 ID / 独赢「和|主|客」，不靠英文队名。
+   */
+  private async pinSlip(req: FBPlaceBetReq): Promise<string> {
+    const page = this.page;
+    if (!page || req.match_id <= 0) return "err no page";
+    const arg = {
+      matchId: req.match_id,
+      leagueId: req.league_id || 0,
+      leagueName: (req.league_name || "").trim(),
+      selection: req.selection_type,
+      apiBase: this.sniffer.lastApiBase || "",
+    };
+    wlog(`pin start match=${arg.matchId} league=${arg.leagueId}/${arg.leagueName} api=${arg.apiBase || "scan"}`);
+    page.setDefaultTimeout(14000);
+    let detail = "";
+    try {
+      detail = String(
+        await page.evaluate(async (a) => {
+          const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+          const t0 = Date.now();
+          const budget = () => Date.now() - t0 < 11000;
+          let home = "";
+          let away = "";
+          let league = a.leagueName || "";
+          let bt = 0;
+          let origin = "";
+          if (a.apiBase && /^https?:\/\//.test(a.apiBase)) origin = a.apiBase.replace(/\/$/, "");
+          if (!origin) {
+            const entries = performance.getEntriesByType("resource");
+            for (let i = entries.length - 1; i >= 0; i--) {
+              const name = entries[i].name || "";
+              if (name.indexOf("/v1/") < 0) continue;
+              try {
+                origin = new URL(name).origin;
+                break;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (origin) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 2500);
+            try {
+              const resp = await fetch(origin + "/v1/match/getMatchDetail", {
+                method: "POST",
+                credentials: "include",
+                signal: ctrl.signal,
+                headers: { "content-type": "application/json", accept: "application/json" },
+                body: JSON.stringify({ languageType: "CMN", matchId: a.matchId, oddsType: 1 }),
+              });
+              const text = await resp.text();
+              if (text && text.trim().charAt(0) !== "<") {
+                const json = JSON.parse(text) as {
+                  data?: { bt?: number; lg?: { na?: string }; ts?: Array<{ na?: string }> };
+                };
+                const data = json.data;
+                home = (data?.ts?.[0]?.na || "").trim();
+                away = (data?.ts?.[1]?.na || "").trim();
+                if (data?.lg?.na) league = data.lg.na.trim();
+                bt = Number(data?.bt || 0);
+              }
+            } catch {
+              // 接口失败也继续按比赛 ID 点
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+          const pack = (msg: string) =>
+            `${msg}\thome=${home}\taway=${away}\tleague=${league}\tbt=${bt}\tapi=${origin || "none"}`;
+
+          const skipBox = (el: Element | null) => {
+            let p: Element | null = el;
+            for (let i = 0; i < 8 && p; i++) {
+              const cls = String((p as HTMLElement).className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+              p = p.parentElement;
+            }
+            return false;
+          };
+          const clickOddsIn = (root: Element, selection: number): string => {
+            const nodes = root.querySelectorAll("div, span");
+            const n = Math.min(nodes.length, 80);
+            for (let i = 0; i < n; i++) {
+              const tx = nodes[i].textContent || "";
+              if (tx.length < 8 || tx.length > 80) continue;
+              const nums = tx.match(/\d+\.\d{2}/g);
+              if (!nums || nums.length !== 3) continue;
+              const leaves: HTMLElement[] = [];
+              const lw = document.createTreeWalker(nodes[i], NodeFilter.SHOW_TEXT);
+              let ls = 0;
+              while (lw.nextNode() && ls++ < 24) {
+                const v = (lw.currentNode.nodeValue || "").trim();
+                const parent = lw.currentNode.parentElement;
+                if (/^\d+\.\d{2}$/.test(v) && parent) leaves.push(parent);
+              }
+              if (leaves.length < 3) continue;
+              const index = selection === 2 ? 2 : selection === 3 ? 1 : 0;
+              const target = leaves[index] || leaves[0];
+              target.click();
+              return "clicked=" + (target.textContent || "").trim();
+            }
+            return "";
+          };
+          const clickByTeam = (name: string): string => {
+            const want = name.replace(/\s+/g, "");
+            if (want.length < 2) return "";
+            const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let steps = 0;
+            while (w.nextNode() && steps++ < 6000) {
+              const raw = (w.currentNode.nodeValue || "").trim();
+              if (raw.length < 2 || raw.length > 24) continue;
+              const t = raw.replace(/\s+/g, "");
+              if (t !== want && t.indexOf(want) !== 0 && want.indexOf(t) !== 0) continue;
+              let el = w.currentNode.parentElement;
+              if (!el || !(el as HTMLElement).offsetParent || skipBox(el)) continue;
+              let box: Element | null = el;
+              for (let up = 0; up < 10 && box; up++) {
+                if ((box.textContent || "").length > 420) break;
+                const hit = clickOddsIn(box, a.selection);
+                if (hit) return hit + " anchor=" + raw;
+                box = box.parentElement;
+              }
+            }
+            return "";
+          };
+          const clickLabel = (want: string): boolean => {
+            const compact = want.replace(/\s+/g, "");
+            if (compact.length < 2) return false;
+            const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let steps = 0;
+            while (w.nextNode() && steps++ < 5000) {
+              const t = (w.currentNode.nodeValue || "").replace(/\s+/g, "");
+              if (!t) continue;
+              const hit = t === compact || (t.indexOf(compact) >= 0 && t.length <= compact.length + 8);
+              if (!hit) continue;
+              const el = w.currentNode.parentElement as HTMLElement | null;
+              if (!el || !el.offsetParent || skipBox(el)) continue;
+              el.click();
+              return true;
+            }
+            return false;
+          };
+          const clickByMatchId = (): string => {
+            const id = String(a.matchId);
+            const nodes = document.querySelectorAll("div, li, a");
+            const limit = Math.min(nodes.length, 2500);
+            for (let i = 0; i < limit; i++) {
+              const el = nodes[i] as HTMLElement & { __vue__?: { $props?: Record<string, unknown>; $data?: Record<string, unknown> } };
+              let matched = false;
+              const vue = el.__vue__;
+              const bags = vue ? [vue.$props, vue.$data] : [];
+              for (const bag of bags) {
+                if (!bag) continue;
+                const raw = bag.id || bag.matchId || bag.mid || (bag.match as { id?: unknown } | undefined)?.id;
+                if (Number(raw || 0) === a.matchId) matched = true;
+              }
+              if (!matched) {
+                const blob = (el.getAttribute("data-id") || "") + (el.getAttribute("data-mid") || "") + (el.id || "");
+                if (blob.indexOf(id) >= 0) matched = true;
+              }
+              if (!matched) continue;
+              let box: HTMLElement | null = el;
+              for (let up = 0; up < 8 && box; up++) {
+                if ((box.textContent || "").length > 420) break;
+                const hit = clickOddsIn(box, a.selection);
+                if (hit) return hit + " by=id";
+                box = box.parentElement;
+              }
+            }
+            return "";
+          };
+          const clickMarketLabel = (): string => {
+            const label = a.selection === 2 ? "客" : a.selection === 3 ? "和" : "主";
+            const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let market: HTMLElement | null = null;
+            let steps = 0;
+            while (w.nextNode() && steps++ < 5000) {
+              const t = (w.currentNode.nodeValue || "").trim();
+              if (t === "独赢" || t === "全场独赢" || t === "胜平负") {
+                market = w.currentNode.parentElement;
+                break;
+              }
+            }
+            if (!market) return "";
+            let box: HTMLElement | null = market;
+            for (let up = 0; up < 8 && box; up++) {
+              const tx = box.textContent || "";
+              if (tx.indexOf(label) >= 0 && (tx.match(/\d+\.\d{2}/g) || []).length >= 3 && tx.length < 900) {
+                const w2 = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+                while (w2.nextNode()) {
+                  const v = (w2.currentNode.nodeValue || "").replace(/\s+/g, "");
+                  if (v !== label) continue;
+                  let el = w2.currentNode.parentElement as HTMLElement | null;
+                  for (let i = 0; i < 4 && el; i++) {
+                    const inner = el.textContent || "";
+                    if (/\d+\.\d{2}/.test(inner) && inner.length < 28 && el.offsetParent) {
+                      el.click();
+                      return "clicked=" + inner.trim() + " label=" + label;
+                    }
+                    el = el.parentElement;
+                  }
+                }
+                const hit = clickOddsIn(box, a.selection);
+                if (hit) return hit + " market=" + label;
+              }
+              box = box.parentElement;
+            }
+            return "";
+          };
+
+          const openList = async (early: boolean) => {
+            if (a.leagueId > 0) {
+              location.hash =
+                "/?sportId=1&type=" + (early ? "5" : "1") + "&leagueId=" + a.leagueId + "&matchId=" + a.matchId;
+              await sleep(500);
+            }
+            clickLabel(early ? "早盘" : "滚球") || (!early && clickLabel("滚球盘"));
+            await sleep(300);
+            if (league) clickLabel(league);
+            await sleep(400);
+          };
+          const tryClick = (): string => clickByTeam(home) || clickByTeam(away) || clickByMatchId() || clickMarketLabel();
+
+          let hit = "";
+          if (home) hit = clickByTeam(home);
+          if (!hit && budget()) {
+            await openList(bt > Date.now());
+            for (let i = 0; i < 4 && !hit && budget(); i++) {
+              hit = tryClick();
+              if (hit) break;
+              window.scrollBy(0, 640);
+              await sleep(200);
+            }
+          }
+          if (!hit && budget()) {
+            await openList(!(bt > Date.now()));
+            for (let i = 0; i < 3 && !hit && budget(); i++) {
+              hit = tryClick();
+              if (hit) break;
+              window.scrollBy(0, 640);
+              await sleep(200);
+            }
+          }
+          return pack(hit || "miss");
+        }, arg),
+      );
+    } catch (err) {
+      detail = `err ${String(err)}`;
+    } finally {
+      page.setDefaultTimeout(5000);
+    }
+    const home = /(?:^|\t)home=([^\t]*)/.exec(detail)?.[1]?.trim() || "";
+    const away = /(?:^|\t)away=([^\t]*)/.exec(detail)?.[1]?.trim() || "";
+    const league = /(?:^|\t)league=([^\t]*)/.exec(detail)?.[1]?.trim() || "";
+    const bt = Number(/(?:^|\t)bt=(\d+)/.exec(detail)?.[1] || 0);
+    if (home && away && hasCJK(home)) this.jumpTeamNames.set(req.match_id, [home, away]);
+    if (league) this.jumpLeagueNames.set(req.match_id, league);
+    if (bt > 0) this.jumpBeginAt.set(req.match_id, bt);
+    wlog(`pin done match=${req.match_id} ${detail.slice(0, 220)}`);
+    return detail;
   }
 
   /**
@@ -1583,11 +2162,18 @@ export class FBBrowserWorker {
     }
     this.jumpTeamNames.set(wantId, fetched);
     const beginAt = this.jumpBeginAt.get(wantId) || 0;
-    // 开球仍在未来 → 早盘；已开赛 → 滚球（原先要求 >30min 才走早盘，开球前几分钟会误进滚球列表）
     const early = beginAt > 0 && beginAt > Date.now();
+    const pinOnly = Boolean(req.stop_before_submit);
+    if (pinOnly && hasCJK(fetched[0])) {
+      const quick = await this.clickOddsByKeyword(req);
+      if (quick.startsWith("clicked=")) {
+        return `${quick} stopped`;
+      }
+    }
     const leagueFull = this.jumpLeagueNames.get(wantId) || "";
     const leagueShort = (req.league_name || "").trim();
     const leagues = [...new Set([leagueFull, leagueShort].filter((s) => s.length >= 2))];
+    const pause = pinOnly ? 180 : 500;
     if (early) {
       let tab = await this.clickNavTab("早盘");
       if (!tab) {
@@ -1595,18 +2181,25 @@ export class FBBrowserWorker {
         tab = true;
       }
       wlog(`place tab early=${tab} match=${wantId}`);
-      await sleep(700);
+      await sleep(pinOnly ? 200 : 700);
     } else {
       const tab = (await this.clickNavTab("滚球")) || (await this.clickNavTab("滚球盘"));
       wlog(`place tab live=${tab} match=${wantId}`);
-      await sleep(500);
+      await sleep(pause);
     }
     for (const ln of leagues) {
       if (await this.clickLeagueSidebar(ln)) {
         wlog(`place league pre=${ln} match=${wantId}`);
-        await sleep(300);
+        await sleep(pinOnly ? 120 : 300);
         break;
       }
+    }
+    if (pinOnly) {
+      const kw = await this.clickOddsByKeyword(req);
+      if (kw.startsWith("clicked=")) return `${kw} stopped`;
+      const row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);
+      if (row && (await this.clickListRow1X2(row, req))) return "clicked=list-row stopped";
+      // 快路径没点到再走下面一次 in-page 脚本（prewarm 不走后面长 fallback）
     }
   // 标签/联赛已用 Playwright 点过；页内脚本不再全页 TreeWalker 重复导航（此前可卡 100s+）。
     const navDone = true;
@@ -1810,10 +2403,13 @@ export class FBBrowserWorker {
         }
         return odds + " submit=no";
       })(${arg})`,
-      8000,
+      pinOnly ? 5000 : 8000,
     );
-    if (result === "yes" || result.startsWith("clicked=") || result.startsWith("stopped")) {
+    if (result === "yes" || result.startsWith("clicked=") || result.includes("stopped")) {
       return result;
+    }
+    if (pinOnly) {
+      return result.includes("clicked=") ? result : "miss pin odds";
     }
     wlog(`placeOnPage fallback match=${wantId} was=${result}`);
     let row = await this.scrollLeagueListFindMatch(wantId, req.match_name, req.outcome_name);

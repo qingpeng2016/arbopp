@@ -88,6 +88,23 @@ export interface FBOrderStatusResp {
   updated_at_ms: number;
 }
 
+export interface FBTrioPage {
+  selection_type: number;
+  /** YES=主，NO=客，和=平 */
+  label: "YES" | "NO" | "和";
+  side: "主" | "客" | "和";
+  ok: boolean;
+  odds: string;
+  reason?: string;
+}
+
+export interface FBTrioResp {
+  ok: boolean;
+  match_id: number;
+  pages: FBTrioPage[];
+  reason?: string;
+}
+
 export interface FBPrewarmReq {
   match_id: number;
   league_id?: number;

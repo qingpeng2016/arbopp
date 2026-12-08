@@ -65,7 +65,7 @@ func (c *ExecutorClient) GetOrderStatus(ctx context.Context, clientOrderID strin
 
 func (c *ExecutorClient) PrewarmMatch(ctx context.Context, req entity.FBPrewarmReq) error {
 	var out map[string]any
-	return c.doJSON(ctx, http.MethodPost, "/v1/fb/prewarm", req, &out)
+	return c.doJSON(ctx, http.MethodPost, "/v1/fb/arm-trio", req, &out)
 }
 
 func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body any, dst any) error {
