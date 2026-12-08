@@ -90,6 +90,12 @@ export interface FBPrewarmReq {
   match_id: number;
   league_id?: number;
   match_name?: string;
+  outcome_name?: string;
+  league_name?: string;
+  market_id?: number;
+  selection_type?: number;
+  /** 导航到本场后点选 1X2，注单栏留单注项，供下次 place-bet 走 stake-only 快路径 */
+  pin_selection?: boolean;
 }
 
 export interface FBHealthResp {
@@ -100,6 +106,7 @@ export interface FBHealthResp {
   balance_text: string;
   current_url: string;
   active_match_id: number;
+  match_tabs?: number;
   busy: boolean;
   idempotency_size: number;
   recent_sniff_count: number;

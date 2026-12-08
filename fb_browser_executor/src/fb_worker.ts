@@ -76,6 +76,8 @@ export class FBBrowserWorker {
   private lastError = "";
   private updatedAtMs = Date.now();
   private watchdogTimer: NodeJS.Timeout | null = null;
+  private homePage: Page | null = null;
+  private matchTabs = new Map<number, { page: Page; leagueId: number; lastUsedMs: number }>();
 
   private idempotencyMap = new Map<string, FBPlaceBetResp>();
 
@@ -120,6 +122,7 @@ export class FBBrowserWorker {
       balance_text: this.balanceText,
       current_url: this.page?.url() || "",
       active_match_id: this.activeMatchId,
+      match_tabs: this.matchTabs.size,
       busy: this.busy,
       idempotency_size: this.idempotencyMap.size,
       recent_sniff_count: this.sniffer.getRecent(150).length,
@@ -162,14 +165,8 @@ export class FBBrowserWorker {
 
     this.context = await chromium.launchPersistentContext(this.cfg.profileDir, launchOptions);
     this.page = this.context.pages()[0] || (await this.context.newPage());
-
-    if (this.selectors.blockResourcePatterns.length > 0) {
-      for (const pat of this.selectors.blockResourcePatterns) {
-        await this.page.route(pat, (route) => route.abort()).catch(() => {});
-      }
-    }
-
-    this.sniffer.attach(this.page);
+    this.homePage = this.page;
+    await this.bindPageRoutes(this.page);
 
     console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
     await this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -197,20 +194,101 @@ export class FBBrowserWorker {
       await this.context.close().catch(() => {});
       this.context = null;
       this.page = null;
+      this.homePage = null;
+      this.matchTabs.clear();
     }
   }
 
+  private async bindPageRoutes(page: Page): Promise<void> {
+    if (this.selectors.blockResourcePatterns.length > 0) {
+      for (const pat of this.selectors.blockResourcePatterns) {
+        await page.route(pat, (route) => route.abort()).catch(() => {});
+      }
+    }
+    this.sniffer.attach(page);
+  }
+
+  private async ensureMatchTab(matchId: number, leagueId = 0): Promise<Page> {
+    if (!this.context) throw new Error("browser context not initialized");
+    let slot = this.matchTabs.get(matchId);
+    if (slot && !slot.page.isClosed()) {
+      slot.lastUsedMs = Date.now();
+      if (leagueId > 0) slot.leagueId = leagueId;
+      return slot.page;
+    }
+    while (this.matchTabs.size >= this.cfg.maxMatchTabs) {
+      this.evictOldestMatchTab();
+    }
+    const page = await this.context.newPage();
+    await this.bindPageRoutes(page);
+    if (!page.url() || page.url() === "about:blank") {
+      await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+    }
+    slot = { page, leagueId, lastUsedMs: Date.now() };
+    this.matchTabs.set(matchId, slot);
+    return page;
+  }
+
+  private evictOldestMatchTab(): void {
+    let oldestId = 0;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const [id, slot] of this.matchTabs) {
+      if (slot.lastUsedMs < oldestMs) {
+        oldestMs = slot.lastUsedMs;
+        oldestId = id;
+      }
+    }
+    if (!oldestId) return;
+    const slot = this.matchTabs.get(oldestId);
+    this.matchTabs.delete(oldestId);
+    if (slot && !slot.page.isClosed()) {
+      void slot.page.close().catch(() => {});
+    }
+    if (this.activeMatchId === oldestId) {
+      this.activeMatchId = 0;
+    }
+  }
+
+  private async activateMatchTab(matchId: number, leagueId?: number): Promise<void> {
+    const lid = leagueId && leagueId > 0 ? leagueId : this.matchTabs.get(matchId)?.leagueId || 0;
+    const page = await this.ensureMatchTab(matchId, lid);
+    await page.bringToFront();
+    this.page = page;
+    this.activeMatchId = matchId;
+  }
+
   async prewarm(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
-    if (this.busy) return { ok: false, url: this.page?.url() || "", reason: "worker busy" };
-    if (!this.page) return { ok: false, url: "", reason: "page not initialized" };
-    this.busy = true;
+    if (this.busy) {
+      return { ok: false, url: this.page?.url() || "", reason: "worker busy (place-bet in progress)" };
+    }
+    if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
     try {
-      await this.navigateToMatch(req.match_id, req.league_id, req.match_name);
-      return { ok: true, url: this.page.url() };
+      await this.activateMatchTab(req.match_id, req.league_id);
+      await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
+      if (req.pin_selection && req.selection_type && req.selection_type >= 1 && req.selection_type <= 3) {
+        await this.clearBetSlip();
+        const pinReq: FBPlaceBetReq = {
+          client_order_id: `prewarm_${req.match_id}_${req.selection_type}`,
+          match_id: req.match_id,
+          market_id: req.market_id || 0,
+          market_type: 1005,
+          period: 1001,
+          selection_type: req.selection_type,
+          stake: 1,
+          expected_odds: 1.01,
+          min_odds: 0,
+          match_name: req.match_name,
+          outcome_name: req.outcome_name,
+          league_name: req.league_name,
+          league_id: req.league_id,
+          dry_run: true,
+        };
+        await this.clickSelectionOdds(pinReq, null);
+        await this.ensureSingleBetTab();
+      }
+      return { ok: true, url: this.page?.url() || "" };
     } catch (err) {
-      return { ok: false, url: this.page.url(), reason: String(err) };
-    } finally {
-      this.busy = false;
+      return { ok: false, url: this.page?.url() || "", reason: String(err) };
     }
   }
 
@@ -270,7 +348,9 @@ export class FBBrowserWorker {
     const deadlineAt = recvMs + Math.max(4000, req.deadline_ms || this.cfg.defaultDeadlineMs);
 
     try {
-      // Stage 2: Clean-room check (session + clear betslip)
+      await this.activateMatchTab(req.match_id, req.league_id);
+
+      // Stage 2: session + optional stake-only fast path (match tab prewarmed / 注单已定位)
       await this.refreshSessionState();
       if (!this.loggedIn && !req.dry_run) {
         return this.finish(req, timing, {
@@ -283,52 +363,66 @@ export class FBBrowserWorker {
         });
       }
 
-      await this.clearBetSlip();
       await this.dismissBlockingOverlays();
 
-      // Stage 3: Fast navigate to league/match list containing this match
-      const matchRow = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
-      timing.nav_done_ms = Date.now();
-
-      if (Date.now() > deadlineAt) {
-        return await this.failWithScreenshot(req, timing, "REJECTED_PRECHECK", "DEADLINE_EXCEEDED", "timeout after navigation");
-      }
-
-      // Stage 4: Click 1X2 selection odds button & listen for optional CDP quote check
-      const quotePromise = this.sniffer
-        .waitFor("quote", 400)
-        .catch(() => null);
-
-      const clicked = await this.clickSelectionOdds(req, matchRow);
-      if (!clicked) {
-        return await this.failWithScreenshot(
-          req,
-          timing,
-          "REJECTED_PRECHECK",
-          "ODDS_BUTTON_NOT_FOUND",
-          `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type})`,
-        );
-      }
-
-      // Wait for BetSlip panel (.menu-betting-box .straight-bet-item-info) to appear
-      await this.page
-        .locator(".menu-betting-box .straight-bet-item-info")
-        .first()
-        .waitFor({ state: "visible", timeout: 3000 })
-        .catch(() => {});
-
-      await this.ensureSingleBetTab();
-
-      const [quoteRec, betSlipVerify] = await Promise.all([
-        Promise.race([quotePromise, sleep(200).then(() => null)]),
-        this.readBetSlipVerify(),
-      ]);
+      let betSlipVerify = await this.readBetSlipVerify();
+      const slipReady =
+        betSlipVerify &&
+        betSlipVerify.item_count === 1 &&
+        this.betSlipMatchesReq(req, betSlipVerify);
 
       let liveQuote: FBLiveQuoteSnap | undefined;
-      if (quoteRec) {
-        liveQuote = extractFBLiveQuote(quoteRec, req.market_id, req.selection_type) ?? undefined;
+      let quoteRec: SniffRecord | null = null;
+
+      if (slipReady) {
+        timing.nav_done_ms = recvMs;
+        await this.ensureSingleBetTab();
+        betSlipVerify = (await this.readBetSlipVerify()) || betSlipVerify;
+        timing.quote_verified_ms = Date.now();
+      } else {
+        await this.clearBetSlip();
+        await this.dismissBlockingOverlays();
+
+        // Stage 3: navigate only on this match tab (skip if row already on screen)
+        const matchRow = await this.navigateToMatch(req.match_id, req.league_id, req.match_name, req.outcome_name);
+        timing.nav_done_ms = Date.now();
+
+        if (Date.now() > deadlineAt) {
+          return await this.failWithScreenshot(req, timing, "REJECTED_PRECHECK", "DEADLINE_EXCEEDED", "timeout after navigation");
+        }
+
+        // Stage 4: Click 1X2 odds
+        const quotePromise = this.sniffer.waitFor("quote", 400).catch(() => null);
+        const clicked = await this.clickSelectionOdds(req, matchRow);
+        if (!clicked) {
+          return await this.failWithScreenshot(
+            req,
+            timing,
+            "REJECTED_PRECHECK",
+            "ODDS_BUTTON_NOT_FOUND",
+            `could not locate 1X2 odds button (match=${req.match_name || req.match_id}, selection=${req.selection_type})`,
+          );
+        }
+
+        await this.page
+          .locator(".menu-betting-box .straight-bet-item-info")
+          .first()
+          .waitFor({ state: "visible", timeout: 3000 })
+          .catch(() => {});
+
+        await this.ensureSingleBetTab();
+
+        const [qRec, slip] = await Promise.all([
+          Promise.race([quotePromise, sleep(200).then(() => null)]),
+          this.readBetSlipVerify(),
+        ]);
+        quoteRec = qRec;
+        betSlipVerify = slip;
+        if (quoteRec) {
+          liveQuote = extractFBLiveQuote(quoteRec, req.market_id, req.selection_type) ?? undefined;
+        }
+        timing.quote_verified_ms = Date.now();
       }
-      timing.quote_verified_ms = Date.now();
 
       // Hard verification 1: BetSlip DOM readback (guarantees exact match + 独赢 + 主/客/和 + single item!)
       if (!betSlipVerify || betSlipVerify.item_count === 0) {
@@ -810,6 +904,32 @@ export class FBBrowserWorker {
     } catch {
       return null;
     }
+  }
+
+  private betSlipMatchesReq(req: FBPlaceBetReq, betSlipVerify: FBBetSlipVerify): boolean {
+    if (betSlipVerify.item_count !== 1) return false;
+    const [homeTeam, awayTeam] = this.resolveTeamPair(req.match_id, req.match_name);
+    const [enHome, enAway] = splitMatchTeams(req.match_name);
+    const matchOk =
+      !betSlipVerify.match_text ||
+      (homeTeam && betSlipVerify.match_text.includes(homeTeam)) ||
+      (awayTeam && betSlipVerify.match_text.includes(awayTeam)) ||
+      (enHome && betSlipVerify.match_text.includes(enHome)) ||
+      (enAway && betSlipVerify.match_text.includes(enAway));
+    if (homeTeam && betSlipVerify.match_text && !matchOk) return false;
+
+    if (req.league_name && betSlipVerify.league_text) {
+      const wantLeague = req.league_name.trim();
+      const gotLeague = betSlipVerify.league_text.trim();
+      const virtualRe = /EAFC|FIFA|电竞|虚拟|VS-FB|eSoccer/i;
+      if (virtualRe.test(gotLeague) && !virtualRe.test(wantLeague)) return false;
+    }
+
+    const wantOptKeywords = expectedOptionKeywords(req.selection_type);
+    if (wantOptKeywords.length > 0 && betSlipVerify.option_text) {
+      if (!wantOptKeywords.some((kw) => betSlipVerify.option_text.includes(kw))) return false;
+    }
+    return true;
   }
 
   private async readBetSlipVerify(): Promise<FBBetSlipVerify | null> {

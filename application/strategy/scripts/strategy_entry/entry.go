@@ -74,6 +74,8 @@ type Entry struct {
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
 	fireLatOnextwo   *DetectLatency
+	fbPrewarmMu      sync.Mutex
+	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
 }
 
 type running struct {

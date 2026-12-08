@@ -166,6 +166,9 @@ func (w *watch) applyFBUpdates(updates []fbQuoteUpdate, observed time.Time) {
 	})
 	w.fbHTTP.Store(&fbHTTPStatus{updatedAt: time.Now(), available: available})
 	w.dispatchFBQuotes(updates, observed)
+	if available > 0 && w.entry != nil {
+		w.entry.maybePrewarmFBWatch(w)
+	}
 }
 
 func fbDetailUpdates(selections []fbWatchSelection, detail httpentity.FBMatch) []fbQuoteUpdate {

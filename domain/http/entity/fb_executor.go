@@ -80,9 +80,14 @@ type FBOrderStatusResp struct {
 }
 
 type FBPrewarmReq struct {
-	MatchID   int64  `json:"match_id"`
-	LeagueID  int64  `json:"league_id,omitempty"`
-	MatchName string `json:"match_name,omitempty"`
+	MatchID       int64  `json:"match_id"`
+	LeagueID      int64  `json:"league_id,omitempty"`
+	MatchName     string `json:"match_name,omitempty"`
+	OutcomeName   string `json:"outcome_name,omitempty"`
+	LeagueName    string `json:"league_name,omitempty"`
+	MarketID      int64  `json:"market_id,omitempty"`
+	SelectionType int    `json:"selection_type,omitempty"`
+	PinSelection  bool   `json:"pin_selection,omitempty"`
 }
 
 type FBExecutorHealthResp struct {

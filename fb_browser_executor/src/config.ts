@@ -49,6 +49,7 @@ export interface AppConfig {
   selectorsPath: string;
   defaultDeadlineMs: number;
   watchdogIntervalMs: number;
+  maxMatchTabs: number;
 }
 
 function parseBool(v: string | undefined, fallback: boolean): boolean {
@@ -73,6 +74,7 @@ export function loadAppConfig(): AppConfig {
     selectorsPath: path.resolve(ROOT_DIR, process.env.FB_SELECTORS_PATH?.trim() || "config/selectors.json"),
     defaultDeadlineMs: Number(process.env.FB_DEFAULT_DEADLINE_MS || "6000"),
     watchdogIntervalMs: Number(process.env.FB_WATCHDOG_INTERVAL_MS || "45000"),
+    maxMatchTabs: Math.max(2, Number(process.env.FB_MAX_MATCH_TABS || "6")),
   };
 }
 
