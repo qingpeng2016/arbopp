@@ -49,7 +49,18 @@ func (c *ExecutorClient) Health(ctx context.Context) (entity.FBExecutorHealthRes
 
 func (c *ExecutorClient) PlaceBet(ctx context.Context, req entity.FBPlaceBetReq) (entity.FBPlaceBetResp, error) {
 	var out entity.FBPlaceBetResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/place-bet", req, &out)
+	// 浏览器可能正在校准，点单要排队。等真实回执，避免页面已成交、订单却因 15s 超时写成失败。
+	timeout := 45 * time.Second
+	if d, ok := ctx.Deadline(); ok {
+		if u := time.Until(d); u > 0 && u < timeout {
+			timeout = u
+		}
+	}
+	hc := &http.Client{Timeout: timeout, Transport: c.http.Transport}
+	if hc.Transport == nil {
+		hc.Transport = http.DefaultTransport
+	}
+	err := c.doJSONWithClient(ctx, hc, http.MethodPost, "/v1/fb/place-bet", req, &out)
 	return out, err
 }
 

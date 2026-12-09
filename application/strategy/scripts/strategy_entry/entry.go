@@ -17,6 +17,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/persist"
 	entrystat "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/stat"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -63,30 +64,31 @@ type Entry struct {
 	// warnKalshiKey 没有 Kalshi 签名账户时只打一次日志。
 	warnKalshiKey atomic.Bool
 	// orderCount 本进程 Fire 占坑次数（与 max_order_count 共用）。
-	orderCount       atomic.Int64
-	fireCooldownMu   sync.Mutex
-	fireCooldown     map[string]time.Time // map_key → 冷却截止
-	mapKeyPinsMu     sync.Mutex
-	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
-	globalFireMu     sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
-	fireIntervalMu   sync.Mutex
-	lastFireAt       time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
-	detectLatYesno   *DetectLatency
-	detectLatOnextwo *DetectLatency
-	fireLatYesno     *DetectLatency
-	fireLatOnextwo   *DetectLatency
-	fbPrewarmMu      sync.Mutex
-	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
-	fbCalibMu        sync.Mutex
-	fbCalibAt        time.Time // last successful「我的关注」独赢位校准
-	fbCalibRunning   bool
-	fbCalibNotifyAt    time.Time
-	fbCalibOKNotifyAt  time.Time
-	fbCacheMu        sync.RWMutex
+	orderCount        atomic.Int64
+	fireCooldownMu    sync.Mutex
+	fireCooldown      map[string]time.Time // map_key → 冷却截止
+	mapKeyPinsMu      sync.Mutex
+	mapKeyPins        map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
+	globalFireMu      sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
+	fireIntervalMu    sync.Mutex
+	lastFireAt        time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
+	detectLatYesno    *DetectLatency
+	detectLatOnextwo  *DetectLatency
+	fireLatYesno      *DetectLatency
+	fireLatOnextwo    *DetectLatency
+	fbPrewarmMu       sync.Mutex
+	fbPrewarmAt       map[int64]time.Time // match_id → last prewarm
+	fbCalibMu         sync.Mutex
+	fbCalibAt         time.Time // last successful「我的关注」独赢位校准
+	fbCalibRunning    bool
+	fbCalibNotifyAt   time.Time
+	fbCalibOKNotifyAt time.Time
+	fbCacheMu         sync.RWMutex
 	fbFavoriteByMatch map[int64]httpentity.FBFavoriteCalibMatch
-	fbLockByKey      map[string]fbLockSnapshot
-	fbSkipNotifyMu   sync.Mutex
-	fbSkipNotifyAt   map[string]time.Time
+	fbLockByKey       map[string]fbLockSnapshot
+	fbSkipNotifyMu    sync.Mutex
+	fbSkipNotifyAt    map[string]time.Time
+	endedMapKeys      map[string]struct{} // FB ms=0，已结束，不再纳入策略
 }
 
 type running struct {
@@ -141,6 +143,7 @@ func NewEntry(
 		fb:                 fb,
 		fbExecutor:         fbExecutor,
 		watches:            map[string]*running{},
+		endedMapKeys:       map[string]struct{}{},
 		detectLatYesno:     NewDetectLatency(),
 		detectLatOnextwo:   NewDetectLatency(),
 		fireLatYesno:       NewDetectLatency(),
@@ -681,6 +684,9 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 	}
 	e.refreshPredictWallet(ctx, wallet, params.SimOrdersEnabled || httpFeed)
 	e.mu.Lock()
+	for k := range e.endedMapKeys {
+		delete(want, k)
+	}
 	e.httpFeed.Store(httpFeed)
 	removed := 0
 	for k, rw := range e.watches {
@@ -728,6 +734,12 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	}
 	platforms := WSHeartbeatPlatforms()
 	shouldGroups, matched, loadErr := e.loadGroups(ctx)
+	beforeEnded := len(shouldGroups)
+	shouldGroups = e.omitEndedGroups(shouldGroups)
+	matched -= beforeEnded - len(shouldGroups)
+	if matched < 0 {
+		matched = 0
+	}
 	shouldN := len(shouldGroups)
 	shouldWS := expectedWSCounts(e, shouldGroups)
 	shouldMirror := expectedMirrorRelayCounts(e, shouldGroups)
@@ -939,6 +951,91 @@ func (e *Entry) stopWatches() {
 	}
 }
 
+// fbStatusEnded FB 赛事状态 0 表示已结束。未开赛和进行中继续做策略。
+func fbStatusEnded(status *int) bool {
+	return status != nil && *status == 0
+}
+
+func (e *Entry) omitEndedGroups(groups []group) []group {
+	if e == nil || len(groups) == 0 {
+		return groups
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.endedMapKeys) == 0 {
+		return groups
+	}
+	out := make([]group, 0, len(groups))
+	for _, g := range groups {
+		if _, ended := e.endedMapKeys[g.MapKey]; ended {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+func (e *Entry) dropEndedFBMatch(mapKey string, matchID int64) {
+	if e == nil || strings.TrimSpace(mapKey) == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.endedMapKeys == nil {
+		e.endedMapKeys = map[string]struct{}{}
+	}
+	_, already := e.endedMapKeys[mapKey]
+	e.endedMapKeys[mapKey] = struct{}{}
+	rw := e.watches[mapKey]
+	if rw != nil {
+		delete(e.watches, mapKey)
+	}
+	e.mu.Unlock()
+	if rw != nil && rw.cancel != nil {
+		rw.cancel()
+	}
+	if already {
+		return
+	}
+	logger.InfoZ(context.Background(), "strategy_entry-fb-match-ended",
+		zap.String("map_key", mapKey),
+		zap.Int64("match_id", matchID))
+}
+
+func (e *Entry) fbDetailEnded(ctx context.Context, session httpentity.FBSession, w *watch) bool {
+	if e == nil || e.fb == nil || w == nil || len(w.fbSelections) == 0 {
+		return false
+	}
+	matchID := w.fbSelections[0].selection.MatchID
+	if matchID <= 0 {
+		return false
+	}
+	detail, err := e.fb.GetMatchDetail(ctx, session, matchID)
+	if err != nil {
+		return false
+	}
+	if detail.ID != 0 && detail.ID != matchID {
+		return false
+	}
+	if !fbStatusEnded(detail.MatchStatus) {
+		return false
+	}
+	e.dropEndedFBMatch(w.MapKey, matchID)
+	return true
+}
+
+func (e *Entry) fbWatchEnded(ctx context.Context, w *watch) bool {
+	if e == nil || e.fb == nil || w == nil || len(w.fbSelections) == 0 {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	session, err := e.fb.GetSession(cctx)
+	if err != nil {
+		return false
+	}
+	return e.fbDetailEnded(cctx, session, w)
+}
+
 // runWatch 盯一组 map_key，直到这组被换掉或进程停。
 func (e *Entry) runWatch(ctx context.Context, rw *running, g group) {
 	defer close(rw.done)
@@ -957,6 +1054,9 @@ func (e *Entry) runWatch(ctx context.Context, rw *running, g group) {
 		rw.ws = w
 	}
 	e.mu.Unlock()
+	if e.fbWatchEnded(ctx, w) {
+		return
+	}
 
 	w.run()
 

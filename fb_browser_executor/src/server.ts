@@ -193,40 +193,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/v1/fb/place-bet") {
       const body = await readJsonBody<FBPlaceBetReq>(req);
-      // 触发只走快路径，未完成应在数秒内返回。
-      const reqDeadline = Number(body.deadline_ms || 5000);
-      const capMs = Math.min(15000, Math.max(4000, reqDeadline + 2500));
-      let finished = false;
-      const out = await Promise.race([
-        worker.placeBet(body).then((resp) => {
-          finished = true;
-          return resp;
-        }),
-        new Promise((resolve) => {
-          setTimeout(() => {
-            if (finished) return;
-            console.warn(`[fb-server] place-bet cap ${capMs}ms client=${body.client_order_id}`);
-            resolve({
-              client_order_id: body.client_order_id || "",
-              status: "REJECTED_PRECHECK",
-              platform_order_id: "",
-              accepted_odds: 0,
-              accepted_stake: 0,
-              reject_code: "DEADLINE_EXCEEDED",
-              reject_reason: "server cap: worker did not finish place-bet",
-              potential_payout: 0,
-              timing: {
-                recv_ms: Date.now(),
-                nav_done_ms: 0,
-                quote_verified_ms: 0,
-                submit_click_ms: 0,
-                exchange_ms: 0,
-                known_ms: Date.now(),
-              },
-            });
-          }, capMs);
-        }),
-      ]);
+      // 等浏览器点完再回。提前回失败时，页面仍可能投注成功，订单却被写成 ERROR。
+      const out = await worker.placeBet(body);
       sendJson(res, 200, out);
       return;
     }

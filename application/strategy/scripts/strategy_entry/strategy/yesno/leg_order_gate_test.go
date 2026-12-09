@@ -7,7 +7,7 @@ import (
 )
 
 func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
-	px := 0.25 // odds 4 → stake = floor(qty/4)
+	px := 0.25 // odds 4，10 份需要本金 2.5，不能 floor 成 2
 	fb := ExecSide{
 		Platform: appcommon.PlatformFB,
 		Side:     Side{YesPx: px},
@@ -16,8 +16,8 @@ func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
 	if !r.OK {
 		t.Fatalf("qty=10 without book smin should pass, %+v", r)
 	}
-	if st, _ := r.Snapshot["stake"].(float64); st != 2 {
-		t.Fatalf("stake=%v want 2", r.Snapshot["stake"])
+	if st, _ := r.Snapshot["stake"].(float64); st != 2.5 {
+		t.Fatalf("stake=%v want 2.5", r.Snapshot["stake"])
 	}
 }
 

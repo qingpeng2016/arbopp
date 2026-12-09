@@ -6,6 +6,7 @@ import (
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 )
 
 // polyMinBuyNotionalUSDC 与 maker_arb 签名层一致：Poly 限价买单 makerAmount 须 ≥ $1。
@@ -88,7 +89,7 @@ func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px float64, base map[str
 	}
 	base["min_stake"] = minStake
 
-	stake := math.Floor(netQty / odds)
+	stake := broker.FBStakeForShares(netQty, odds)
 	base["stake"] = stake
 	if stake <= 0 {
 		return failLegGate("fb_stake_zero", base)

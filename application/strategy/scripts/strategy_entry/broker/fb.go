@@ -8,10 +8,10 @@ import (
 	"math"
 	"strings"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 // FBOutcomeConfig is the market_outcome.config JSON for FB legs.
@@ -72,14 +72,19 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 	if err != nil {
 		return out, err
 	}
-	expectedOdds, _ := fbCfg.DecimalOdds.Float64()
-	if !(expectedOdds > 1) && impliedProbPx > 0 && impliedProbPx < 1 {
+	// 最低赔率和本金跟这次要买的价格走。config 里的 decimal_odds 是开跑时的快照，
+	// 盘口掉下去之后仍拿它做 98% 底线，注单点开就拒，金额永远填不进去。
+	expectedOdds := 0.0
+	if impliedProbPx > 0 && impliedProbPx < 1 {
 		expectedOdds = 1 / impliedProbPx
+	}
+	if !(expectedOdds > 1) {
+		expectedOdds, _ = fbCfg.DecimalOdds.Float64()
 	}
 	if !(expectedOdds > 1) {
 		return out, errors.New("fb expected decimal odds unknown")
 	}
-	stake := math.Floor(netQty / expectedOdds)
+	stake := FBStakeForShares(netQty, expectedOdds)
 	if stake <= 0 {
 		return out, fmt.Errorf("fb stake from netQty=%.4f / odds=%.4f is zero", netQty, expectedOdds)
 	}
@@ -165,4 +170,16 @@ func derefStr(p *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*p)
+}
+
+// FBStakeForShares 用两位小数本金买够 netQty 份额。赔率 3.09、份额 6 时本金是 1.95，不是 floor 出来的 1。
+func FBStakeForShares(shares, odds float64) float64 {
+	if !(shares > 0) || !(odds > 1) {
+		return 0
+	}
+	cents := math.Ceil(shares/odds*100 - 1e-9)
+	if cents <= 0 {
+		return 0
+	}
+	return cents / 100
 }

@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -55,7 +56,6 @@ func (s *stubFBExecutor) MarketLocked(context.Context, httpentity.FBMarketLockRe
 	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
 }
 
-
 func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
@@ -88,6 +88,32 @@ func TestSendFBDryRunMapsFill(t *testing.T) {
 	}
 	if res.Fill != 8 || !stub.last.DryRun || stub.last.Stake != 2 || stub.last.MapKey != "mk" {
 		t.Fatalf("fill=%v req=%+v", res.Fill, stub.last)
+	}
+}
+
+func TestSendFBIntegerStakeUsesActualPayout(t *testing.T) {
+	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"2.47"}`
+	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
+	stub := &stubFBExecutor{}
+	res, err := SendFB(context.Background(), stub, oc, true, 6, 1/2.47, FBSendOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stub.last.Stake != 2.43 || math.Abs(res.Fill-6) > 1e-6 || res.OrderedQty != 0 {
+		t.Fatalf("stake=%v fill=%v ordered=%v", stub.last.Stake, res.Fill, res.OrderedQty)
+	}
+}
+
+func TestSendFBMinOddsFollowsLivePriceNotStaleConfig(t *testing.T) {
+	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"2.63"}`
+	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
+	stub := &stubFBExecutor{}
+	_, err := SendFB(context.Background(), stub, oc, true, 6, 1/2.47, FBSendOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stub.last.MinOdds != 2.42 || stub.last.Stake != 2.43 {
+		t.Fatalf("min_odds=%v stake=%v expected_odds=%v", stub.last.MinOdds, stub.last.Stake, stub.last.ExpectedOdds)
 	}
 }
 

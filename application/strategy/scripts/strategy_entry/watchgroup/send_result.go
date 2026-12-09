@@ -9,7 +9,9 @@ type LegTiming struct {
 
 // SendResult 单腿发单回报（fill 已折成策略净兑付口径）。
 type SendResult struct {
-	Fill            float64
+	Fill float64
+	// OrderedQty 本腿实际下出的份额。FB 本金取整后小于策略 qty 时用它判成交，避免整注吃满仍被记成 PARTIAL。0 表示沿用策略 qty。
+	OrderedQty      float64
 	PlatformOrderID string // Poly orderID / Predict orderHash / SX orderId
 	ClientOrderID   string
 	Fee             float64 // 结算币手续费；下单瞬间常为 0，由 sync_order_fills 回补

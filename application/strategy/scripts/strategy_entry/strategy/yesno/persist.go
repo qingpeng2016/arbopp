@@ -311,6 +311,9 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	if buyYes {
 		side = "YES"
 	}
+	if send.OrderedQty > 0 {
+		qty = send.OrderedQty
+	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
 	tp, ta, tq := OrderTradeFill(px, fill)
 	return &persistententity.ArbBinaryOrder{

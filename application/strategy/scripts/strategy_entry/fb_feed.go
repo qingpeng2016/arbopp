@@ -114,6 +114,9 @@ func (e *Entry) refreshFBQuotes(ctx context.Context, watches []*watch, selection
 		return err
 	}
 	for _, w := range watches {
+		if e.fbDetailEnded(ctx, session, w) {
+			continue
+		}
 		w.applyFBUpdates(fbUpdates(w.fbSelections, rows), observed)
 	}
 	return nil
@@ -130,6 +133,10 @@ func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSessi
 			matchID := w.fbSelections[0].selection.MatchID
 			observed := time.Now()
 			detail, err := e.fb.GetMatchDetail(ctx, session, matchID)
+			if err == nil && detail.ID == matchID && fbStatusEnded(detail.MatchStatus) {
+				e.dropEndedFBMatch(w.MapKey, matchID)
+				return
+			}
 			if err == nil && (detail.ID != matchID || detail.Groups == nil) {
 				err = errors.New("FB 赛事详情响应不完整或赛事 ID 不符")
 			}
