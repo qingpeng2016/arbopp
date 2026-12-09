@@ -3,6 +3,7 @@ package boot
 import (
 	"time"
 
+	fbapp "github.com/gph-tech/fgmm-strategy-bitfinex/application/fb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/backtest"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
@@ -44,6 +45,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(func() *conf.Config {
 		return cfg
 	})
+	_ = c.Provide(fbapp.NewUpcomingService)
 	_ = c.Provide(rest.NewRouter)
 
 	_ = c.Provide(taskalert.NewTaskAlert)

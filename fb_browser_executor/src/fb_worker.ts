@@ -1145,9 +1145,13 @@ export class FBBrowserWorker {
       return { ...base, reason: meta.reason || "match names not found" };
     }
     const sportId = meta.sportId > 0 ? meta.sportId : 1;
+    // 盘前/早盘优先：联赛 deep link（selectors type=1）→ 早盘列表滚动 → 滚球列表 → 再联赛
     let starred = false;
     if (meta.leagueId > 0) {
       starred = await this.tryClickFollowStarOnLeagueList(matchId, meta.leagueId, meta.home, meta.away);
+    }
+    if (!starred) {
+      starred = await this.tryClickFollowStarOnEarlyList(matchId, meta.home, meta.away);
     }
     if (!starred) {
       starred = await this.tryClickFollowStarOnLiveList(matchId, meta.home, meta.away);
@@ -1337,6 +1341,21 @@ export class FBBrowserWorker {
       }
       return { already: false, updated: false, reason: raw.slice(0, 120) };
     }
+  }
+
+  /** 盘前：在「早盘」Tab 下滚动列表点收藏星。 */
+  private async tryClickFollowStarOnEarlyList(matchId: number, home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    const tabOk =
+      (await this.clickNavTab("早盘")) || (await this.clickEarlyMarketTab().then(() => true).catch(() => false));
+    if (!tabOk) {
+      await this.setLocationHash("#/?sportId=0&type=1").catch(() => {});
+    }
+    await sleep(600);
+    const row = await this.scrollLeagueListFindMatch(matchId, `${home} vs ${away}`);
+    if (row && (await this.clickFollowStarOnRow(row))) return true;
+    if (await this.clickFollowStarInList(home, away)) return true;
+    return false;
   }
 
   private async tryClickFollowStarOnLiveList(matchId: number, home: string, away: string): Promise<boolean> {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	fbapp "github.com/gph-tech/fgmm-strategy-bitfinex/application/fb"
 	ginMiddleware "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/gin/middleware"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	conf2 "github.com/gph-tech/fgmm-strategy-bitfinex/conf"
@@ -18,12 +19,17 @@ import (
 
 // Router 路由（prediction handler 依赖的 core-service 包缺失，暂不挂业务路由）
 type Router struct {
-	httpServer *http.Server
-	setting    *conf2.Config
+	httpServer  *http.Server
+	setting     *conf2.Config
+	fbUpcoming  fbUpcomingLister
 }
 
-func NewRouter(setting *conf2.Config) *Router {
-	return &Router{setting: setting}
+type fbUpcomingLister interface {
+	List(ctx context.Context, hours float64) (fbapp.UpcomingResult, error)
+}
+
+func NewRouter(setting *conf2.Config, fbUpcoming *fbapp.UpcomingService) *Router {
+	return &Router{setting: setting, fbUpcoming: fbUpcoming}
 }
 
 func (r *Router) setupRouters() *gin.Engine {
@@ -33,6 +39,7 @@ func (r *Router) setupRouters() *gin.Engine {
 	engine.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
+	r.registerFBUpcoming(engine)
 	return engine
 }
 
