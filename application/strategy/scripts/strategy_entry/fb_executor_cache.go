@@ -104,6 +104,7 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 			e.fbCalibMu.Lock()
 			e.fbCalibAt = time.Now()
 			e.fbCalibMu.Unlock()
+			e.notifyFBCalibrateSuccess(parent, out)
 			return
 		}
 		e.notifyFBCalibrateFailed(parent, err, out)

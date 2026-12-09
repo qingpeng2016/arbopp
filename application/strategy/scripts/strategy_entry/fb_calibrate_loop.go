@@ -105,5 +105,88 @@ func (e *Entry) notifyFBCalibrateFailed(ctx context.Context, err error, out http
 		}
 		fields = append(fields, notification.FieldPair{Key: "matches", Value: strings.Join(brief, "; ")})
 	}
-	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "差异报价 FB收藏校准", fields)
+	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "差异报价 FB收藏校准失败", fields)
+}
+
+func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBCalibrateFavoritesResp) {
+	if e == nil {
+		return
+	}
+	interval := time.Duration(e.Params().FBCalibrateIntervalSec * float64(time.Second))
+	minGap := interval
+	if minGap < 30*time.Second {
+		minGap = 30 * time.Second
+	}
+	e.fbCalibMu.Lock()
+	if !e.fbCalibOKNotifyAt.IsZero() && time.Since(e.fbCalibOKNotifyAt) < minGap {
+		e.fbCalibMu.Unlock()
+		return
+	}
+	e.fbCalibOKNotifyAt = time.Now()
+	e.fbCalibMu.Unlock()
+
+	var onScreen []httpentity.FBFavoriteCalibMatch
+	for _, m := range out.Matches {
+		if m.OnScreen {
+			onScreen = append(onScreen, m)
+		}
+	}
+	fields := []notification.FieldPair{
+		{Key: "cached_count", Value: strconv.Itoa(out.CachedCount)},
+		{Key: "on_screen", Value: strconv.Itoa(len(onScreen))},
+		{Key: "interval_sec", Value: strconv.FormatFloat(e.Params().FBCalibrateIntervalSec, 'f', 0, 64)},
+	}
+	var lines []string
+	for _, m := range onScreen {
+		lines = append(lines, formatFBCalibMatchPositions(m))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "(无 on_screen 场次)")
+	}
+	const maxLines = 18
+	if len(lines) > maxLines {
+		extra := len(lines) - maxLines
+		lines = lines[:maxLines]
+		lines = append(lines, fmt.Sprintf("…另有 %d 场省略", extra))
+	}
+	for i, line := range lines {
+		fields = append(fields, notification.FieldPair{
+			Key:   fmt.Sprintf("pos_%02d", i+1),
+			Value: line,
+		})
+	}
+	notification.SendErrorLog(ctx, "strategy_entry-fb-calibrate-ok",
+		zap.Int("cached_count", out.CachedCount),
+		zap.Int("on_screen", len(onScreen)),
+	)
+	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "差异报价 FB内存坐标已更新", fields)
+}
+
+func formatFBCalibMatchPositions(m httpentity.FBFavoriteCalibMatch) string {
+	var legs []string
+	for _, s := range m.Slots {
+		if s.SelectionType < 1 || s.SelectionType > 3 {
+			continue
+		}
+		side := "主"
+		if s.SelectionType == 2 {
+			side = "客"
+		} else if s.SelectionType == 3 {
+			side = "和"
+		}
+		switch s.Kind {
+		case "lock":
+			legs = append(legs, side+"=封")
+		case "miss":
+			legs = append(legs, side+"=miss")
+		default:
+			odds := strings.TrimSpace(s.Odds)
+			if odds == "" {
+				odds = "-"
+			}
+			legs = append(legs, fmt.Sprintf("%s(%s)@%d,%d", side, odds, s.ClickX, s.ClickY))
+		}
+	}
+	scroll := m.ListScrollTop
+	return fmt.Sprintf("%d %s vs %s scroll=%d | %s", m.MatchID, m.Home, m.Away, scroll, strings.Join(legs, " "))
 }

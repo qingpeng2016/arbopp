@@ -80,7 +80,8 @@ type Entry struct {
 	fbCalibMu        sync.Mutex
 	fbCalibAt        time.Time // last successful「我的关注」独赢位校准
 	fbCalibRunning   bool
-	fbCalibNotifyAt  time.Time
+	fbCalibNotifyAt    time.Time
+	fbCalibOKNotifyAt  time.Time
 	fbCacheMu        sync.RWMutex
 	fbFavoriteByMatch map[int64]httpentity.FBFavoriteCalibMatch
 	fbLockByKey      map[string]fbLockSnapshot
