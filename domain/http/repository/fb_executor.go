@@ -14,4 +14,5 @@ type FBExecutorRepo interface {
 	PrewarmMatch(ctx context.Context, req entity.FBPrewarmReq) error
 	CalibrateFavorites(ctx context.Context) (entity.FBCalibrateFavoritesResp, error)
 	MarketLocked(ctx context.Context, req entity.FBMarketLockReq) (entity.FBMarketLockResp, error)
+	FavoriteMatches(ctx context.Context, req entity.FBFavoriteMatchesReq) (entity.FBFavoriteMatchesResp, error)
 }

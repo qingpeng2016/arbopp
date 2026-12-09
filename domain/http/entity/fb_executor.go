@@ -142,6 +142,38 @@ type FBCalibrateFavoritesResp struct {
 	Reason      string                 `json:"reason,omitempty"`
 }
 
+type FBFavoriteMatchesReq struct {
+	MatchIDs []int64 `json:"match_ids,omitempty"`
+	Hours    float64 `json:"hours,omitempty"`
+	Verify   bool    `json:"verify,omitempty"`
+}
+
+type FBFavoriteMatchResult struct {
+	MatchID          int64  `json:"match_id"`
+	Home             string `json:"home,omitempty"`
+	Away             string `json:"away,omitempty"`
+	League           string `json:"league,omitempty"`
+	SportID          int    `json:"sport_id,omitempty"`
+	LeagueID         int64  `json:"league_id,omitempty"`
+	OK               bool   `json:"ok"`
+	AlreadyInStorage bool   `json:"already_in_storage,omitempty"`
+	StorageUpdated   bool   `json:"storage_updated,omitempty"`
+	StoreUpdated     bool   `json:"store_updated,omitempty"`
+	StarredOnList    bool   `json:"starred_on_list,omitempty"`
+	OnFavoritesPage  bool   `json:"on_favorites_page,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+}
+
+type FBFavoriteMatchesResp struct {
+	OK                      bool                    `json:"ok"`
+	Results                 []FBFavoriteMatchResult `json:"results"`
+	VerifiedOnFavoritesPage bool                    `json:"verified_on_favorites_page"`
+	FavoritesPageCount      int                     `json:"favorites_page_count"`
+	Reason                  string                  `json:"reason,omitempty"`
+	DBMatchCount            int                     `json:"db_match_count,omitempty"`
+	ResolvedMatchIDs        []int64                 `json:"resolved_match_ids,omitempty"`
+}
+
 type FBExecutorHealthResp struct {
 	OK               bool   `json:"ok"`
 	State            string `json:"state"`

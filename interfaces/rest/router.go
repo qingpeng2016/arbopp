@@ -22,14 +22,15 @@ type Router struct {
 	httpServer  *http.Server
 	setting     *conf2.Config
 	fbUpcoming  fbUpcomingLister
+	fbFavorite  *fbapp.FavoriteService
 }
 
 type fbUpcomingLister interface {
 	List(ctx context.Context, hours float64) (fbapp.UpcomingResult, error)
 }
 
-func NewRouter(setting *conf2.Config, fbUpcoming *fbapp.UpcomingService) *Router {
-	return &Router{setting: setting, fbUpcoming: fbUpcoming}
+func NewRouter(setting *conf2.Config, fbUpcoming *fbapp.UpcomingService, fbFavorite *fbapp.FavoriteService) *Router {
+	return &Router{setting: setting, fbUpcoming: fbUpcoming, fbFavorite: fbFavorite}
 }
 
 func (r *Router) setupRouters() *gin.Engine {
@@ -40,6 +41,7 @@ func (r *Router) setupRouters() *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 	r.registerFBUpcoming(engine)
+	r.registerFBFavorite(engine)
 	return engine
 }
 

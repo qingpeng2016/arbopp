@@ -47,6 +47,10 @@ func (s *stubFBExecutor) MarketLocked(context.Context, httpentity.FBMarketLockRe
 	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
 }
 
+func (s *stubFBExecutor) FavoriteMatches(context.Context, httpentity.FBFavoriteMatchesReq) (httpentity.FBFavoriteMatchesResp, error) {
+	return httpentity.FBFavoriteMatchesResp{OK: true}, nil
+}
+
 func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}

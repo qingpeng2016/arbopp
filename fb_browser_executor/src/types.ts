@@ -135,7 +135,9 @@ export interface FBCalibrateFavoritesResp {
 }
 
 export interface FBFavoriteMatchesReq {
-  match_ids: number[];
+  match_ids?: number[];
+  /** 从 arbopp DB（8886 upcoming-match-ids）解析 FB match_id，与 match_ids 二选一 */
+  hours?: number;
   /** 收藏后打开「我的关注」逐场校验行是否在屏上 */
   verify?: boolean;
 }

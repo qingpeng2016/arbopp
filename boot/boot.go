@@ -46,6 +46,7 @@ func BuildContainer() *dig.Container {
 		return cfg
 	})
 	_ = c.Provide(fbapp.NewUpcomingService)
+	_ = c.Provide(NewFavoriteService)
 	_ = c.Provide(rest.NewRouter)
 
 	_ = c.Provide(taskalert.NewTaskAlert)

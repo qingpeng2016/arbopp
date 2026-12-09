@@ -1043,9 +1043,18 @@ export class FBBrowserWorker {
     if (!(await this.ensureHomeSession())) {
       return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "NEED_AUTH" };
     }
-    const ids = [...new Set((req.match_ids || []).map((n) => Number(n)).filter((n) => n > 0))];
+    let ids = [...new Set((req.match_ids || []).map((n) => Number(n)).filter((n) => n > 0))];
+    if (!ids.length && req.hours && Number(req.hours) > 0) {
+      ids = await this.resolveMatchIDsFromDBHours(Number(req.hours));
+    }
     if (!ids.length) {
-      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "match_ids required" };
+      return {
+        ok: false,
+        results: [],
+        verified_on_favorites_page: false,
+        favorites_page_count: 0,
+        reason: "match_ids or hours required (hours needs ARBOPP_HTTP_BASE + auth)",
+      };
     }
     const verify = req.verify !== false;
     this.busy = true;
@@ -1231,6 +1240,32 @@ export class FBBrowserWorker {
       });
     })`);
     await sleep(400);
+  }
+
+  private async resolveMatchIDsFromDBHours(hours: number): Promise<number[]> {
+    const base = String(process.env.ARBOPP_HTTP_BASE || "http://127.0.0.1:8886").replace(/\/$/, "");
+    const auth = String(process.env.ARBOPP_AUTH_KEY || "qlfz6P3gNgFEclOFBvV0bpGTs9ffMZia");
+    const url = `${base}/v1/fb/upcoming-match-ids?hours=${encodeURIComponent(String(hours))}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 120_000);
+    try {
+      const resp = await fetch(url, { headers: { auth_key: auth }, signal: ctrl.signal });
+      const text = await resp.text();
+      let json: { ok?: boolean; match_ids?: number[]; reason?: string; count?: number } = {};
+      try {
+        json = JSON.parse(text) as typeof json;
+      } catch {
+        throw new Error(`db match ids invalid json: ${text.slice(0, 120)}`);
+      }
+      if (!resp.ok || !json.ok) {
+        throw new Error(json.reason || `db match ids HTTP ${resp.status}`);
+      }
+      const ids = (json.match_ids || []).map((n) => Number(n)).filter((n) => n > 0);
+      wlog(`favorite-matches resolved ${ids.length} fb ids from db hours=${hours}`);
+      return ids;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async isMatchInFollowingStorage(sportId: number, matchId: number): Promise<boolean> {
