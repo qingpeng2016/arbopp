@@ -906,19 +906,7 @@ export class FBBrowserWorker {
     }>
   > {
     if (!this.page) return [];
-    await this.page.evaluate(() => {
-      let best: Element | null = null;
-      let bestDelta = 0;
-      document.querySelectorAll("div").forEach((el) => {
-        const d = el.scrollHeight - el.clientHeight;
-        if (d > bestDelta && d > 48) {
-          bestDelta = d;
-          best = el;
-        }
-      });
-      const scrollEl = best as HTMLElement | null;
-      if (scrollEl) scrollEl.scrollTop = 0;
-    }).catch(() => {});
+    await this.favoritesListScrollTo(0);
     await sleep(250);
     const out: Array<{
       match_id: number;
@@ -933,39 +921,45 @@ export class FBBrowserWorker {
     for (const row of roster) {
       let one = await this.scanOneFavoriteCalibRow(row.home, row.away);
       if (!one.on_screen) {
-        await this.page.mouse.wheel(0, -2400).catch(() => {});
+        await this.favoritesListScrollTo(0);
         await sleep(200);
-        await this.page.evaluate(() => {
-          let best: Element | null = null;
-          let bestDelta = 0;
-          document.querySelectorAll("div").forEach((el) => {
-            const d = el.scrollHeight - el.clientHeight;
-            if (d > bestDelta && d > 48) {
-              bestDelta = d;
-              best = el;
-            }
-          });
-          const scrollEl = best as HTMLElement | null;
-          if (scrollEl) scrollEl.scrollTop = 0;
-        }).catch(() => {});
-        await sleep(200);
-        for (let i = 0; i < 18; i++) {
+        for (let i = 0; i < 22; i++) {
           one = await this.scanOneFavoriteCalibRow(row.home, row.away);
           if (one.on_screen) break;
-          await this.page.mouse.wheel(0, 380).catch(() => {});
+          await this.favoritesListScrollBy(380);
           await sleep(160);
         }
       }
       let onScreen = one.on_screen;
       let reason = one.reason;
+      const slotSig = (m: typeof one) =>
+        `${m.list_scroll_top ?? -1}:${m.slots.map((s) => `${s.click_x},${s.click_y}`).join("|")}`;
       if (onScreen && one.slots.length) {
-        const sig = `${one.list_scroll_top ?? -1}:${one.slots.map((s) => `${s.click_x},${s.click_y}`).join("|")}`;
-        const prev = coordSeen.get(sig);
+        let sig = slotSig(one);
+        let prev = coordSeen.get(sig);
         if (prev != null && prev !== row.id) {
-          onScreen = false;
-          reason = `calib coords collide with match ${prev}`;
+          for (let ri = 0; ri < 6; ri++) {
+            await this.favoritesListScrollBy(220);
+            await sleep(180);
+            one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+            if (!one.on_screen) continue;
+            sig = slotSig(one);
+            prev = coordSeen.get(sig);
+            if (prev == null || prev === row.id) break;
+          }
+        }
+        if (one.on_screen && one.slots.length) {
+          sig = slotSig(one);
+          prev = coordSeen.get(sig);
+          if (prev != null && prev !== row.id) {
+            onScreen = false;
+            reason = `calib coords collide with match ${prev}`;
+          } else {
+            coordSeen.set(sig, row.id);
+          }
         } else {
-          coordSeen.set(sig, row.id);
+          onScreen = false;
+          reason = reason || "calib row not found after scroll";
         }
       }
       out.push({
@@ -1162,7 +1156,7 @@ export class FBBrowserWorker {
         parsed.slots.every((s) => s.kind === "miss");
       if (allMiss && retryDepth < 1 && this.page) {
         await sleep(400);
-        await this.page.mouse.wheel(0, -280).catch(() => {});
+        await this.favoritesListScrollBy(-280);
         await sleep(300);
         return this.scanOneFavoriteCalibRow(home, away, retryDepth + 1);
       }
@@ -1682,6 +1676,49 @@ export class FBBrowserWorker {
       await sleep(220);
     }
     return false;
+  }
+
+  /** 关注列表主滚动容器（与 calibrate 里 listScrollTop 同一算法）。 */
+  private async favoritesListScrollTo(top: number): Promise<number> {
+    if (!this.page) return 0;
+    return Number(
+      await this.page.evaluate(
+        `((target) => {
+          var picked = null, bestDelta = 0;
+          document.querySelectorAll("div").forEach(function (node) {
+            var d = node.scrollHeight - node.clientHeight;
+            if (d > bestDelta && d > 48) { bestDelta = d; picked = node; }
+          });
+          if (picked) {
+            picked.scrollTop = Math.max(0, target);
+            return picked.scrollTop;
+          }
+          window.scrollTo(0, Math.max(0, target));
+          return window.scrollY;
+        })(${top})`,
+      ),
+    );
+  }
+
+  private async favoritesListScrollBy(dy: number): Promise<number> {
+    if (!this.page) return 0;
+    return Number(
+      await this.page.evaluate(
+        `((delta) => {
+          var picked = null, bestDelta = 0;
+          document.querySelectorAll("div").forEach(function (node) {
+            var d = node.scrollHeight - node.clientHeight;
+            if (d > bestDelta && d > 48) { bestDelta = d; picked = node; }
+          });
+          if (picked) {
+            picked.scrollTop += delta;
+            return picked.scrollTop;
+          }
+          window.scrollBy(0, delta);
+          return window.scrollY;
+        })(${dy})`,
+      ),
+    );
   }
 
   /** place-bet 快路径：只切「我的关注」，不做整页来回滚动（calibrate 才需要扫全表）。 */
@@ -2291,21 +2328,7 @@ export class FBBrowserWorker {
     await this.ensureMyFavoritesTabLight();
     const scrollTop = calib.list_scroll_top;
     if (scrollTop != null && scrollTop >= 0) {
-      await page
-        .evaluate((top) => {
-          let best: Element | null = null;
-          let bestDelta = 0;
-          document.querySelectorAll("div").forEach((el) => {
-            const d = el.scrollHeight - el.clientHeight;
-            if (d > bestDelta && d > 48) {
-              bestDelta = d;
-              best = el;
-            }
-          });
-          const scrollEl = best as HTMLElement | null;
-          if (scrollEl) scrollEl.scrollTop = top;
-        }, scrollTop)
-        .catch(() => {});
+      await this.favoritesListScrollTo(scrollTop);
       await sleep(160);
     }
     const clickAt = async () => {
@@ -2314,26 +2337,9 @@ export class FBBrowserWorker {
       return this.readSlipPinPage(page, sel, calib.home, calib.away, `mem@${cx},${cy}`);
     };
     let pin = await clickAt();
-    if (!pin.ok && scrollTop == null) {
-      await page
-        .evaluate((targetY) => {
-          const vh = window.innerHeight || 800;
-          const dy = Math.round(targetY - vh / 2);
-          if (Math.abs(dy) < 50) return;
-          let best: Element | null = null;
-          let bestDelta = 0;
-          document.querySelectorAll("div").forEach((el) => {
-            const d = el.scrollHeight - el.clientHeight;
-            if (d > bestDelta && d > 48) {
-              bestDelta = d;
-              best = el;
-            }
-          });
-          const scrollEl = best as HTMLElement | null;
-          if (scrollEl) scrollEl.scrollTop += dy;
-          else window.scrollBy(0, dy);
-        }, cy)
-        .catch(() => {});
+    if (!pin.ok) {
+      const vh = await page.evaluate(() => window.innerHeight || 800);
+      await this.favoritesListScrollBy(Math.round(cy - vh / 2));
       await sleep(130);
       pin = await clickAt();
     }
