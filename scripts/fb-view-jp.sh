@@ -33,9 +33,26 @@ kill_port "${LOCAL_EXECUTOR_PORT}"
 pkill -f "127.0.0.1:${LOCAL_NOVNC_PORT}:127.0.0.1:6080" 2>/dev/null || true
 pkill -f "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:5900" 2>/dev/null || true
 
-SSH_OPTS=(-i "$KEY" -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
+SSH_OPTS=(-4 -i "$KEY" -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
 
+MY_IP="$(curl -sS --max-time 5 ifconfig.me 2>/dev/null || true)"
 echo "建立 SSH 隧道 → ${USER}@${HOST} （noVNC 本地端口 ${LOCAL_NOVNC_PORT}）..."
+if ! ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "echo ok" </dev/null 2>/dev/null; then
+  echo "" >&2
+  echo "SSH 在密钥校验之前就断了（kex_exchange_identification / Connection closed）。" >&2
+  echo "多为服务器 fail2ban / 宝塔 SSH 加固封了你的公网 IP，不是 fb-view 脚本问题。" >&2
+  [[ -n "$MY_IP" ]] && echo "你当前公网 IP 大概是: ${MY_IP}" >&2
+  echo "" >&2
+  echo "修复步骤:" >&2
+  echo "  1) AWS 控制台 → EC2 → 选中 ${HOST} → 连接 → EC2 Instance Connect 进机子" >&2
+  echo "  2) 把本仓库 scripts/server-unban-ssh-mac.sh 拷上去执行，或一行:" >&2
+  [[ -n "$MY_IP" ]] && echo "     curl -sS ... | sudo bash -s -- ${MY_IP}" >&2
+  echo "     或: sudo fail2ban-client set sshd unbanip ${MY_IP:-你的公网IP}" >&2
+  echo "  3) Mac 换手机热点再试（换 IP）" >&2
+  echo "  4) 安全组 Inbound 放行 TCP 22 来源 ${MY_IP:-你的公网IP}/32" >&2
+  exit 1
+fi
+
 ssh -N -f "${SSH_OPTS[@]}" \
   -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:5900" \
   -L "127.0.0.1:${LOCAL_NOVNC_PORT}:127.0.0.1:6080" \
