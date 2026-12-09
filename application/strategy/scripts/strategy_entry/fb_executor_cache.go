@@ -104,7 +104,11 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 		if err == nil && out.OK {
 			memCached, applied := e.applyFBCalibrateResp(out)
 			if !applied {
-				e.notifyFBCalibrateFailed(parent, errors.New("refused partial overwrite: keep previous strategy memory"), out)
+				e.notifyFBCalibrateFailed(
+					parent,
+					errors.New(fmt.Sprintf("校准未扫全%d场，未覆盖策略内存（仍用上轮坐标）；executor cached=%d", len(out.Matches), out.CachedCount)),
+					out,
+				)
 				return
 			}
 			e.fbCalibMu.Lock()

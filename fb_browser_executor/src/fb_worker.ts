@@ -857,9 +857,11 @@ export class FBBrowserWorker {
         return { ok: false, matches: [], cached_count: 0, reason: "could not resolve favorite match names" };
       }
       await this.openFavoritesTab();
+      await this.favoritesListHardResetTop();
       const ordered = await this.orderFavoritesRoster(roster);
       const scanned = await this.scanAllFavoriteCalibRows(ordered);
       const outMatches: FBFavoriteCalibMatch[] = [];
+      const prevCalib = new Map(this.favoritesCalib);
       this.favoritesCalib.clear();
       for (const m of scanned) {
         const meta = roster.find((r) => r.id === m.match_id);
@@ -892,14 +894,28 @@ export class FBBrowserWorker {
       }
       this.favoritesCalibAtMs = Date.now();
       wlog(`calibrate favorites cached=${this.favoritesCalib.size} ids=${[...this.favoritesCalib.keys()].join(",")}`);
-      await this.favoritesListScrollTo(0);
-      await sleep(280);
+      await this.favoritesListHardResetTop();
+      const want = roster.length;
+      const got = this.favoritesCalib.size;
+      const allOnScreen = outMatches.length === want && outMatches.every((m) => m.on_screen);
+      const ok = got === want && allOnScreen;
+      let reason: string | undefined;
+      if (!ok) {
+        this.favoritesCalib = prevCalib;
+        const bad = outMatches.filter((m) => !m.on_screen).length;
+        reason =
+          got < want
+            ? `calibrate incomplete: cached ${got}/${want} (list may not scroll to top; retry)`
+            : bad > 0
+              ? `calibrate incomplete: ${bad} favorites not on_screen`
+              : "calibrate incomplete";
+      }
       return {
-        ok: this.favoritesCalib.size > 0,
+        ok,
         url: this.page.url(),
         matches: outMatches,
-        cached_count: this.favoritesCalib.size,
-        reason: this.favoritesCalib.size > 0 ? undefined : "no visible favorite rows on screen",
+        cached_count: got,
+        reason,
       };
     } catch (err) {
       return { ok: false, matches: [], cached_count: 0, reason: String(err) };
@@ -1135,6 +1151,15 @@ export class FBBrowserWorker {
             return false;
           }
           function listScrollTop() {
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row']");
+            for (var ri = 0; ri < rows.length; ri++) {
+              var p = rows[ri].parentElement;
+              for (var up = 0; up < 14 && p; up++) {
+                var d = p.scrollHeight - p.clientHeight;
+                if (d > 48 && p.clientHeight > 80) return p.scrollTop;
+                p = p.parentElement;
+              }
+            }
             var best = null, bestDelta = 0;
             document.querySelectorAll("div").forEach(function (el) {
               var d = el.scrollHeight - el.clientHeight;
@@ -1882,17 +1907,46 @@ export class FBBrowserWorker {
     return false;
   }
 
+  /** 关注列表滚动容器：优先「含赛例行」的可滚 div，避免误选外层大容器导致 scrollTop 卡在 8k+。 */
+  private static readonly FAVORITES_LIST_SCROLLER_JS = `
+    function pickFavoritesListScroller() {
+      var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row']");
+      for (var ri = 0; ri < rows.length; ri++) {
+        var p = rows[ri].parentElement;
+        for (var up = 0; up < 14 && p; up++) {
+          var d = p.scrollHeight - p.clientHeight;
+          if (d > 48 && p.clientHeight > 80) return p;
+          p = p.parentElement;
+        }
+      }
+      var picked = null, bestDelta = 0;
+      document.querySelectorAll("div").forEach(function (node) {
+        var d = node.scrollHeight - node.clientHeight;
+        if (d > bestDelta && d > 48) { bestDelta = d; picked = node; }
+      });
+      return picked;
+    }
+  `;
+
+  private async favoritesListHardResetTop(): Promise<void> {
+    if (!this.page) return;
+    await this.favoritesListScrollTo(0);
+    await sleep(120);
+    await this.favoritesListScrollBy(-16000);
+    await sleep(120);
+    await this.favoritesListScrollTo(0);
+    await sleep(280);
+  }
+
   /** 关注列表主滚动容器（与 calibrate 里 listScrollTop 同一算法）。 */
   private async favoritesListScrollTo(top: number): Promise<number> {
     if (!this.page) return 0;
+    const scroller = FBBrowserWorker.FAVORITES_LIST_SCROLLER_JS;
     return Number(
       await this.page.evaluate(
         `((target) => {
-          var picked = null, bestDelta = 0;
-          document.querySelectorAll("div").forEach(function (node) {
-            var d = node.scrollHeight - node.clientHeight;
-            if (d > bestDelta && d > 48) { bestDelta = d; picked = node; }
-          });
+          ${scroller}
+          var picked = pickFavoritesListScroller();
           if (picked) {
             picked.scrollTop = Math.max(0, target);
             return picked.scrollTop;
@@ -1906,14 +1960,12 @@ export class FBBrowserWorker {
 
   private async favoritesListScrollBy(dy: number): Promise<number> {
     if (!this.page) return 0;
+    const scroller = FBBrowserWorker.FAVORITES_LIST_SCROLLER_JS;
     return Number(
       await this.page.evaluate(
         `((delta) => {
-          var picked = null, bestDelta = 0;
-          document.querySelectorAll("div").forEach(function (node) {
-            var d = node.scrollHeight - node.clientHeight;
-            if (d > bestDelta && d > 48) { bestDelta = d; picked = node; }
-          });
+          ${scroller}
+          var picked = pickFavoritesListScroller();
           if (picked) {
             picked.scrollTop += delta;
             return picked.scrollTop;
