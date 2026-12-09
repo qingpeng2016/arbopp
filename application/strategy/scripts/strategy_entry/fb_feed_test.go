@@ -72,8 +72,16 @@ func (fbTestExecutor) GetOrderStatus(context.Context, string) (httpentity.FBOrde
 
 func (fbTestExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) error { return nil }
 
-func (fbTestExecutor) CalibrateFavorites(context.Context) (httpentity.FBCalibrateFavoritesResp, error) {
+func (fbTestExecutor) CalibrateFavorites(context.Context, []int64) (httpentity.FBCalibrateFavoritesResp, error) {
 	return httpentity.FBCalibrateFavoritesResp{}, nil
+}
+
+func (fbTestExecutor) ListFavoriteMatchIDs(context.Context) (httpentity.FBFavoriteIDsResp, error) {
+	return httpentity.FBFavoriteIDsResp{OK: true}, nil
+}
+
+func (fbTestExecutor) FavoriteMatch(context.Context, int64) (httpentity.FBFavoriteMatchResp, error) {
+	return httpentity.FBFavoriteMatchResp{OK: true}, nil
 }
 
 func (fbTestExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) (httpentity.FBMarketLockResp, error) {

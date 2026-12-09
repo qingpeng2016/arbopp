@@ -98,11 +98,16 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 		if parent == nil {
 			parent = context.Background()
 		}
+		e.ensureRunningFBFavorites(parent)
+		ids := e.runningFBMatchIDs()
+		if len(ids) == 0 {
+			return
+		}
 		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 		defer cancel()
-		out, err := e.fbExecutor.CalibrateFavorites(ctx)
+		out, err := e.fbExecutor.CalibrateFavorites(ctx, ids)
 		if out.OK {
-			memCached, applied := e.applyFBCalibrateResp(out)
+			memoryCached, applied := e.applyFBCalibrateResp(out)
 			if !applied {
 				e.notifyFBCalibrateFailed(
 					parent,
@@ -114,11 +119,77 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 			e.fbCalibMu.Lock()
 			e.fbCalibAt = time.Now()
 			e.fbCalibMu.Unlock()
-			e.notifyFBCalibrateSuccess(parent, out, memCached)
+			e.notifyFBCalibrateSuccess(parent, out, memoryCached)
 			return
 		}
 		e.notifyFBCalibrateFailed(parent, err, out)
 	}()
+}
+
+func (e *Entry) runningFBMatchIDs() []int64 {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	seen := map[int64]struct{}{}
+	var ids []int64
+	for _, rw := range e.watches {
+		if rw == nil || rw.ws == nil {
+			continue
+		}
+		for _, sel := range rw.ws.fbSelections {
+			id := sel.selection.MatchID
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (e *Entry) ensureRunningFBFavorites(ctx context.Context) {
+	if e == nil || e.fbExecutor == nil {
+		return
+	}
+	want := e.runningFBMatchIDs()
+	if len(want) == 0 {
+		return
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	listed, err := e.fbExecutor.ListFavoriteMatchIDs(listCtx)
+	cancel()
+	if err != nil || !listed.OK {
+		return
+	}
+	have := make(map[int64]struct{}, len(listed.MatchIDs))
+	for _, id := range listed.MatchIDs {
+		have[id] = struct{}{}
+	}
+	for _, id := range want {
+		if _, ok := have[id]; ok {
+			continue
+		}
+		favCtx, favCancel := context.WithTimeout(ctx, 45*time.Second)
+		out, favErr := e.fbExecutor.FavoriteMatch(favCtx, id)
+		favCancel()
+		if favErr != nil || !out.OK {
+			reason := strings.TrimSpace(out.Reason)
+			if reason == "" && favErr != nil {
+				reason = favErr.Error()
+			}
+			notification.SendErrorLog(ctx, "strategy_entry-fb-favorite-match-failed",
+				zap.Int64("match_id", id),
+				zap.String("reason", reason),
+			)
+			continue
+		}
+	}
 }
 
 func fbMatchTradableForCache(m httpentity.FBFavoriteCalibMatch) bool {
@@ -375,13 +446,11 @@ func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBC
 	if total <= 0 {
 		total = len(out.Matches)
 	}
-	title := "差异报价 FB内存坐标已更新"
+	title := "差异报价 FB在跑场次坐标"
 	fields := []notification.FieldPair{
-		{Key: "favorites_total", Value: strconv.Itoa(total)},
-		{Key: "tradable_cached", Value: strconv.Itoa(out.CachedCount)},
-		{Key: "locked_skipped", Value: strconv.Itoa(out.LockedSkipCount)},
-		{Key: "strategy_memory", Value: strconv.Itoa(memoryCached)},
-		{Key: "interval_sec", Value: strconv.FormatFloat(e.Params().FBCalibrateIntervalSec, 'f', 0, 64)},
+		{Key: "在跑场次", Value: strconv.Itoa(total)},
+		{Key: "已写入内存", Value: strconv.Itoa(memoryCached)},
+		{Key: "锁盘跳过", Value: strconv.Itoa(out.LockedSkipCount)},
 	}
 	var lines []string
 	for _, m := range out.Matches {
@@ -400,7 +469,7 @@ func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBC
 		lines = append(lines, tag+" "+line)
 	}
 	if len(lines) == 0 {
-		lines = append(lines, "(收藏列表为空)")
+		lines = append(lines, "(在跑场次没有可写入的坐标)")
 	}
 	const maxLines = 18
 	if len(lines) > maxLines {

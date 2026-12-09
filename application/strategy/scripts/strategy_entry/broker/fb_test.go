@@ -39,8 +39,16 @@ func (s *stubFBExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) 
 	return nil
 }
 
-func (s *stubFBExecutor) CalibrateFavorites(context.Context) (httpentity.FBCalibrateFavoritesResp, error) {
+func (s *stubFBExecutor) CalibrateFavorites(context.Context, []int64) (httpentity.FBCalibrateFavoritesResp, error) {
 	return httpentity.FBCalibrateFavoritesResp{}, nil
+}
+
+func (s *stubFBExecutor) ListFavoriteMatchIDs(context.Context) (httpentity.FBFavoriteIDsResp, error) {
+	return httpentity.FBFavoriteIDsResp{OK: true}, nil
+}
+
+func (s *stubFBExecutor) FavoriteMatch(context.Context, int64) (httpentity.FBFavoriteMatchResp, error) {
+	return httpentity.FBFavoriteMatchResp{OK: true}, nil
 }
 
 func (s *stubFBExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) (httpentity.FBMarketLockResp, error) {

@@ -113,6 +113,29 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/v1/fb/favorite-ids") {
+      const out = await worker.listFavoriteMatchIDs();
+      sendJson(res, out.ok ? 200 : 409, out);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/v1/fb/favorite-match") {
+      const body = await readJsonBody<{ match_id?: number }>(req);
+      const matchID = Number(body.match_id || 0);
+      if (!Number.isFinite(matchID) || matchID <= 0) {
+        sendJson(res, 400, { ok: false, reason: "match_id required" });
+        return;
+      }
+      const out = await worker.favoriteMatch(matchID);
+      if (!out.ok) {
+        console.warn(`[fb-server] favorite-match failed id=${matchID}: ${out.reason ?? "unknown"}`);
+      } else {
+        console.log(`[fb-server] favorite-match ok id=${matchID}`);
+      }
+      sendJson(res, out.ok ? 200 : 409, out);
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/v1/fb/favorite-matches") {
       const body = await readJsonBody<FBFavoriteMatchesReq>(req);
       const out = await worker.favoriteMatches(body);
@@ -128,7 +151,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && pathname === "/v1/fb/calibrate-favorites") {
-      const out = await worker.calibrateFavorites();
+      const body = await readJsonBody<{ match_ids?: number[] }>(req);
+      const out = await worker.calibrateFavorites(body.match_ids);
       if (!out.ok) {
         console.warn(`[fb-server] calibrate-favorites failed: ${out.reason ?? "unknown"}`);
       } else {
@@ -207,7 +231,7 @@ async function main(): Promise<void> {
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
     console.log(
-      `[fb-server] endpoints: GET /v1/fb/health | GET /v1/fb/upcoming-match-ids | POST /v1/fb/favorite-matches | POST /v1/fb/go-home | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
+      `[fb-server] endpoints: GET /v1/fb/health | GET /v1/fb/favorite-ids | POST /v1/fb/favorite-match | GET /v1/fb/upcoming-match-ids | POST /v1/fb/favorite-matches | POST /v1/fb/go-home | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
     );
   });
   await worker.start();

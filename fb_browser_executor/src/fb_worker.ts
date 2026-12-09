@@ -811,15 +811,19 @@ export class FBBrowserWorker {
     }
   }
 
-  async calibrateFavorites(): Promise<FBCalibrateFavoritesResp> {
+  async calibrateFavorites(matchIds?: number[]): Promise<FBCalibrateFavoritesResp> {
     if (this.state === "BOOTING") {
       return { ok: false, matches: [], cached_count: 0, reason: "worker booting" };
     }
     if (!this.page) return { ok: false, matches: [], cached_count: 0, reason: "page not initialized" };
-    return this.runSerialized(() => this.calibrateFavoritesLocked());
+    const ids = [...new Set((matchIds || []).map((n) => Number(n)).filter((n) => n > 0))];
+    if (!ids.length) {
+      return { ok: false, matches: [], cached_count: 0, reason: "match_ids required" };
+    }
+    return this.runSerialized(() => this.calibrateFavoritesLocked(ids));
   }
 
-  private async calibrateFavoritesLocked(): Promise<FBCalibrateFavoritesResp> {
+  private async calibrateFavoritesLocked(matchIds: number[]): Promise<FBCalibrateFavoritesResp> {
     if (!this.page) return { ok: false, matches: [], cached_count: 0, reason: "page not initialized" };
     if (!(await this.ensureHomeSession())) {
       return { ok: false, matches: [], cached_count: 0, reason: "NEED_AUTH" };
@@ -828,23 +832,6 @@ export class FBBrowserWorker {
     const prevState = this.state;
     this.state = "BUSY";
     try {
-      const idsRaw = String(
-        await this.page.evaluate(`(() => {
-          var data = {};
-          try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) {}
-          var ids = [];
-          for (var k in data) {
-            if (!Object.prototype.hasOwnProperty.call(data, k)) continue;
-            var arr = data[k] || [];
-            for (var i = 0; i < arr.length; i++) ids.push(Number(arr[i]));
-          }
-          return JSON.stringify(Array.from(new Set(ids)).filter(function (n) { return n > 0; }));
-        })()`),
-      );
-      const matchIds = JSON.parse(idsRaw) as number[];
-      if (!matchIds.length) {
-        return { ok: false, matches: [], cached_count: 0, reason: "no favorites in localStorage" };
-      }
       const roster: Array<{ id: number; home: string; away: string; league: string }> = [];
       for (const id of matchIds) {
         const t = await this.lookupFavoriteMatch(id);
@@ -913,13 +900,14 @@ export class FBBrowserWorker {
       );
       await this.favoritesListHardResetTop();
       const got = this.favoritesCalib.size;
-      const ok = scanFailCount === 0;
+      let ok = true;
       let reason: string | undefined;
-      if (!ok) {
+      if (scanFailCount > 0 && got === 0) {
         this.favoritesCalib = prevCalib;
-        reason = `calibrate incomplete: ${scanFailCount} favorites not scannable (scroll/visibility); cached ${got} tradable, ${lockedSkipCount} locked skipped`;
-      } else if (lockedSkipCount > 0) {
-        reason = `calibrated ${got} tradable, ${lockedSkipCount} locked skipped (${roster.length} favorites total)`;
+        ok = false;
+        reason = `calibrate incomplete: ${scanFailCount}/${roster.length} running matches not visible`;
+      } else if (lockedSkipCount > 0 || scanFailCount > 0) {
+        reason = `running ${roster.length}: cached ${got}, locked ${lockedSkipCount}, not visible ${scanFailCount}`;
       }
       return {
         ok,
@@ -1406,6 +1394,32 @@ export class FBBrowserWorker {
     } catch {
       return { on_screen: false, slots: [], reason: raw.slice(0, 120) };
     }
+  }
+
+  async listFavoriteMatchIDs(): Promise<{ ok: boolean; match_ids: number[]; reason?: string }> {
+    if (!this.page) return { ok: false, match_ids: [], reason: "page not initialized" };
+    const raw = String(
+      await this.page.evaluate(`(() => {
+        var data = {};
+        try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) {}
+        var ids = [];
+        for (var k in data) {
+          if (!Object.prototype.hasOwnProperty.call(data, k)) continue;
+          var arr = data[k] || [];
+          for (var i = 0; i < arr.length; i++) ids.push(Number(arr[i]));
+        }
+        return JSON.stringify(Array.from(new Set(ids)).filter(function (n) { return n > 0; }));
+      })()`),
+    );
+    try {
+      return { ok: true, match_ids: JSON.parse(raw) as number[] };
+    } catch {
+      return { ok: false, match_ids: [], reason: raw.slice(0, 120) };
+    }
+  }
+
+  async favoriteMatch(matchId: number): Promise<FBFavoriteMatchesResp> {
+    return this.favoriteMatches({ match_ids: [matchId], verify: false });
   }
 
   async favoriteMatches(req: FBFavoriteMatchesReq): Promise<FBFavoriteMatchesResp> {

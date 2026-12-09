@@ -68,7 +68,35 @@ func (c *ExecutorClient) PrewarmMatch(ctx context.Context, req entity.FBPrewarmR
 	return c.doJSON(ctx, http.MethodPost, "/v1/fb/arm-trio", req, &out)
 }
 
-func (c *ExecutorClient) CalibrateFavorites(ctx context.Context) (entity.FBCalibrateFavoritesResp, error) {
+func (c *ExecutorClient) ListFavoriteMatchIDs(ctx context.Context) (entity.FBFavoriteIDsResp, error) {
+	var out entity.FBFavoriteIDsResp
+	err := c.doJSON(ctx, http.MethodGet, "/v1/fb/favorite-ids", nil, &out)
+	return out, err
+}
+
+func (c *ExecutorClient) FavoriteMatch(ctx context.Context, matchID int64) (entity.FBFavoriteMatchResp, error) {
+	var raw struct {
+		OK      bool   `json:"ok"`
+		Reason  string `json:"reason,omitempty"`
+		Results []struct {
+			MatchID int64  `json:"match_id"`
+			OK      bool   `json:"ok"`
+			Reason  string `json:"reason,omitempty"`
+		} `json:"results"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/favorite-match", map[string]any{"match_id": matchID}, &raw)
+	out := entity.FBFavoriteMatchResp{OK: raw.OK, MatchID: matchID, Reason: raw.Reason}
+	if len(raw.Results) > 0 {
+		out.MatchID = raw.Results[0].MatchID
+		out.OK = raw.Results[0].OK
+		if raw.Results[0].Reason != "" {
+			out.Reason = raw.Results[0].Reason
+		}
+	}
+	return out, err
+}
+
+func (c *ExecutorClient) CalibrateFavorites(ctx context.Context, matchIDs []int64) (entity.FBCalibrateFavoritesResp, error) {
 	var out entity.FBCalibrateFavoritesResp
 	// 全表扫收藏位常 >15s，勿用默认 ExecutorClient 的 15s 总超时。
 	timeout := 90 * time.Second
@@ -81,7 +109,7 @@ func (c *ExecutorClient) CalibrateFavorites(ctx context.Context) (entity.FBCalib
 	if hc.Transport == nil {
 		hc.Transport = http.DefaultTransport
 	}
-	err := c.doJSONWithClient(ctx, hc, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{}, &out)
+	err := c.doJSONWithClient(ctx, hc, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{"match_ids": matchIDs}, &out)
 	return out, err
 }
 

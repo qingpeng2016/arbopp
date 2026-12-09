@@ -135,6 +135,18 @@ type FBMarketLockResp struct {
 	Reason        string  `json:"reason,omitempty"`
 }
 
+type FBFavoriteIDsResp struct {
+	OK       bool    `json:"ok"`
+	MatchIDs []int64 `json:"match_ids"`
+	Reason   string  `json:"reason,omitempty"`
+}
+
+type FBFavoriteMatchResp struct {
+	OK      bool   `json:"ok"`
+	MatchID int64  `json:"match_id"`
+	Reason  string `json:"reason,omitempty"`
+}
+
 type FBCalibrateFavoritesResp struct {
 	OK              bool                   `json:"ok"`
 	URL             string                 `json:"url,omitempty"`
