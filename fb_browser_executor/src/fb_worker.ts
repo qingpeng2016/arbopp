@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { listFBMatchIDsWithinHours } from "./market_db.js";
 import type { BrowserContext, Locator, Page } from "patchright";
 import { chromium } from "patchright";
 import { loadSelectorConfig, type AppConfig, type SelectorConfig } from "./config.js";
@@ -1115,8 +1116,20 @@ export class FBBrowserWorker {
       return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "NEED_AUTH" };
     }
     let ids = [...new Set((req.match_ids || []).map((n) => Number(n)).filter((n) => n > 0))];
+    let fromDb = false;
     if (!ids.length && req.hours && Number(req.hours) > 0) {
-      ids = await this.resolveMatchIDsFromDBHours(Number(req.hours));
+      try {
+        ids = await listFBMatchIDsWithinHours(Number(req.hours));
+        fromDb = true;
+      } catch (err) {
+        return {
+          ok: false,
+          results: [],
+          verified_on_favorites_page: false,
+          favorites_page_count: 0,
+          reason: String(err),
+        };
+      }
     }
     if (!ids.length) {
       return {
@@ -1124,9 +1137,12 @@ export class FBBrowserWorker {
         results: [],
         verified_on_favorites_page: false,
         favorites_page_count: 0,
-        reason: "match_ids or hours required (hours needs ARBOPP_HTTP_BASE + auth)",
+        db_match_count: fromDb ? 0 : undefined,
+        resolved_match_ids: fromDb ? [] : undefined,
+        reason: fromDb ? "no FB matches in DB for time window" : "match_ids or hours required",
       };
     }
+    const resolvedIds = [...ids];
     const verify = req.verify !== false;
     this.busy = true;
     const prevState = this.state;
@@ -1194,6 +1210,8 @@ export class FBBrowserWorker {
         results,
         verified_on_favorites_page: verifiedOnPage,
         favorites_page_count: pageCount,
+        db_match_count: fromDb ? resolvedIds.length : undefined,
+        resolved_match_ids: fromDb ? resolvedIds : undefined,
         reason: ok ? undefined : "some matches not favorited or not on favorites page",
       };
     } catch (err) {
@@ -1202,6 +1220,8 @@ export class FBBrowserWorker {
         results,
         verified_on_favorites_page: false,
         favorites_page_count: 0,
+        db_match_count: fromDb ? resolvedIds.length : undefined,
+        resolved_match_ids: fromDb ? resolvedIds : undefined,
         reason: String(err),
       };
     } finally {
@@ -1311,32 +1331,6 @@ export class FBBrowserWorker {
       });
     })`);
     await sleep(400);
-  }
-
-  private async resolveMatchIDsFromDBHours(hours: number): Promise<number[]> {
-    const base = String(process.env.ARBOPP_HTTP_BASE || "http://127.0.0.1:8886").replace(/\/$/, "");
-    const auth = String(process.env.ARBOPP_AUTH_KEY || "qlfz6P3gNgFEclOFBvV0bpGTs9ffMZia");
-    const url = `${base}/v1/fb/upcoming-match-ids?hours=${encodeURIComponent(String(hours))}`;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 120_000);
-    try {
-      const resp = await fetch(url, { headers: { auth_key: auth }, signal: ctrl.signal });
-      const text = await resp.text();
-      let json: { ok?: boolean; match_ids?: number[]; reason?: string; count?: number } = {};
-      try {
-        json = JSON.parse(text) as typeof json;
-      } catch {
-        throw new Error(`db match ids invalid json: ${text.slice(0, 120)}`);
-      }
-      if (!resp.ok || !json.ok) {
-        throw new Error(json.reason || `db match ids HTTP ${resp.status}`);
-      }
-      const ids = (json.match_ids || []).map((n) => Number(n)).filter((n) => n > 0);
-      wlog(`favorite-matches resolved ${ids.length} fb ids from db hours=${hours}`);
-      return ids;
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   private async isMatchInFollowingStorage(sportId: number, matchId: number): Promise<boolean> {

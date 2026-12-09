@@ -136,7 +136,7 @@ export interface FBCalibrateFavoritesResp {
 
 export interface FBFavoriteMatchesReq {
   match_ids?: number[];
-  /** 从 arbopp DB（8886 upcoming-match-ids）解析 FB match_id，与 match_ids 二选一 */
+  /** 从 MySQL market 表解析未来 N 小时内 FB 场次，与 match_ids 二选一 */
   hours?: number;
   /** 收藏后打开「我的关注」逐场校验行是否在屏上 */
   verify?: boolean;
@@ -164,6 +164,8 @@ export interface FBFavoriteMatchesResp {
   verified_on_favorites_page: boolean;
   favorites_page_count: number;
   reason?: string;
+  db_match_count?: number;
+  resolved_match_ids?: number[];
 }
 
 export interface FBMarketLockReq {

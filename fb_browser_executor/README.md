@@ -12,6 +12,8 @@ npm install
 npm run start
 ```
 
+按 `hours` 查库时会**自动**读上级目录 `conf/test.conf.yaml` 里的 `db`，不用额外 export。
+
 - 启动后会弹出真实 Chrome 窗口并打开 `https://www.fb.vip/pc/index.html#/`。
 - **首次手动登录一次即可**，登录态自动持久化在 `fb_browser_executor/profile/default`，下次启动免登。
 - 默认监听 `http://127.0.0.1:18080`。
@@ -26,6 +28,15 @@ npm run start
 | `FB_PROXY` | 空 | 固定住宅/ISP 代理，如 `http://user:pass@ip:port` |
 | `FB_HEADLESS` | `false` | 调试建议 `false`（可见窗口），服务器配合 Xvfb 亦建议 `false` |
 | `FB_CHROME_CHANNEL` | macOS 默认 `chrome` | 使用系统已安装的 Google Chrome |
+| （MySQL） | 自动 | 默认 `../conf/test.conf.yaml`；仅特殊部署时可设 `ARBOPP_MYSQL_DSN` 覆盖 |
+
+`hours` 批量收藏（读 `market` 表 FB 行）：
+
+```bash
+curl -sS 'http://127.0.0.1:18080/v1/fb/upcoming-match-ids?hours=6'
+curl -sS -X POST 'http://127.0.0.1:18080/v1/fb/favorite-matches' \
+  -H 'Content-Type: application/json' -d '{"hours":6,"verify":true}'
+```
 
 ---
 

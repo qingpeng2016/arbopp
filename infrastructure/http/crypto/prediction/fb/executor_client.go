@@ -80,12 +80,6 @@ func (c *ExecutorClient) MarketLocked(ctx context.Context, req entity.FBMarketLo
 	return out, err
 }
 
-func (c *ExecutorClient) FavoriteMatches(ctx context.Context, req entity.FBFavoriteMatchesReq) (entity.FBFavoriteMatchesResp, error) {
-	var out entity.FBFavoriteMatchesResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/favorite-matches", req, &out)
-	return out, err
-}
-
 func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body any, dst any) error {
 	var r io.Reader
 	if body != nil {

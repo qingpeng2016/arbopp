@@ -1,5 +1,6 @@
 import http from "node:http";
 import { loadAppConfig } from "./config.js";
+import { listFBMatchIDsWithinHours, logMysqlConfigHint, parseUpcomingHoursParam } from "./market_db.js";
 import { FBBrowserWorker } from "./fb_worker.js";
 import type { FBFavoriteMatchesReq, FBMarketLockReq, FBPlaceBetReq, FBPrewarmReq, FBTrioResp, SniffRecord } from "./types.js";
 
@@ -97,6 +98,21 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/v1/fb/upcoming-match-ids") {
+      const parsed = parseUpcomingHoursParam(urlObj.searchParams.get("hours"));
+      if ("error" in parsed) {
+        sendJson(res, 400, { ok: false, reason: parsed.error });
+        return;
+      }
+      try {
+        const matchIds = await listFBMatchIDsWithinHours(parsed.hours);
+        sendJson(res, 200, { ok: true, hours: parsed.hours, count: matchIds.length, match_ids: matchIds });
+      } catch (err) {
+        sendJson(res, 502, { ok: false, hours: parsed.hours, reason: String(err) });
+      }
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/v1/fb/favorite-matches") {
       const body = await readJsonBody<FBFavoriteMatchesReq>(req);
       const out = await worker.favoriteMatches(body);
@@ -187,10 +203,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 async function main(): Promise<void> {
+  logMysqlConfigHint();
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
     console.log(
-      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/favorite-matches | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
+      `[fb-server] endpoints: GET /v1/fb/health | GET /v1/fb/upcoming-match-ids | POST /v1/fb/favorite-matches | POST /v1/fb/go-home | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
     );
   });
   await worker.start();

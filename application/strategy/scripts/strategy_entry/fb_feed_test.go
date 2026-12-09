@@ -80,9 +80,6 @@ func (fbTestExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) 
 	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
 }
 
-func (fbTestExecutor) FavoriteMatches(context.Context, httpentity.FBFavoriteMatchesReq) (httpentity.FBFavoriteMatchesResp, error) {
-	return httpentity.FBFavoriteMatchesResp{OK: true}, nil
-}
 
 type fbStrategyOrders struct {
 	repository.ArbBinaryOrderRepo
