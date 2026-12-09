@@ -107,7 +107,10 @@ export class FBBrowserWorker {
   private opTail: Promise<void> = Promise.resolve();
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.opTail.then(() => fn());
+    const run = this.opTail.then(async () => {
+      await this.useFocusedPage();
+      return fn();
+    });
     this.opTail = run.then(
       () => undefined,
       () => undefined,
@@ -133,7 +136,7 @@ export class FBBrowserWorker {
   private trio: { matchId: number; slots: Map<number, Page> } | null = null;
   /** arm 打开的页面。点选失败也留着，避免刚打开就被关掉。 */
   private heldPages: Page[] = [];
-  private allowExtraPages = false;
+  private boundPages = new WeakSet<Page>();
   /** 「我的关注」校准：match_id → 独赢三格位置（viewport 中心，下单时先滚到行再点）。 */
   private favoritesCalib = new Map<number, FBFavoriteCalibMatch>();
   private favoritesCalibAtMs = 0;
@@ -228,17 +231,13 @@ export class FBBrowserWorker {
     this.context = await chromium.launchPersistentContext(this.cfg.profileDir, launchOptions);
     this.page = this.context.pages().find((p) => !p.isClosed()) || (await this.context.newPage());
     this.context.on("page", (p) => {
-      if (this.allowExtraPages) return;
-      if (this.trio && [...this.trio.slots.values()].includes(p)) return;
-      if (this.page && p !== this.page) {
-        void p.close().catch(() => {});
-      }
+      void this.bindPageRoutes(p);
     });
     await this.closeExtraPages();
     await this.bindPageRoutes(this.page);
 
     const opened = this.page.url();
-    if (this.isFbVipHost(opened)) {
+    if (this.isBaseHost(opened)) {
       wlog(`keep existing page ${opened}`);
     } else {
       console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
@@ -296,6 +295,8 @@ export class FBBrowserWorker {
   }
 
   private async bindPageRoutes(page: Page): Promise<void> {
+    if (this.boundPages.has(page)) return;
+    this.boundPages.add(page);
     page.setDefaultTimeout(5000);
     page.setDefaultNavigationTimeout(15000);
     if (this.selectors.blockResourcePatterns.length > 0) {
@@ -306,27 +307,33 @@ export class FBBrowserWorker {
     this.sniffer.attach(page);
   }
 
-  /** 关掉多余 tab。三页注单（主/客/和）保留。 */
+  /** 不关用户打开的标签。当前页被关掉时，改跟聚焦的那一页。 */
   private async closeExtraPages(): Promise<void> {
+    await this.useFocusedPage();
+  }
+
+  private async useFocusedPage(): Promise<void> {
     if (!this.context) return;
-    const keep = new Set<Page>();
-    if (this.page && !this.page.isClosed()) keep.add(this.page);
-    for (const p of this.heldPages) {
-      if (!p.isClosed()) keep.add(p);
+    const pages = this.context.pages().filter((p) => !p.isClosed());
+    if (pages.length === 0) {
+      this.page = await this.context.newPage();
+      await this.bindPageRoutes(this.page);
+      return;
     }
-    if (this.trio) {
-      for (const p of this.trio.slots.values()) {
-        if (!p.isClosed()) keep.add(p);
+    let focused: Page | undefined;
+    for (const p of pages) {
+      const has = await p.evaluate(() => document.hasFocus()).catch(() => false);
+      if (has) {
+        focused = p;
+        break;
       }
     }
-    for (const p of this.context.pages()) {
-      if (keep.has(p)) continue;
-      await p.close().catch(() => {});
+    const next = focused ?? (this.page && !this.page.isClosed() ? this.page : pages[0]);
+    if (this.page !== next) {
+      wlog(`follow tab ${next.url()}`);
+      this.page = next;
     }
-    if (!this.page || this.page.isClosed()) {
-      this.page = this.context.pages()[0] || (await this.context.newPage());
-      await this.bindPageRoutes(this.page);
-    }
+    await this.bindPageRoutes(next);
   }
 
   private async activateMatchTab(matchId: number, _leagueId?: number): Promise<void> {
@@ -411,7 +418,6 @@ export class FBBrowserWorker {
     this.busy = true;
     const prevState = this.state;
     this.state = "BUSY";
-    this.allowExtraPages = true;
     try {
       await this.dropTrioExtras();
       this.trio = null;
@@ -435,7 +441,6 @@ export class FBBrowserWorker {
     } catch (err) {
       return empty(String(err));
     } finally {
-      this.allowExtraPages = false;
       this.busy = false;
       this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
       await this.closeExtraPages();
@@ -3021,12 +3026,7 @@ export class FBBrowserWorker {
           reason: "NEED_AUTH: open fb.vip home in noVNC and log in once",
         };
       }
-      const ctx = this.context;
-      if (!ctx) return { ok: false, url: "", reason: "page not initialized" };
-      const nPages = ctx.pages().filter((p) => !p.isClosed()).length;
-      if (nPages > 1) {
-        await this.closeExtraPages();
-      }
+      if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
       const selType = req.selection_type ?? 0;
       if (!req.pin_selection && (selType < 1 || selType > 3)) {
         return { ok: true, url: this.page?.url() || "" };
@@ -3342,6 +3342,17 @@ export class FBBrowserWorker {
       this.idempotencyMap.set(req.client_order_id, resp);
     }
     return resp;
+  }
+
+  /** 启动页。122.com 会再跳到镜像，这里只认入口域名。 */
+  private isBaseHost(url: string): boolean {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      const base = new URL(this.selectors.baseUrl).hostname.toLowerCase();
+      return host === base || host.endsWith(`.${base}`);
+    } catch {
+      return false;
+    }
   }
 
   /** fb.vip 为 FB 模拟站：策略侧 dry_run 仍走真实点击提交，不在此处提前 return。 */
