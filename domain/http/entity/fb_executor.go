@@ -102,13 +102,14 @@ type FBFavoriteCalibSlot struct {
 }
 
 type FBFavoriteCalibMatch struct {
-	MatchID  int64                  `json:"match_id"`
-	Home     string                 `json:"home"`
-	Away     string                 `json:"away"`
-	League   string                 `json:"league,omitempty"`
-	OnScreen bool                   `json:"on_screen"`
-	Slots    []FBFavoriteCalibSlot  `json:"slots"`
-	Reason   string                 `json:"reason,omitempty"`
+	MatchID        int64                  `json:"match_id"`
+	Home           string                 `json:"home"`
+	Away           string                 `json:"away"`
+	League         string                 `json:"league,omitempty"`
+	OnScreen       bool                   `json:"on_screen"`
+	ListScrollTop  int                    `json:"list_scroll_top,omitempty"`
+	Slots          []FBFavoriteCalibSlot  `json:"slots"`
+	Reason         string                 `json:"reason,omitempty"`
 }
 
 type FBMarketLockReq struct {

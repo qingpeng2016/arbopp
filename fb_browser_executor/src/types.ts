@@ -122,6 +122,8 @@ export interface FBFavoriteCalibMatch {
   away: string;
   league?: string;
   on_screen: boolean;
+  /** 关注列表主滚动容器的 scrollTop，与 click_x/y 成对使用 */
+  list_scroll_top?: number;
   slots: FBFavoriteCalibSlot[];
   reason?: string;
 }

@@ -868,6 +868,7 @@ export class FBBrowserWorker {
           away: m.away,
           league: meta?.league,
           on_screen: m.on_screen,
+          list_scroll_top: m.list_scroll_top,
           slots: m.slots || [],
           reason: m.reason,
         };
@@ -899,6 +900,7 @@ export class FBBrowserWorker {
       home: string;
       away: string;
       on_screen: boolean;
+      list_scroll_top?: number;
       slots: FBFavoriteCalibSlot[];
       reason?: string;
     }>
@@ -923,9 +925,11 @@ export class FBBrowserWorker {
       home: string;
       away: string;
       on_screen: boolean;
+      list_scroll_top?: number;
       slots: FBFavoriteCalibSlot[];
       reason?: string;
     }> = [];
+    const coordSeen = new Map<string, number>();
     for (const row of roster) {
       let one = await this.scanOneFavoriteCalibRow(row.home, row.away);
       if (!one.on_screen) {
@@ -952,13 +956,26 @@ export class FBBrowserWorker {
           await sleep(160);
         }
       }
+      let onScreen = one.on_screen;
+      let reason = one.reason;
+      if (onScreen && one.slots.length) {
+        const sig = `${one.list_scroll_top ?? -1}:${one.slots.map((s) => `${s.click_x},${s.click_y}`).join("|")}`;
+        const prev = coordSeen.get(sig);
+        if (prev != null && prev !== row.id) {
+          onScreen = false;
+          reason = `calib coords collide with match ${prev}`;
+        } else {
+          coordSeen.set(sig, row.id);
+        }
+      }
       out.push({
         match_id: row.id,
         home: row.home,
         away: row.away,
-        on_screen: one.on_screen,
+        on_screen: onScreen,
+        list_scroll_top: one.list_scroll_top,
         slots: one.slots,
-        reason: one.reason,
+        reason,
       });
     }
     return out;
@@ -967,7 +984,8 @@ export class FBBrowserWorker {
   private async scanOneFavoriteCalibRow(
     home: string,
     away: string,
-  ): Promise<{ on_screen: boolean; slots: FBFavoriteCalibSlot[]; reason?: string }> {
+    retryDepth = 0,
+  ): Promise<{ on_screen: boolean; list_scroll_top?: number; slots: FBFavoriteCalibSlot[]; reason?: string }> {
     if (!this.page) return { on_screen: false, slots: [], reason: "no page" };
     const raw = String(
       await this.page.evaluate(
@@ -981,11 +999,22 @@ export class FBBrowserWorker {
           function teamInText(team, hay) {
             if (!team) return true;
             var t = norm(team);
+            if (t.length < 2) return false;
             if (hay.indexOf(t) >= 0) return true;
             var core = t.replace(/\\(女\\)/g, "");
-            if (core.length >= 2 && hay.indexOf(core) >= 0) return true;
-            if (t.length >= 2 && hay.indexOf(t.slice(0, 2)) >= 0) return true;
+            if (core.length >= 3 && hay.indexOf(core) >= 0) return true;
+            for (var len = Math.min(t.length, 10); len >= 3; len--) {
+              if (hay.indexOf(t.slice(0, len)) >= 0) return true;
+            }
             return false;
+          }
+          function listScrollTop() {
+            var best = null, bestDelta = 0;
+            document.querySelectorAll("div").forEach(function (el) {
+              var d = el.scrollHeight - el.clientHeight;
+              if (d > bestDelta && d > 48) { bestDelta = d; best = el; }
+            });
+            return best ? best.scrollTop : 0;
           }
           function inSlip(el) {
             var p = el;
@@ -1026,7 +1055,8 @@ export class FBBrowserWorker {
               if (!el || !el.offsetParent || inSlip(el)) continue;
               var hr = el.getBoundingClientRect();
               if (hr.bottom > tr.top + 40) continue;
-              if (hr.bottom < tr.top - 200) continue;
+              // 关注列表同联赛多行共用表头，末行距「独赢」可能超过 200px
+              if (hr.bottom < tr.top - 520) continue;
               headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2, gap: tr.top - hr.bottom });
             }
             headers.sort(function (a, b) {
@@ -1076,32 +1106,66 @@ export class FBBrowserWorker {
           }
           anchor.scrollIntoView({ block: "center" });
           anchor = findAnchor(home, away) || anchor;
-          var col = columnWithLocks(anchor);
-          var slots = [];
-          for (var si = 1; si <= 3; si++) {
-            var cell = col[si - 1];
-            if (!cell) {
-              slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
-              continue;
+          function buildSlots(anchorEl) {
+            var col = columnWithLocks(anchorEl);
+            var slots = [];
+            for (var si = 1; si <= 3; si++) {
+              var cell = col[si - 1];
+              if (!cell) {
+                slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
+                continue;
+              }
+              var br = cell.el.getBoundingClientRect();
+              slots.push({
+                selection_type: si,
+                label: labels[si - 1],
+                side: sides[si - 1],
+                kind: cell.kind,
+                locked: cell.kind === "lock",
+                odds: cell.v || "",
+                click_x: Math.round(br.left + br.width / 2),
+                click_y: Math.round(br.top + br.height / 2),
+              });
             }
-            var br = cell.el.getBoundingClientRect();
-            slots.push({
-              selection_type: si,
-              label: labels[si - 1],
-              side: sides[si - 1],
-              kind: cell.kind,
-              locked: cell.kind === "lock",
-              odds: cell.v || "",
-              click_x: Math.round(br.left + br.width / 2),
-              click_y: Math.round(br.top + br.height / 2),
-            });
+            return slots;
           }
-          return JSON.stringify({ on_screen: true, slots: slots });
+          var slots = buildSlots(anchor);
+          var allMiss = slots.length === 3 && slots.every(function (s) { return s.kind === "miss"; });
+          if (allMiss) {
+            anchor.scrollIntoView({ block: "start" });
+            anchor = findAnchor(home, away) || anchor;
+            slots = buildSlots(anchor);
+          }
+          var reason = "";
+          if (slots.every(function (s) { return s.kind === "miss"; })) {
+            reason = "独赢列解析失败（非关盘，多为表头距离或视口）";
+          }
+          return JSON.stringify({
+            on_screen: true,
+            slots: slots,
+            reason: reason,
+            list_scroll_top: listScrollTop(),
+          });
         })(${JSON.stringify(home)}, ${JSON.stringify(away)})`,
       ),
     );
     try {
-      const parsed = JSON.parse(raw) as { on_screen: boolean; slots: FBFavoriteCalibSlot[]; reason?: string };
+      const parsed = JSON.parse(raw) as {
+        on_screen: boolean;
+        list_scroll_top?: number;
+        slots: FBFavoriteCalibSlot[];
+        reason?: string;
+      };
+      const allMiss =
+        parsed.on_screen &&
+        parsed.slots.length === 3 &&
+        parsed.slots.every((s) => s.kind === "miss");
+      if (allMiss && retryDepth < 1 && this.page) {
+        await sleep(400);
+        await this.page.mouse.wheel(0, -280).catch(() => {});
+        await sleep(300);
+        return this.scanOneFavoriteCalibRow(home, away, retryDepth + 1);
+      }
       return parsed;
     } catch {
       return { on_screen: false, slots: [], reason: raw.slice(0, 120) };
@@ -1620,6 +1684,28 @@ export class FBBrowserWorker {
     return false;
   }
 
+  /** place-bet 快路径：只切「我的关注」，不做整页来回滚动（calibrate 才需要扫全表）。 */
+  private async ensureMyFavoritesTabLight(): Promise<void> {
+    if (!this.page) return;
+    await this.setLocationHash("#/?type=-1&sportId=0");
+    await sleep(280);
+    const tab = this.page.getByText("我的关注", { exact: true }).first();
+    if (await tab.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await tab.click({ timeout: 3000 }).catch(() => {});
+    } else {
+      await this.page.evaluate(`(() => {
+        var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) {
+          var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+          if (t !== "我的关注") continue;
+          var el = w.currentNode.parentElement;
+          if (el && el.offsetParent) { el.click(); return; }
+        }
+      })()`);
+    }
+    await sleep(350);
+  }
+
   private async openFavoritesTab(): Promise<void> {
     if (!this.page) return;
     await this.setLocationHash("#/?type=-1&sportId=0");
@@ -1891,22 +1977,47 @@ export class FBBrowserWorker {
             }
             return col;
           }
+          function teamInText(team, hay) {
+            if (!team) return true;
+            var t = norm(team);
+            if (hay.indexOf(t) >= 0) return true;
+            var core = t.replace(/\\(女\\)/g, "");
+            if (core.length >= 2 && hay.indexOf(core) >= 0) return true;
+            if (t.length >= 4) {
+              for (var len = t.length; len >= 4; len--) {
+                if (hay.indexOf(t.slice(0, len)) >= 0) return true;
+              }
+            }
+            if (t.length >= 2 && hay.indexOf(t.slice(0, 2)) >= 0) return true;
+            return false;
+          }
           function findAnchor() {
-            var nh = norm(home), na = norm(away);
             var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
             var best = null, bestArea = 1e15;
+            var vh = window.innerHeight || 800;
             for (var ri = 0; ri < rows.length; ri++) {
               var el = rows[ri];
               if (!el.offsetParent || inSlip(el)) continue;
               var t = norm(el.innerText || "");
-              if (nh && t.indexOf(nh) < 0) continue;
-              if (na && t.indexOf(na) < 0) continue;
+              if (!teamInText(home, t)) continue;
+              if (away && !teamInText(away, t)) continue;
               var r = el.getBoundingClientRect();
               if (r.height < 36 || r.height > 280 || r.width < 120) continue;
+              if (r.bottom < 4 || r.top > vh - 4) continue;
               var area = r.width * r.height;
               if (area < bestArea) { best = el; bestArea = area; }
             }
             return best;
+          }
+          async function scrollListStep(dy) {
+            var best = null, bestDelta = 0;
+            document.querySelectorAll("div").forEach(function (el) {
+              var d = el.scrollHeight - el.clientHeight;
+              if (d > bestDelta && d > 48) { bestDelta = d; best = el; }
+            });
+            if (best) best.scrollTop += dy;
+            else window.scrollBy(0, dy);
+            await sleep(140);
           }
           function cellLocked(el) {
             var p = el;
@@ -2016,6 +2127,15 @@ export class FBBrowserWorker {
               await sleep(500);
               team = findAnchor();
             }
+            if (!team && !fastPin) {
+              await scrollListStep(-1200);
+              team = findAnchor();
+            }
+            var maxScroll = fastPin ? 8 : 22;
+            for (var scroll_i = 0; !team && scroll_i < maxScroll; scroll_i++) {
+              await scrollListStep(360);
+              team = findAnchor();
+            }
             if (!team) return "miss team=" + home + "|" + away;
             team.scrollIntoView({ block: "center" });
             await sleep(220);
@@ -2084,11 +2204,51 @@ export class FBBrowserWorker {
         reason: detail,
       };
     }
-    const slip = await page.locator(".menu-betting-box").first().innerText({ timeout: 1000 }).catch(() => "");
-    const compactSlip = slip.replace(/\s+/g, "");
-    const wantTeam = (selection === 2 ? away : home).replace(/\s+/g, "");
-    const ok = compactSlip.includes("确认投注") && compactSlip.includes(side) && (!wantTeam || compactSlip.includes(wantTeam));
-    const odds = (slip.match(/\d+\.\d{2}/) || [""])[0];
+    return this.readSlipPinPage(page, selection, home, away, detail);
+  }
+
+  private teamInSlipText(team: string, hay: string): boolean {
+    const t = team.replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")");
+    if (!t || t.length < 2) return true;
+    if (hay.includes(t)) return true;
+    const core = t.replace(/\(女\)/g, "");
+    if (core.length >= 3 && hay.includes(core)) return true;
+    for (let len = Math.min(t.length, 10); len >= 3; len--) {
+      if (hay.includes(t.slice(0, len))) return true;
+    }
+    return false;
+  }
+
+  private slipSelectionOk(slip: string, selection: number, home: string, away: string): boolean {
+    const compact = slip.replace(/\s+/g, "");
+    const nh = home.replace(/\s+/g, "");
+    const na = away.replace(/\s+/g, "");
+    if (nh && !this.teamInSlipText(nh, compact)) return false;
+    if (na && !this.teamInSlipText(na, compact)) return false;
+    if (!compact.includes("确认投注") && !compact.includes("投注成功")) return false;
+    const leg = slip.replace(/\r/g, "");
+    const legRe =
+      selection === 3
+        ? /和\s*[@＠]\s*\d+\.\d{2}/
+        : selection === 2
+          ? /客\s*[@＠]\s*\d+\.\d{2}/
+          : /主\s*[@＠]\s*\d+\.\d{2}/;
+    return legRe.test(leg);
+  }
+
+  private async readSlipPinPage(
+    page: Page,
+    selection: number,
+    home: string,
+    away: string,
+    detail = "",
+  ): Promise<FBTrioPage> {
+    const side: FBTrioPage["side"] = selection === 2 ? "客" : selection === 3 ? "和" : "主";
+    const label: FBTrioPage["label"] = selection === 2 ? "NO" : selection === 3 ? "和" : "YES";
+    const slip = await page.locator(".menu-betting-box").first().innerText({ timeout: 600 }).catch(() => "");
+    const ok = this.slipSelectionOk(slip, selection, home, away);
+    const oddsMatch = slip.match(/主\s*[@＠]\s*(\d+\.\d{2})|客\s*[@＠]\s*(\d+\.\d{2})|和\s*[@＠]\s*(\d+\.\d{2})/);
+    const odds = oddsMatch ? oddsMatch[1] || oddsMatch[2] || oddsMatch[3] || "" : (slip.match(/\d+\.\d{2}/) || [""])[0];
     wlog(`pin page sel=${selection} ${label} detail=${detail} slip=${ok ? side + " " + odds : "no"}`);
     return {
       selection_type: selection,
@@ -2098,6 +2258,87 @@ export class FBBrowserWorker {
       odds,
       reason: ok ? undefined : detail || "slip mismatch",
     };
+  }
+
+  /** Fire 只用 calibrate 写入内存的 click_x/y，禁止 DOM 扫盘。 */
+  private async fireFromCalibMemory(page: Page, calib: FBFavoriteCalibMatch, selectionType: number): Promise<FBTrioPage> {
+    const sel = selectionType;
+    const side: FBTrioPage["side"] = sel === 2 ? "客" : sel === 3 ? "和" : "主";
+    const label: FBTrioPage["label"] = sel === 2 ? "NO" : sel === 3 ? "和" : "YES";
+    const slot = calib.slots.find((s) => s.selection_type === sel);
+    if (!slot || slot.kind !== "odds" || slot.locked) {
+      return {
+        selection_type: sel,
+        label,
+        side,
+        ok: false,
+        odds: "",
+        reason: "calib slot missing or locked",
+      };
+    }
+    const cx = Number(slot.click_x ?? 0);
+    const cy = Number(slot.click_y ?? 0);
+    if (cx <= 0 || cy <= 0) {
+      return {
+        selection_type: sel,
+        label,
+        side,
+        ok: false,
+        odds: "",
+        reason: "calib click_x/y missing",
+      };
+    }
+    await this.ensureMyFavoritesTabLight();
+    const scrollTop = calib.list_scroll_top;
+    if (scrollTop != null && scrollTop >= 0) {
+      await page
+        .evaluate((top) => {
+          let best: Element | null = null;
+          let bestDelta = 0;
+          document.querySelectorAll("div").forEach((el) => {
+            const d = el.scrollHeight - el.clientHeight;
+            if (d > bestDelta && d > 48) {
+              bestDelta = d;
+              best = el;
+            }
+          });
+          const scrollEl = best as HTMLElement | null;
+          if (scrollEl) scrollEl.scrollTop = top;
+        }, scrollTop)
+        .catch(() => {});
+      await sleep(160);
+    }
+    const clickAt = async () => {
+      await page.mouse.click(cx, cy).catch(() => {});
+      await sleep(120);
+      return this.readSlipPinPage(page, sel, calib.home, calib.away, `mem@${cx},${cy}`);
+    };
+    let pin = await clickAt();
+    if (!pin.ok && scrollTop == null) {
+      await page
+        .evaluate((targetY) => {
+          const vh = window.innerHeight || 800;
+          const dy = Math.round(targetY - vh / 2);
+          if (Math.abs(dy) < 50) return;
+          let best: Element | null = null;
+          let bestDelta = 0;
+          document.querySelectorAll("div").forEach((el) => {
+            const d = el.scrollHeight - el.clientHeight;
+            if (d > bestDelta && d > 48) {
+              bestDelta = d;
+              best = el;
+            }
+          });
+          const scrollEl = best as HTMLElement | null;
+          if (scrollEl) scrollEl.scrollTop += dy;
+          else window.scrollBy(0, dy);
+        }, cy)
+        .catch(() => {});
+      await sleep(130);
+      pin = await clickAt();
+    }
+    wlog(`fire mem-calib match=${calib.match_id} sel=${sel} ok=${pin.ok}`);
+    return pin;
   }
 
   private async prewarmInner(req: FBPrewarmReq): Promise<{ ok: boolean; url: string; reason?: string }> {
@@ -2265,73 +2506,57 @@ export class FBBrowserWorker {
       }
       const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
       const calib = this.favoritesCalib.get(req.match_id);
-      const useFast = Boolean(calib?.on_screen);
-      let home = "";
-      let away = "";
-      if (calib?.on_screen) {
-        home = calib.home;
-        away = calib.away;
-        this.jumpTeamNames.set(req.match_id, [home, away]);
-      } else {
-        let named = this.jumpTeamNames.get(req.match_id);
-        if (!named) {
-          const looked = await this.lookupFavoriteMatch(req.match_id);
-          if (looked.home && looked.away) {
-            named = [looked.home, looked.away];
-            this.jumpTeamNames.set(req.match_id, named);
-          }
-        }
-        home = named?.[0] || "";
-        away = named?.[1] || "";
-      }
-      if (!home) {
+      if (!calib?.on_screen) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "MATCH_NAME_MISSING",
-          reject_reason: `could not resolve team names for match ${req.match_id}`,
+          reject_code: "CALIB_REQUIRED",
+          reject_reason:
+            "no calibrate cache for match; POST /v1/fb/calibrate-favorites first — place-bet uses memory click_x/y only",
         });
       }
+      const home = calib.home;
+      const away = calib.away;
+      this.jumpTeamNames.set(req.match_id, [home, away]);
       const tFire = Date.now();
       await this.dismissBetReceipt(this.page);
-      wlog(`fire switch match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side} fast=${useFast}`);
-      if (useFast) {
-        const slot = calib?.slots.find((s) => s.selection_type === req.selection_type);
-        if (slot?.locked || slot?.kind === "lock" || slot?.kind === "miss") {
-          return this.finish(req, timing, {
-            status: "REJECTED_PRECHECK",
-            platform_order_id: "",
-            accepted_odds: 0,
-            accepted_stake: 0,
-            reject_code: "MARKET_LOCKED",
-            reject_reason: "calibrated slot is locked (封盘)",
-          });
-        }
-      } else {
-        const lockSnap = await this.checkMarketLockedInner({
-          match_id: req.match_id,
-          market_id: req.market_id,
-          market_type: req.market_type,
-          period: req.period,
-          selection_type: req.selection_type,
+      wlog(`fire mem match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side} calib_age_ms=${Date.now() - this.favoritesCalibAtMs}`);
+      const slot = calib.slots.find((s) => s.selection_type === req.selection_type);
+      if (!slot || slot.kind === "miss" || slot.kind === "lock" || slot.locked) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "MARKET_LOCKED",
+          reject_reason: "calibrated slot missing or locked",
         });
-        if (lockSnap.locked) {
-          return this.finish(req, timing, {
-            status: "REJECTED_PRECHECK",
-            platform_order_id: "",
-            accepted_odds: 0,
-            accepted_stake: 0,
-            reject_code: "MARKET_LOCKED",
-            reject_reason: lockSnap.reason || "1X2 selection is locked (封盘)",
-          });
-        }
       }
-      let pinned = await this.pinOutcome(this.page, req.selection_type, home, away, useFast);
-      if (!pinned.ok && useFast) {
-        wlog(`fast pin miss match=${req.match_id} fallback slow`);
-        pinned = await this.pinOutcome(this.page, req.selection_type, home, away, false);
+      let pinned: FBTrioPage;
+      const sideLabel: FBTrioPage["label"] =
+        req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
+      const sideName: FBTrioPage["side"] =
+        req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";
+      if (await this.slipReadyFor(req) && (await this.slipHasMarker(req.selection_type))) {
+        wlog(`place-bet slip cache hit match=${req.match_id} sel=${req.selection_type}`);
+        pinned = await this.readSlipPinPage(
+          this.page,
+          req.selection_type,
+          home,
+          away,
+          "slip-cache",
+        );
+      } else {
+        pinned = await this.fireFromCalibMemory(this.page, calib, req.selection_type);
+        if (pinned.ok) {
+          this.slipPinned = {
+            matchId: req.match_id,
+            selection: req.selection_type,
+            atMs: Date.now(),
+          };
+        }
       }
       if (!pinned.ok) {
         const locked = (pinned.reason || "").startsWith("locked=");
@@ -2344,12 +2569,37 @@ export class FBBrowserWorker {
           reject_reason: locked ? "1X2 selection is locked (封盘)" : pinned.reason || `failed to switch ${side} on favorites page`,
         });
       }
+      const slipOddsNum = Number(pinned.odds);
+      const calibOddsNum = Number(slot.odds);
+      if (slipOddsNum > 1 && calibOddsNum > 1 && Math.abs(slipOddsNum - calibOddsNum) > 0.2) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "SLIP_WRONG_SELECTION",
+          reject_reason: `slip odds ${slipOddsNum} != calib ${calibOddsNum} (mis-click / stale coords)`,
+        });
+      }
+      if (slipOddsNum > 1 && req.min_odds > 1 && slipOddsNum + 1e-6 < req.min_odds) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "ODDS_BELOW_MIN",
+          reject_reason: `slip odds ${slipOddsNum} < min_odds ${req.min_odds}`,
+        });
+      }
       timing.nav_done_ms = Date.now();
       timing.quote_verified_ms = timing.nav_done_ms;
       const fired = await this.fastSubmitSlip(req.stake, req.selection_type, this.page);
       timing.submit_click_ms = Date.now();
       wlog(`fire ${fired} client=${req.client_order_id} ${side} odds=${pinned.odds} ms=${Date.now() - tFire}`);
       if (fired === "confirmed" || fired === "clicked") {
+        if (fired === "confirmed") {
+          this.slipPinned = null;
+        }
         return this.finish(req, timing, {
           status: fired === "confirmed" ? "CONFIRMED" : "PENDING_CONFIRM",
           platform_order_id: `DOM_${req.client_order_id}`,
