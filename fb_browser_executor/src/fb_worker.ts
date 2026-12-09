@@ -857,7 +857,8 @@ export class FBBrowserWorker {
         return { ok: false, matches: [], cached_count: 0, reason: "could not resolve favorite match names" };
       }
       await this.openFavoritesTab();
-      const scanned = await this.scanAllFavoriteCalibRows(roster);
+      const ordered = await this.orderFavoritesRoster(roster);
+      const scanned = await this.scanAllFavoriteCalibRows(ordered);
       const outMatches: FBFavoriteCalibMatch[] = [];
       this.favoritesCalib.clear();
       for (const m of scanned) {
@@ -872,11 +873,27 @@ export class FBBrowserWorker {
           slots: m.slots || [],
           reason: m.reason,
         };
+        const vpH = Number(await this.page.evaluate(`window.innerHeight || 800`)) || 800;
+        const slotInViewport = (s: FBFavoriteCalibSlot) => {
+          const x = Number(s.click_x ?? 0);
+          const y = Number(s.click_y ?? 0);
+          return x > 8 && y > 8 && y < vpH - 8;
+        };
+        const hasOddsSlot = (m.slots || []).some((s) => {
+          const priced = s.kind === "odds" || (typeof s.odds === "string" && /^\\d+\\.\\d{2}$/.test(s.odds));
+          return priced && !s.locked && slotInViewport(s);
+        });
+        if (m.on_screen && !hasOddsSlot) {
+          entry.on_screen = false;
+          entry.reason = [m.reason, "no usable 1X2 odds coords"].filter(Boolean).join("; ");
+        }
         outMatches.push(entry);
-        if (m.on_screen) this.favoritesCalib.set(m.match_id, entry);
+        if (entry.on_screen && hasOddsSlot) this.favoritesCalib.set(m.match_id, entry);
       }
       this.favoritesCalibAtMs = Date.now();
       wlog(`calibrate favorites cached=${this.favoritesCalib.size} ids=${[...this.favoritesCalib.keys()].join(",")}`);
+      await this.favoritesListScrollTo(0);
+      await sleep(280);
       return {
         ok: this.favoritesCalib.size > 0,
         url: this.page.url(),
@@ -890,6 +907,51 @@ export class FBBrowserWorker {
       this.busy = false;
       this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
     }
+  }
+
+  private async orderFavoritesRoster(
+    roster: Array<{ id: number; home: string; away: string; league: string }>,
+  ): Promise<Array<{ id: number; home: string; away: string; league: string }>> {
+    if (!this.page || !roster.length) return roster;
+    const ranked: Array<{ id: number; top: number }> = [];
+    for (const row of roster) {
+      const raw = String(
+        await this.page.evaluate(
+          `((home, away, league) => {
+            function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+            function teamInText(team, hay) {
+              if (!team) return true;
+              var t = norm(team);
+              if (hay.indexOf(t) >= 0) return true;
+              if (t.length >= 3 && hay.indexOf(t.slice(0, 3)) >= 0) return true;
+              return false;
+            }
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+            var best = null, bestTop = 1e15;
+            for (var i = 0; i < rows.length; i++) {
+              var el = rows[i];
+              if (!el.offsetParent) continue;
+              var t = norm(el.innerText || "");
+              if (!teamInText(home, t) || (away && !teamInText(away, t))) continue;
+              var r = el.getBoundingClientRect();
+              if (r.height < 28 || r.width < 80) continue;
+              if (r.top < bestTop) { bestTop = r.top; best = el; }
+            }
+            return JSON.stringify({ top: best ? bestTop : 1e9 });
+          })(${JSON.stringify(row.home)}, ${JSON.stringify(row.away)}, ${JSON.stringify(row.league)})`,
+        ),
+      );
+      let top = 1e9;
+      try {
+        top = Number(JSON.parse(raw).top) || 1e9;
+      } catch {
+        top = 1e9;
+      }
+      ranked.push({ id: row.id, top });
+    }
+    ranked.sort((a, b) => a.top - b.top);
+    const byId = new Map(roster.map((r) => [r.id, r]));
+    return ranked.map((r) => byId.get(r.id)!).filter(Boolean);
   }
 
   private async scanAllFavoriteCalibRows(
@@ -906,6 +968,14 @@ export class FBBrowserWorker {
     }>
   > {
     if (!this.page) return [];
+    await this.setLocationHash("#/?type=-1&sportId=0");
+    await sleep(350);
+    await this.page
+      .getByText("我的关注", { exact: true })
+      .first()
+      .click({ timeout: 4000 })
+      .catch(() => {});
+    await sleep(500);
     await this.favoritesListScrollTo(0);
     await sleep(250);
     const out: Array<{
@@ -918,30 +988,47 @@ export class FBBrowserWorker {
       reason?: string;
     }> = [];
     const coordSeen = new Map<string, number>();
+    const oddsSeen = new Map<string, number>();
+    let scrollCursor = 0;
+    await this.favoritesListScrollTo(0);
+    await sleep(220);
     for (const row of roster) {
-      let one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+      let one = await this.scanOneFavoriteCalibRow(row.home, row.away, row.league);
+      if (!one.on_screen) {
+        for (let i = 0; i < 24 && scrollCursor < 24; i++) {
+          await this.favoritesListScrollBy(320);
+          scrollCursor++;
+          await sleep(150);
+          one = await this.scanOneFavoriteCalibRow(row.home, row.away, row.league);
+          if (one.on_screen) break;
+        }
+      }
       if (!one.on_screen) {
         await this.favoritesListScrollTo(0);
+        scrollCursor = 0;
         await sleep(200);
-        for (let i = 0; i < 22; i++) {
-          one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+        for (let i = 0; i < 28; i++) {
+          one = await this.scanOneFavoriteCalibRow(row.home, row.away, row.league);
           if (one.on_screen) break;
-          await this.favoritesListScrollBy(380);
-          await sleep(160);
+          await this.favoritesListScrollBy(320);
+          scrollCursor++;
+          await sleep(150);
         }
       }
       let onScreen = one.on_screen;
       let reason = one.reason;
       const slotSig = (m: typeof one) =>
-        `${m.list_scroll_top ?? -1}:${m.slots.map((s) => `${s.click_x},${s.click_y}`).join("|")}`;
+        `${m.list_scroll_top ?? -1}|${m.slots.map((s) => `${s.click_x},${s.click_y}`).join("|")}`;
+      const oddsSig = (m: typeof one) =>
+        `${m.list_scroll_top ?? -1}|${m.slots.map((s) => `${s.odds || ""}@${s.click_y ?? 0}`).join(",")}`;
       if (onScreen && one.slots.length) {
         let sig = slotSig(one);
         let prev = coordSeen.get(sig);
         if (prev != null && prev !== row.id) {
-          for (let ri = 0; ri < 6; ri++) {
-            await this.favoritesListScrollBy(220);
-            await sleep(180);
-            one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+          for (let ri = 0; ri < 10; ri++) {
+            await this.favoritesListScrollBy(360);
+            await sleep(200);
+            one = await this.scanOneFavoriteCalibRow(row.home, row.away, row.league);
             if (!one.on_screen) continue;
             sig = slotSig(one);
             prev = coordSeen.get(sig);
@@ -962,6 +1049,31 @@ export class FBBrowserWorker {
           reason = reason || "calib row not found after scroll";
         }
       }
+      if (onScreen && one.slots.length) {
+        let fp = oddsSig(one);
+        let oddsDup = oddsSeen.get(fp);
+        if (oddsDup != null && oddsDup !== row.id) {
+          for (let ri = 0; ri < 8; ri++) {
+            await this.favoritesListScrollBy(240);
+            await sleep(200);
+            one = await this.scanOneFavoriteCalibRow(row.home, row.away, row.league);
+            if (!one.on_screen) continue;
+            fp = oddsSig(one);
+            oddsDup = oddsSeen.get(fp);
+            if (oddsDup == null || oddsDup === row.id) break;
+          }
+        }
+        if (one.on_screen && one.slots.length) {
+          fp = oddsSig(one);
+          oddsDup = oddsSeen.get(fp);
+          if (oddsDup != null && oddsDup !== row.id) {
+            onScreen = false;
+            reason = `calib odds fingerprint collide with match ${oddsDup}`;
+          } else if (onScreen) {
+            oddsSeen.set(fp, row.id);
+          }
+        }
+      }
       out.push({
         match_id: row.id,
         home: row.home,
@@ -971,6 +1083,11 @@ export class FBBrowserWorker {
         slots: one.slots,
         reason,
       });
+      if (onScreen) {
+        await this.favoritesListScrollBy(200);
+        scrollCursor++;
+        await sleep(120);
+      }
     }
     return out;
   }
@@ -978,12 +1095,13 @@ export class FBBrowserWorker {
   private async scanOneFavoriteCalibRow(
     home: string,
     away: string,
+    league = "",
     retryDepth = 0,
   ): Promise<{ on_screen: boolean; list_scroll_top?: number; slots: FBFavoriteCalibSlot[]; reason?: string }> {
     if (!this.page) return { on_screen: false, slots: [], reason: "no page" };
     const raw = String(
       await this.page.evaluate(
-      `((home, away) => {
+      `((home, away, league) => {
           function norm(s) {
             return String(s || "")
               .replace(/\\s+/g, "")
@@ -999,6 +1117,20 @@ export class FBBrowserWorker {
             if (core.length >= 3 && hay.indexOf(core) >= 0) return true;
             for (var len = Math.min(t.length, 10); len >= 3; len--) {
               if (hay.indexOf(t.slice(0, len)) >= 0) return true;
+            }
+            return false;
+          }
+          function teamInTextStrict(team, hay) {
+            if (!team) return true;
+            var t = norm(team);
+            if (t.length < 2) return false;
+            if (hay.indexOf(t) >= 0) return true;
+            var core = t.replace(/\\(女\\)/g, "");
+            if (core.length >= 4 && hay.indexOf(core) >= 0) return true;
+            if (t.length >= 5) {
+              for (var len = Math.min(t.length, 8); len >= 5; len--) {
+                if (hay.indexOf(t.slice(0, len)) >= 0) return true;
+              }
             }
             return false;
           }
@@ -1019,23 +1151,64 @@ export class FBBrowserWorker {
             }
             return false;
           }
-          function findAnchor(home, away) {
+          function leagueInText(league, hay) {
+            var ln = norm(league);
+            if (!ln || ln.length < 2) return true;
+            if (hay.indexOf(ln) >= 0) return true;
+            for (var len = Math.min(ln.length, 8); len >= 2; len--) {
+              if (hay.indexOf(ln.slice(0, len)) >= 0) return true;
+            }
+            return false;
+          }
+          function findAnchor(home, away, league) {
             var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
-            var best = null, bestArea = 1e15;
+            var cands = [];
             var vh = window.innerHeight || 800;
             for (var ri = 0; ri < rows.length; ri++) {
               var el = rows[ri];
               if (!el.offsetParent || inSlip(el)) continue;
               var t = norm(el.innerText || "");
-              if (!teamInText(home, t)) continue;
-              if (away && !teamInText(away, t)) continue;
+              if (!teamInTextStrict(home, t)) continue;
+              if (away && !teamInTextStrict(away, t)) continue;
               var r = el.getBoundingClientRect();
-              if (r.width < 100 || r.height < 24) continue;
+              if (r.height < 36 || r.height > 160 || r.width < 120) continue;
               if (r.bottom < 4 || r.top > vh - 4) continue;
-              var area = r.width * r.height;
-              if (area < bestArea) { best = el; bestArea = area; }
+              cands.push({ el: el, area: r.width * r.height, t: t });
             }
-            return best;
+            if (!cands.length) return null;
+            if (league && cands.length > 1) {
+              var withLeague = cands.filter(function (c) { return leagueInText(league, c.t); });
+              if (withLeague.length) cands = withLeague;
+            }
+            cands.sort(function (a, b) { return a.area - b.area; });
+            return cands[0].el;
+          }
+          function columnFromRowTree(teamEl) {
+            var box = teamEl;
+            for (var up = 0; up < 10 && box; up++) {
+              var nodes = box.querySelectorAll("div, span");
+              var n = nodes.length < 80 ? nodes.length : 80;
+              for (var i = 0; i < n; i++) {
+                var node = nodes[i];
+                if (node.children.length < 1 || node.children.length > 10) continue;
+                var tx = node.textContent || "";
+                if (tx.length < 8 || tx.length > 96) continue;
+                var nums = tx.match(/\\d+\\.\\d{2}/g);
+                if (!nums || nums.length < 3) continue;
+                var leaves = [];
+                var lw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+                var ls = 0;
+                while (lw.nextNode() && ls++ < 24) {
+                  var v = (lw.currentNode.nodeValue || "").trim();
+                  if (/^\\d+\\.\\d{2}$/.test(v) && lw.currentNode.parentElement) {
+                    leaves.push({ el: lw.currentNode.parentElement, v: v });
+                  }
+                }
+                if (leaves.length >= 3) return leaves.slice(0, 3);
+              }
+              box = box.parentElement;
+            }
+            return [];
           }
           function columnWithLocks(teamEl) {
             var tr = teamEl.getBoundingClientRect();
@@ -1048,15 +1221,11 @@ export class FBBrowserWorker {
               var el = w.currentNode.parentElement;
               if (!el || !el.offsetParent || inSlip(el)) continue;
               var hr = el.getBoundingClientRect();
-              if (hr.bottom > tr.top + 40) continue;
-              // 关注列表同联赛多行共用表头，末行距「独赢」可能超过 200px
+              if (hr.bottom > tr.top + 24) continue;
               if (hr.bottom < tr.top - 520) continue;
-              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2, gap: tr.top - hr.bottom });
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
             }
-            headers.sort(function (a, b) {
-              if (a.gap !== b.gap) return a.gap - b.gap;
-              return b.bottom - a.bottom;
-            });
+            headers.sort(function (a, b) { return b.bottom - a.bottom; });
             var header = headers[0];
             if (!header) return [];
             var slots = [];
@@ -1068,8 +1237,8 @@ export class FBBrowserWorker {
               var node = ow.currentNode.parentElement;
               if (!node || !node.offsetParent || inSlip(node)) continue;
               var r = node.getBoundingClientRect();
-              if (r.top < tr.top - 20 || r.top > tr.top + 150) continue;
-              if (Math.abs((r.left + r.width / 2) - header.hc) > 72) continue;
+              if (r.top < tr.top - 16 || r.top > tr.top + 130) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
               slots.push({ y: r.top, kind: "odds", el: node, v: v });
             }
             var locks = document.querySelectorAll(".is-lock, i.icon-lock");
@@ -1078,8 +1247,8 @@ export class FBBrowserWorker {
               var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
               if (!host || !host.offsetParent || inSlip(host)) continue;
               var lr = host.getBoundingClientRect();
-              if (lr.top < tr.top - 20 || lr.top > tr.top + 150) continue;
-              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 72) continue;
+              if (lr.top < tr.top - 16 || lr.top > tr.top + 130) continue;
+              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 56) continue;
               slots.push({ y: lr.top, kind: "lock", el: host, v: "" });
             }
             slots.sort(function (a, b) { return a.y - b.y; });
@@ -1094,29 +1263,58 @@ export class FBBrowserWorker {
           }
           var labels = ["YES", "NO", "和"];
           var sides = ["主", "客", "和"];
-          var anchor = findAnchor(home, away);
+          var anchor = findAnchor(home, away, league);
           if (!anchor) {
             return JSON.stringify({ on_screen: false, slots: [], reason: "row not visible" });
           }
           anchor.scrollIntoView({ block: "center" });
-          anchor = findAnchor(home, away) || anchor;
+          anchor = findAnchor(home, away, league) || anchor;
+          var anchorHay = norm(anchor.innerText || "");
+          if (!teamInTextStrict(home, anchorHay) || (away && !teamInTextStrict(away, anchorHay))) {
+            return JSON.stringify({ on_screen: false, slots: [], reason: "row team verify failed" });
+          }
+          function cellLocked(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              if (p.classList && p.classList.contains("is-lock")) return true;
+              if (p.querySelector && p.querySelector(".icon-lock")) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
           function buildSlots(anchorEl) {
             var col = columnWithLocks(anchorEl);
+            var domOrder = false;
+            if (col.length < 3) {
+              var treeCol = columnFromRowTree(anchorEl);
+              if (treeCol.length >= 3) {
+                domOrder = true;
+                col = treeCol.map(function (c, idx) {
+                  return { y: idx, kind: cellLocked(c.el) ? "lock" : "odds", el: c.el, v: c.v };
+                });
+              }
+            }
             var slots = [];
             for (var si = 1; si <= 3; si++) {
-              var cell = col[si - 1];
-              if (!cell) {
+              var pick = domOrder ? (si === 2 ? col[2] : si === 3 ? col[1] : col[0]) : col[si - 1];
+              if (!pick) {
                 slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
                 continue;
               }
-              var br = cell.el.getBoundingClientRect();
+              var br = pick.el.getBoundingClientRect();
+              var kind = pick.kind;
+              if (pick.v && /^\\d+\\.\\d{2}$/.test(pick.v)) {
+                kind = "odds";
+              } else if (cellLocked(pick.el)) {
+                kind = "lock";
+              }
               slots.push({
                 selection_type: si,
                 label: labels[si - 1],
                 side: sides[si - 1],
-                kind: cell.kind,
-                locked: cell.kind === "lock",
-                odds: cell.v || "",
+                kind: kind,
+                locked: kind === "lock",
+                odds: pick.v || "",
                 click_x: Math.round(br.left + br.width / 2),
                 click_y: Math.round(br.top + br.height / 2),
               });
@@ -1127,7 +1325,12 @@ export class FBBrowserWorker {
           var allMiss = slots.length === 3 && slots.every(function (s) { return s.kind === "miss"; });
           if (allMiss) {
             anchor.scrollIntoView({ block: "start" });
-            anchor = findAnchor(home, away) || anchor;
+            anchor = findAnchor(home, away, league) || anchor;
+            slots = buildSlots(anchor);
+          }
+          if (slots.every(function (s) { return s.kind === "miss"; })) {
+            anchor.scrollIntoView({ block: "end" });
+            anchor = findAnchor(home, away, league) || anchor;
             slots = buildSlots(anchor);
           }
           var reason = "";
@@ -1140,7 +1343,7 @@ export class FBBrowserWorker {
             reason: reason,
             list_scroll_top: listScrollTop(),
           });
-        })(${JSON.stringify(home)}, ${JSON.stringify(away)})`,
+        })(${JSON.stringify(home)}, ${JSON.stringify(away)}, ${JSON.stringify(league)})`,
       ),
     );
     try {
@@ -1154,11 +1357,12 @@ export class FBBrowserWorker {
         parsed.on_screen &&
         parsed.slots.length === 3 &&
         parsed.slots.every((s) => s.kind === "miss");
-      if (allMiss && retryDepth < 1 && this.page) {
-        await sleep(400);
-        await this.favoritesListScrollBy(-280);
-        await sleep(300);
-        return this.scanOneFavoriteCalibRow(home, away, retryDepth + 1);
+      if (allMiss && retryDepth < 3 && this.page) {
+        await sleep(350);
+        const nudge = retryDepth === 0 ? -200 : retryDepth === 1 ? 140 : -100;
+        await this.favoritesListScrollBy(nudge);
+        await sleep(280);
+        return this.scanOneFavoriteCalibRow(home, away, league, retryDepth + 1);
       }
       return parsed;
     } catch {
@@ -1761,15 +1965,9 @@ export class FBBrowserWorker {
         }
       })()`);
     }
-    await sleep(1200);
-    for (let s = 0; s < 6; s++) {
-      await this.page.mouse.wheel(0, 520);
-      await sleep(120);
-    }
-    for (let s = 0; s < 6; s++) {
-      await this.page.mouse.wheel(0, -520);
-      await sleep(120);
-    }
+    await sleep(900);
+    await this.favoritesListScrollTo(0);
+    await sleep(200);
   }
 
   private async verifyMatchesOnFavoritesPage(
