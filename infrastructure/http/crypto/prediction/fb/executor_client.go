@@ -128,13 +128,15 @@ func (c *ExecutorClient) doJSONWithClient(ctx context.Context, hc *http.Client, 
 	if err != nil {
 		return fmt.Errorf("read fb executor response: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("fb executor HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
-	}
 	if dst != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, dst); err != nil {
-			return fmt.Errorf("decode fb executor response: %w (body=%s)", err, string(data))
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return fmt.Errorf("decode fb executor response: %w (body=%s)", err, string(data))
+			}
 		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("fb executor HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	return nil
 }

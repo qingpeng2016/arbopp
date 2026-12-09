@@ -101,12 +101,12 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 		defer cancel()
 		out, err := e.fbExecutor.CalibrateFavorites(ctx)
-		if err == nil && out.OK {
+		if out.OK {
 			memCached, applied := e.applyFBCalibrateResp(out)
 			if !applied {
 				e.notifyFBCalibrateFailed(
 					parent,
-					errors.New(fmt.Sprintf("校准未扫全%d场，未覆盖策略内存（仍用上轮坐标）；executor cached=%d", len(out.Matches), out.CachedCount)),
+					errors.New(fmt.Sprintf("校准结果未写入策略内存（仍用上轮坐标）；executor cached=%d", out.CachedCount)),
 					out,
 				)
 				return
@@ -121,33 +121,34 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 	}()
 }
 
+func fbMatchTradableForCache(m httpentity.FBFavoriteCalibMatch) bool {
+	if !m.OnScreen {
+		return false
+	}
+	for _, s := range m.Slots {
+		if s.Kind == "odds" && !s.Locked && (s.ClickX > 0 || s.ClickY > 0) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Entry) applyFBCalibrateResp(out httpentity.FBCalibrateFavoritesResp) (memoryCount int, applied bool) {
-	if e == nil {
+	if e == nil || !out.OK {
 		return 0, false
 	}
-	total := len(out.Matches)
 	now := time.Now()
-	next := make(map[int64]httpentity.FBFavoriteCalibMatch, len(out.Matches))
+	next := make(map[int64]httpentity.FBFavoriteCalibMatch, out.CachedCount+1)
 	for _, m := range out.Matches {
-		if !m.OnScreen || len(m.Slots) < 3 {
-			continue
-		}
-		ready := false
-		for _, s := range m.Slots {
-			if s.Kind != "miss" && (s.ClickX > 0 || s.ClickY > 0) {
-				ready = true
-				break
-			}
-		}
-		if !ready {
+		if !fbMatchTradableForCache(m) {
 			continue
 		}
 		next[m.MatchID] = m
 	}
-	e.fbCacheMu.RLock()
-	prevN := len(e.fbFavoriteByMatch)
-	e.fbCacheMu.RUnlock()
-	if total > 0 && len(next) < total {
+	if len(next) != out.CachedCount {
+		e.fbCacheMu.RLock()
+		prevN := len(e.fbFavoriteByMatch)
+		e.fbCacheMu.RUnlock()
 		return prevN, false
 	}
 	e.fbCacheMu.Lock()
@@ -265,7 +266,7 @@ func (e *Entry) fbFirePrecheckOutcome(oc *persistententity.MarketOutcome) (block
 			break
 		}
 	}
-	if slot == nil || slot.Kind == "miss" || (slot.ClickX <= 0 && slot.ClickY <= 0) {
+	if slot == nil || slot.Kind == "miss" || slot.Kind == "lock" || slot.Locked || (slot.ClickX <= 0 && slot.ClickY <= 0) {
 		return true, "fb_calibrate_slot_missing"
 	}
 	key := fbLockKey(cfg.MatchID, cfg.Selection)
@@ -370,36 +371,27 @@ func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBC
 	e.fbCalibOKNotifyAt = time.Now()
 	e.fbCalibMu.Unlock()
 
-	total := len(out.Matches)
-	var onScreenN int
-	for _, m := range out.Matches {
-		if m.OnScreen {
-			onScreenN++
-		}
+	total := out.FavoritesTotal
+	if total <= 0 {
+		total = len(out.Matches)
 	}
-	partial := total > 0 && (out.CachedCount < total || memoryCached < total)
 	title := "差异报价 FB内存坐标已更新"
-	if partial {
-		title = "差异报价 FB内存坐标部分更新"
-	}
 	fields := []notification.FieldPair{
 		{Key: "favorites_total", Value: strconv.Itoa(total)},
-		{Key: "executor_cached", Value: strconv.Itoa(out.CachedCount)},
+		{Key: "tradable_cached", Value: strconv.Itoa(out.CachedCount)},
+		{Key: "locked_skipped", Value: strconv.Itoa(out.LockedSkipCount)},
 		{Key: "strategy_memory", Value: strconv.Itoa(memoryCached)},
-		{Key: "on_screen", Value: strconv.Itoa(onScreenN)},
 		{Key: "interval_sec", Value: strconv.FormatFloat(e.Params().FBCalibrateIntervalSec, 'f', 0, 64)},
-	}
-	if partial {
-		fields = append(fields, notification.FieldPair{
-			Key:   "warn",
-			Value: "executor 当次未扫全收藏；检查校准周期与 executor 列表是否回到顶部",
-		})
 	}
 	var lines []string
 	for _, m := range out.Matches {
 		tag := "OK"
 		if !m.OnScreen {
-			tag = "FAIL"
+			if strings.Contains(m.Reason, "market_locked_skip") {
+				tag = "LOCK"
+			} else {
+				tag = "FAIL"
+			}
 		}
 		line := formatFBCalibMatchPositions(m)
 		if !m.OnScreen && strings.TrimSpace(m.Reason) != "" {

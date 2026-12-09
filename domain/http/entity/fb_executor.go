@@ -136,11 +136,13 @@ type FBMarketLockResp struct {
 }
 
 type FBCalibrateFavoritesResp struct {
-	OK          bool                   `json:"ok"`
-	URL         string                 `json:"url,omitempty"`
-	Matches     []FBFavoriteCalibMatch `json:"matches"`
-	CachedCount int                    `json:"cached_count"`
-	Reason      string                 `json:"reason,omitempty"`
+	OK              bool                   `json:"ok"`
+	URL             string                 `json:"url,omitempty"`
+	Matches         []FBFavoriteCalibMatch `json:"matches"`
+	CachedCount     int                    `json:"cached_count"`
+	FavoritesTotal  int                    `json:"favorites_total,omitempty"`
+	LockedSkipCount int                    `json:"locked_skip_count,omitempty"`
+	Reason          string                 `json:"reason,omitempty"`
 }
 
 type FBExecutorHealthResp struct {

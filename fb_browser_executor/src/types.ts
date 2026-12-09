@@ -132,7 +132,12 @@ export interface FBCalibrateFavoritesResp {
   ok: boolean;
   url?: string;
   matches: FBFavoriteCalibMatch[];
+  /** 已写入 executor 缓存、可下单的场次数（不含锁盘跳过） */
   cached_count: number;
+  /** localStorage 收藏总数 */
+  favorites_total?: number;
+  /** 独赢全锁、未计入 cached 的场次数 */
+  locked_skip_count?: number;
   reason?: string;
 }
 

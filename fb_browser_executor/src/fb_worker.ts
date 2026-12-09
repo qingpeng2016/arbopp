@@ -863,58 +863,71 @@ export class FBBrowserWorker {
       const outMatches: FBFavoriteCalibMatch[] = [];
       const prevCalib = new Map(this.favoritesCalib);
       this.favoritesCalib.clear();
+      const vpH = Number(await this.page.evaluate(`window.innerHeight || 800`)) || 800;
+      const slotInViewport = (s: FBFavoriteCalibSlot) => {
+        const x = Number(s.click_x ?? 0);
+        const y = Number(s.click_y ?? 0);
+        return x > 8 && y > 8 && y < vpH - 8;
+      };
+      const hasUsableOdds = (slots: FBFavoriteCalibSlot[]) =>
+        (slots || []).some((s) => {
+          const priced = s.kind === "odds" || (typeof s.odds === "string" && /^\d+\.\d{2}$/.test(s.odds));
+          return priced && !s.locked && slotInViewport(s);
+        });
+      const all1X2Locked = (slots: FBFavoriteCalibSlot[]) =>
+        (slots || []).length >= 3 && (slots || []).every((s) => s.kind === "lock" || s.locked);
+
+      let lockedSkipCount = 0;
+      let scanFailCount = 0;
       for (const m of scanned) {
         const meta = roster.find((r) => r.id === m.match_id);
+        const slots = m.slots || [];
+        const tradable = m.on_screen && hasUsableOdds(slots);
+        const lockedSkip = !tradable && all1X2Locked(slots);
         const entry: FBFavoriteCalibMatch = {
           match_id: m.match_id,
           home: m.home,
           away: m.away,
           league: meta?.league,
-          on_screen: m.on_screen,
+          on_screen: tradable,
           list_scroll_top: m.list_scroll_top,
-          slots: m.slots || [],
+          slots,
           reason: m.reason,
         };
-        const vpH = Number(await this.page.evaluate(`window.innerHeight || 800`)) || 800;
-        const slotInViewport = (s: FBFavoriteCalibSlot) => {
-          const x = Number(s.click_x ?? 0);
-          const y = Number(s.click_y ?? 0);
-          return x > 8 && y > 8 && y < vpH - 8;
-        };
-        const hasOddsSlot = (m.slots || []).some((s) => {
-          const priced = s.kind === "odds" || (typeof s.odds === "string" && /^\\d+\\.\\d{2}$/.test(s.odds));
-          return priced && !s.locked && slotInViewport(s);
-        });
-        if (m.on_screen && !hasOddsSlot) {
+        if (tradable) {
+          this.favoritesCalib.set(m.match_id, entry);
+        } else if (lockedSkip) {
+          lockedSkipCount++;
+          entry.on_screen = false;
+          entry.reason = "market_locked_skip";
+        } else {
+          scanFailCount++;
           entry.on_screen = false;
           entry.reason = [m.reason, "no usable 1X2 odds coords"].filter(Boolean).join("; ");
         }
         outMatches.push(entry);
-        if (entry.on_screen && hasOddsSlot) this.favoritesCalib.set(m.match_id, entry);
       }
       this.favoritesCalibAtMs = Date.now();
-      wlog(`calibrate favorites cached=${this.favoritesCalib.size} ids=${[...this.favoritesCalib.keys()].join(",")}`);
+      wlog(
+        `calibrate favorites cached=${this.favoritesCalib.size} locked_skip=${lockedSkipCount} scan_fail=${scanFailCount} ids=${[...this.favoritesCalib.keys()].join(",")}`,
+      );
       await this.favoritesListHardResetTop();
-      const want = roster.length;
       const got = this.favoritesCalib.size;
-      const allOnScreen = outMatches.length === want && outMatches.every((m) => m.on_screen);
-      const ok = got === want && allOnScreen;
+      const ok = scanFailCount === 0;
       let reason: string | undefined;
       if (!ok) {
         this.favoritesCalib = prevCalib;
-        const bad = outMatches.filter((m) => !m.on_screen).length;
-        reason =
-          got < want
-            ? `calibrate incomplete: cached ${got}/${want} (list may not scroll to top; retry)`
-            : bad > 0
-              ? `calibrate incomplete: ${bad} favorites not on_screen`
-              : "calibrate incomplete";
+        reason = `calibrate incomplete: ${scanFailCount} favorites not scannable (scroll/visibility); cached ${got} tradable, ${lockedSkipCount} locked skipped`;
+      } else if (lockedSkipCount > 0) {
+        reason = `calibrated ${got} tradable, ${lockedSkipCount} locked skipped (${roster.length} favorites total)`;
       }
       return {
         ok,
         url: this.page.url(),
         matches: outMatches,
         cached_count: got,
+        favorites_total: roster.length,
+        locked_skip_count: lockedSkipCount,
         reason,
       };
     } catch (err) {
