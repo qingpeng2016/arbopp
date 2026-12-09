@@ -2,52 +2,34 @@ package fbapp
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
-	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
-	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
 
-const (
-	upcomingPageSize = 50
-	upcomingMaxPages = 40
-)
-
-// 常见 FB 运动 sid（与站点一致；用于「全运动」扫描，不仅足球）。
-var defaultFBSportIDs = []int{
-	1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-	11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-	21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-	31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
-}
-
-// match list type：1=滚球 3=今日 4=早盘
-var upcomingMatchTypes = []int{3, 4, 1}
-
-// UpcomingService 查询 FB 在未来 N 小时内开赛的比赛。
+// UpcomingService 从本地 market 表查询未来 N 小时内开赛的场次（全平台、全运动）。
 type UpcomingService struct {
-	API  httprepo.FBRepo
-	Cats persistentrepo.ConfigMarketCategoryRepo
+	Markets persistentrepo.MarketRepo
 }
 
-func NewUpcomingService(api httprepo.FBRepo, cats persistentrepo.ConfigMarketCategoryRepo) *UpcomingService {
-	return &UpcomingService{API: api, Cats: cats}
+func NewUpcomingService(markets persistentrepo.MarketRepo) *UpcomingService {
+	return &UpcomingService{Markets: markets}
 }
 
 // UpcomingMatch 单场比赛摘要。
 type UpcomingMatch struct {
-	MatchID    int64  `json:"match_id"`
-	SportID    int    `json:"sport_id"`
+	MatchID    string `json:"match_id,omitempty"`  // platform_market_id（便于收藏接口）
+	MapKey     string `json:"map_key,omitempty"`
+	Platform   string `json:"platform,omitempty"`
+	SportCN    string `json:"sport_cn,omitempty"`
+	SubCategory string `json:"sub_category,omitempty"`
 	LeagueName string `json:"league_name"`
 	MatchName  string `json:"match_name"`
-	StartAtMS  int64  `json:"start_at_ms"`
 	StartAtUTC string `json:"start_at_utc"`
 }
 
@@ -60,79 +42,33 @@ type UpcomingResult struct {
 	Reason  string          `json:"reason,omitempty"`
 }
 
-// List 返回 UTC 现在起 hours 小时内开赛的比赛（含刚进入滚球的场）。
+// List 返回 UTC 现在起 hours 小时内仍未开赛的场次（读库，不调用 FB HTTP）。
 func (s *UpcomingService) List(ctx context.Context, hours float64) (UpcomingResult, error) {
 	out := UpcomingResult{OK: false, Hours: hours, Matches: []UpcomingMatch{}}
-	if s == nil || s.API == nil {
-		out.Reason = "FB API not configured"
-		return out, nil
-	}
 	if hours <= 0 || hours > 168 {
 		out.Reason = "hours must be in (0, 168]"
 		return out, fmt.Errorf("%s", out.Reason)
 	}
+	if s == nil || s.Markets == nil {
+		out.Reason = "market repo not configured"
+		return out, nil
+	}
 
-	session, err := s.API.GetSession(ctx)
+	rows, err := s.Markets.ListEventStartWithinUTC(ctx, hours)
 	if err != nil {
 		out.Reason = err.Error()
 		return out, err
 	}
-
-	now := time.Now().UTC()
-	windowEnd := now.Add(time.Duration(hours * float64(time.Hour)))
-	nowMS := now.UnixMilli()
-	endMS := windowEnd.UnixMilli()
-
-	sportIDs := s.resolveSportIDs(ctx)
-	seen := make(map[int64]httpentity.FBMatch)
-	for _, sid := range sportIDs {
-		for _, listType := range upcomingMatchTypes {
-			bucket, err := s.listAllPages(ctx, session, sid, listType)
-			if err != nil {
-				if listType == 1 && fbListLiveUnavailable(err) {
-					continue
-				}
-				out.Reason = err.Error()
-				return out, err
-			}
-			for _, m := range bucket {
-				if m.ID <= 0 || m.StartsAtMS <= 0 {
-					continue
-				}
-				if m.StartsAtMS < nowMS || m.StartsAtMS > endMS {
-					continue
-				}
-				seen[m.ID] = m
-			}
-		}
-	}
-
-	matches := make([]UpcomingMatch, 0, len(seen))
-	for _, m := range seen {
-		home, away := teamNames(m)
-		league := strings.TrimSpace(m.League.Name)
-		matchName := strings.TrimSpace(home)
-		if away != "" {
-			if matchName != "" {
-				matchName += " vs "
-			}
-			matchName += away
-		}
-		start := time.UnixMilli(m.StartsAtMS).UTC()
-		matches = append(matches, UpcomingMatch{
-			MatchID:    m.ID,
-			SportID:    m.SportID,
-			LeagueName: league,
-			MatchName:  matchName,
-			StartAtMS:  m.StartsAtMS,
-			StartAtUTC: start.Format(time.RFC3339),
-		})
+	picked := dedupeMarkets(rows)
+	matches := make([]UpcomingMatch, 0, len(picked))
+	for _, m := range picked {
+		matches = append(matches, marketToUpcoming(m))
 	}
 	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].StartAtMS != matches[j].StartAtMS {
-			return matches[i].StartAtMS < matches[j].StartAtMS
+		if matches[i].StartAtUTC != matches[j].StartAtUTC {
+			return matches[i].StartAtUTC < matches[j].StartAtUTC
 		}
-		return matches[i].MatchID < matches[j].MatchID
+		return matches[i].MapKey < matches[j].MapKey
 	})
 
 	out.OK = true
@@ -141,113 +77,100 @@ func (s *UpcomingService) List(ctx context.Context, hours float64) (UpcomingResu
 	return out, nil
 }
 
-func (s *UpcomingService) resolveSportIDs(ctx context.Context) []int {
-	set := make(map[int]struct{}, len(defaultFBSportIDs)+4)
-	for _, id := range defaultFBSportIDs {
-		if id > 0 {
-			set[id] = struct{}{}
-		}
+func marketToUpcoming(m persistententity.Market) UpcomingMatch {
+	league := firstNonEmpty(ptrStr(m.Competition), ptrStr(m.CompetitionEn), ptrStr(m.League), ptrStr(m.SubCategory))
+	name := ptrStr(m.Name)
+	if name == "" {
+		name = ptrStr(m.Desc)
 	}
-	if s != nil && s.Cats != nil {
-		rows, err := s.Cats.ListCategories(ctx, nil, true)
-		if err == nil {
-			for _, row := range rows {
-				if !strings.EqualFold(strings.TrimSpace(row.Platform), appcommon.PlatformFB) {
-					continue
-				}
-				var cfg struct {
-					SportID int `json:"sport_id"`
-				}
-				if json.Unmarshal([]byte(strings.TrimSpace(row.ConfigJSON)), &cfg) == nil && cfg.SportID > 0 {
-					set[cfg.SportID] = struct{}{}
-				}
-			}
-		}
+	start := strings.TrimSpace(ptrStr(m.EventStartTime))
+	return UpcomingMatch{
+		MatchID:     strings.TrimSpace(m.PlatformMarketID),
+		MapKey:      strings.TrimSpace(ptrStr(m.MapKey)),
+		Platform:    strings.TrimSpace(m.Platform),
+		SportCN:     ptrStr(m.SportCN),
+		SubCategory: ptrStr(m.SubCategory),
+		LeagueName:  league,
+		MatchName:   name,
+		StartAtUTC:  normalizeEventStartUTC(start),
 	}
-	out := make([]int, 0, len(set))
-	for id := range set {
-		out = append(out, id)
-	}
-	sort.Ints(out)
-	return out
 }
 
-func (s *UpcomingService) listAllPages(ctx context.Context, session httpentity.FBSession, sportID, listType int) ([]httpentity.FBMatch, error) {
-	params := httpentity.FBListMatchesParams{
-		SportID: sportID, Type: listType, Size: upcomingPageSize,
-		LanguageType: "CMN", OddsType: 1,
-	}
-	var all []httpentity.FBMatch
-	for params.Current = 1; params.Current <= upcomingMaxPages; params.Current++ {
-		page, err := s.API.ListMatches(ctx, session, params)
-		if err != nil {
-			return nil, fmt.Errorf("sport=%d type=%d page=%d: %w", sportID, listType, params.Current, err)
-		}
-		all = append(all, page.Records...)
-		last, err := upcomingIsLastPage(page, params)
-		if err != nil {
-			return nil, err
-		}
-		if last {
-			return all, nil
-		}
-	}
-	return nil, fmt.Errorf("FB pagination exceeded %d pages (sport=%d type=%d)", upcomingMaxPages, sportID, listType)
-}
-
-func upcomingIsLastPage(page httpentity.FBMatchPage, params httpentity.FBListMatchesParams) (bool, error) {
-	if page.PageTotal != nil && *page.PageTotal >= 0 {
-		return params.Current >= *page.PageTotal, nil
-	}
-	if page.Total != nil && *page.Total >= 0 && params.Size > 0 {
-		pages := (*page.Total + params.Size - 1) / params.Size
-		if pages < 1 {
-			pages = 1
-		}
-		return params.Current >= pages, nil
-	}
-	if len(page.Records) < params.Size {
-		return true, nil
-	}
-	return false, fmt.Errorf("page %d: missing total/pageTotal", params.Current)
-}
-
-func fbListLiveUnavailable(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "API code 14010") || strings.Contains(msg, "API code 14011")
-}
-
-func teamNames(m httpentity.FBMatch) (home, away string) {
-	if len(m.Teams) > 0 {
-		home = strings.TrimSpace(m.Teams[0].Name)
-	}
-	if len(m.Teams) > 1 {
-		away = strings.TrimSpace(m.Teams[1].Name)
-	}
-	return home, away
-}
-
-// sportIDsFromCategories 供测试或外部读取。
-func sportIDsFromCategories(rows []persistententity.ConfigMarketCategory) []int {
-	set := make(map[int]struct{})
-	for _, row := range rows {
-		if !strings.EqualFold(strings.TrimSpace(row.Platform), appcommon.PlatformFB) {
+func dedupeMarkets(rows []persistententity.Market) []persistententity.Market {
+	byKey := make(map[string]persistententity.Market, len(rows))
+	var orphans []persistententity.Market
+	for _, m := range rows {
+		mk := strings.TrimSpace(ptrStr(m.MapKey))
+		if mk == "" {
+			orphans = append(orphans, m)
 			continue
 		}
-		var cfg struct {
-			SportID int `json:"sport_id"`
-		}
-		if json.Unmarshal([]byte(strings.TrimSpace(row.ConfigJSON)), &cfg) == nil && cfg.SportID > 0 {
-			set[cfg.SportID] = struct{}{}
+		prev, ok := byKey[mk]
+		if !ok || platformRank(m.Platform) < platformRank(prev.Platform) {
+			byKey[mk] = m
 		}
 	}
-	out := make([]int, 0, len(set))
-	for id := range set {
-		out = append(out, id)
+	out := make([]persistententity.Market, 0, len(byKey)+len(orphans))
+	for _, m := range byKey {
+		out = append(out, m)
 	}
-	sort.Ints(out)
+	out = append(out, orphans...)
 	return out
+}
+
+func platformRank(p string) int {
+	switch strings.ToUpper(strings.TrimSpace(p)) {
+	case appcommon.PlatformFB:
+		return 0
+	case appcommon.PlatformPolymarket:
+		return 1
+	case appcommon.PlatformKalshi:
+		return 2
+	case appcommon.PlatformPredict:
+		return 3
+	case appcommon.PlatformSxbet:
+		return 4
+	default:
+		return 9
+	}
+}
+
+func ptrStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func normalizeEventStartUTC(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+	}
+	s := strings.Replace(strings.Split(raw, ".")[0], "Z", "", 1)
+	s = strings.Replace(s, "T", " ", 1)
+	for _, ly := range layouts {
+		if t, err := time.Parse(ly, raw); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.UTC); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+	}
+	return raw
 }

@@ -2,22 +2,28 @@ package fbapp
 
 import (
 	"testing"
-	"time"
 
-	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
-func TestUpcomingTimeWindow(t *testing.T) {
-	now := time.Now().UTC()
-	nowMS := now.UnixMilli()
-	endMS := now.Add(6 * time.Hour).UnixMilli()
-
-	m := httpentity.FBMatch{ID: 1, SportID: 1, StartsAtMS: nowMS + 3600000, League: httpentity.FBName{Name: "测试联赛"}, Teams: []httpentity.FBName{{Name: "A"}, {Name: "B"}}}
-	if m.StartsAtMS < nowMS || m.StartsAtMS > endMS {
-		t.Fatal("expected inside window")
+func TestDedupeMarketsPrefersFB(t *testing.T) {
+	mk := "v1|test|x"
+	rows := []persistententity.Market{
+		{Platform: appcommon.PlatformPolymarket, PlatformMarketID: "p1", MapKey: &mk},
+		{Platform: appcommon.PlatformFB, PlatformMarketID: "f1", MapKey: &mk},
 	}
-	m2 := httpentity.FBMatch{ID: 2, StartsAtMS: endMS + 1000}
-	if m2.StartsAtMS <= endMS && m2.StartsAtMS >= nowMS {
-		t.Fatal("expected outside window")
+	got := dedupeMarkets(rows)
+	if len(got) != 1 {
+		t.Fatalf("want 1 row, got %d", len(got))
+	}
+	if got[0].PlatformMarketID != "f1" {
+		t.Fatalf("want FB row, got %s", got[0].PlatformMarketID)
+	}
+}
+
+func TestNormalizeEventStartUTC(t *testing.T) {
+	if normalizeEventStartUTC("2026-12-10 18:00:00") == "" {
+		t.Fatal("expected parsed time")
 	}
 }

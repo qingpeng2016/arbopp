@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -155,4 +156,48 @@ func marketUpsertLockKey(m *entity.Market) string {
 		sub = *m.SubCategory
 	}
 	return m.Platform + "\x00" + m.PlatformMarketID + "\x00" + cat + "\x00" + sub
+}
+
+func (r *MarketImpl) ListEventStartWithinUTC(ctx context.Context, hours float64) ([]entity.Market, error) {
+	if r == nil || r.db == nil {
+		return nil, fmt.Errorf("market repo not initialized")
+	}
+	if hours <= 0 || hours > 168 {
+		return nil, fmt.Errorf("hours must be in (0, 168]")
+	}
+	var list []entity.Market
+	err := r.db.WithContext(ctx).Raw(`
+SELECT m.*
+FROM market m
+WHERE m.status = 'ACTIVE'
+  AND m.event_start_time IS NOT NULL
+  AND TRIM(m.event_start_time) <> ''
+  AND (
+    COALESCE(
+      STR_TO_DATE(
+        REPLACE(REPLACE(SUBSTRING_INDEX(TRIM(m.event_start_time), '.', 1), 'Z', ''), 'T', ' '),
+        '%Y-%m-%d %H:%i:%s'
+      ),
+      STR_TO_DATE(TRIM(m.event_start_time), '%Y-%m-%d %H:%i:%s')
+    )
+  ) > UTC_TIMESTAMP()
+  AND (
+    COALESCE(
+      STR_TO_DATE(
+        REPLACE(REPLACE(SUBSTRING_INDEX(TRIM(m.event_start_time), '.', 1), 'Z', ''), 'T', ' '),
+        '%Y-%m-%d %H:%i:%s'
+      ),
+      STR_TO_DATE(TRIM(m.event_start_time), '%Y-%m-%d %H:%i:%s')
+    )
+  ) <= UTC_TIMESTAMP() + INTERVAL ? SECOND
+ORDER BY (
+    COALESCE(
+      STR_TO_DATE(
+        REPLACE(REPLACE(SUBSTRING_INDEX(TRIM(m.event_start_time), '.', 1), 'Z', ''), 'T', ' '),
+        '%Y-%m-%d %H:%i:%s'
+      ),
+      STR_TO_DATE(TRIM(m.event_start_time), '%Y-%m-%d %H:%i:%s')
+    )
+  ) ASC, m.id ASC`, int64(hours*float64(time.Hour)/float64(time.Second))).Scan(&list).Error
+	return list, err
 }
