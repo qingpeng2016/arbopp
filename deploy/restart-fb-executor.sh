@@ -1,28 +1,29 @@
 #!/usr/bin/env bash
-# 远端重启 fb_browser_executor（npm run start / :18080）
+# 重启远端 fb_browser_executor。一条 SSH，不搞 deploy 那套。
 #
-# 用法:
-#   ./restart-fb-executor.sh [POLY|PRED|SXBET|ALL] [部署IP]
-# 例: ./restart-fb-executor.sh ALL 54.95.66.116
-#     ./restart-fb-executor.sh ALL
+#   ./restart-fb-executor.sh
+#   ./restart-fb-executor.sh 54.95.66.116
+#   FB_RESTART_NPM=1 ./restart-fb-executor.sh          # git pull 后补依赖
+#   FB_RESTART_KEY=~/aws/xxx.pem ./restart-fb-executor.sh 18.176.194.218
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=deploy-common.sh
-source "${SCRIPT_DIR}/deploy-common.sh"
+HOST="${1:-54.95.66.116}"
+USER="${FB_RESTART_USER:-ubuntu}"
+KEY="${FB_RESTART_KEY:-$HOME/.ssh/id_rsa}"
+KEY="${KEY/#\~/$HOME}"
+WITH_NPM="${FB_RESTART_NPM:-0}"
 
-DEPLOY_NODE="${1:-ALL}"
-DEPLOY_HOST="${2:-}"
-export DEPLOY_NODE
-if [[ -n "$DEPLOY_HOST" ]]; then
-  export DEPLOY_HOST
+if [[ ! -f "$KEY" ]]; then
+  echo "找不到密钥: $KEY" >&2
+  exit 1
 fi
 
-deploy_common_init
-
-echo ">>> restart fb_browser_executor on ${SSH_TARGET}"
-if run_ssh "test -x ${APP_DIR}/scripts/restart_fb_executor_clean.sh"; then
-  run_ssh "sudo bash ${APP_DIR}/scripts/restart_fb_executor_clean.sh"
-else
-  run_ssh "sudo systemctl restart fb-executor.service && sleep 2 && curl -sS --max-time 5 http://127.0.0.1:18080/v1/fb/health || true"
+echo ">>> restart fb executor @ ${USER}@${HOST}"
+ssh -i "$KEY" -o ConnectTimeout=25 -o ServerAliveInterval=15 "${USER}@${HOST}" \
+  "set -e
+if [[ '${WITH_NPM}' == '1' ]]; then
+  cd /www/wwwroot/arbopp/fb_browser_executor && sudo npm install --no-fund --no-audit
 fi
+sudo systemctl restart fb-executor.service
+sleep 10
+curl -sS --max-time 5 http://127.0.0.1:18080/v1/fb/health"
