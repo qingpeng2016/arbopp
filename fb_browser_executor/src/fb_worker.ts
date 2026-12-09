@@ -822,15 +822,386 @@ export class FBBrowserWorker {
     }
   }
 
+  private normTeam(name: string): string {
+    return name.replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")").toLowerCase();
+  }
+
+  private teamsMatch(a: string, b: string): boolean {
+    const x = this.normTeam(a);
+    const y = this.normTeam(b);
+    if (x.length < 2 || y.length < 2) return false;
+    if (x === y) return true;
+    const short = x.length < y.length ? x : y;
+    const long = x.length < y.length ? y : x;
+    return short.length >= 4 && long.includes(short);
+  }
+
+  private async footballChipState(): Promise<"selected" | "idle" | "miss"> {
+    if (!this.page) return "miss";
+    const raw = String(
+      await this.page.evaluate(`(() => {
+        function compact(el) { return (el.innerText || "").replace(/\\s+/g, ""); }
+        function chip(el) {
+          if (!el.offsetParent) return null;
+          var r = el.getBoundingClientRect();
+          if (r.width < 24 || r.width > 150 || r.height < 16 || r.height > 96) return null;
+          if (r.top > 300 || r.left < 60) return null;
+          return r;
+        }
+        var nodes = document.querySelectorAll("div,span,li,a,button");
+        var all = [];
+        var balls = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          var r = chip(el);
+          if (!r) continue;
+          var t = compact(el);
+          if (t === "全部" || /^全部\\d+\\+?$/.test(t)) all.push({ top: r.top, left: r.left });
+          if (/^足球\\d*$/.test(t) && t.length <= 8) balls.push({ el: el, top: r.top, left: r.left });
+        }
+        if (!balls.length) return "miss";
+        var target = balls[0];
+        if (all.length) {
+          balls.sort(function (a, b) {
+            var da = Math.abs(a.top - all[0].top) + Math.abs(a.left - all[0].left);
+            var db = Math.abs(b.top - all[0].top) + Math.abs(b.left - all[0].left);
+            return da - db;
+          });
+          target = balls[0];
+        }
+        var cls = String(target.el.className || "") + " " + String(target.el.parentElement && target.el.parentElement.className || "");
+        if (/active|selected|current|checked|\\bon\\b/.test(cls)) return "selected";
+        return "idle";
+      })()`),
+    );
+    if (raw === "selected" || raw === "idle") return raw;
+    return "miss";
+  }
+
+  private async clickFootballChip(): Promise<"selected" | "clicked" | "miss"> {
+    if (!this.page) return "miss";
+    const state = await this.footballChipState();
+    if (state !== "idle") return state;
+    const clicked = await this.page.evaluate(`(() => {
+        function compact(el) { return (el.innerText || "").replace(/\\s+/g, ""); }
+        function chip(el) {
+          if (!el.offsetParent) return null;
+          var r = el.getBoundingClientRect();
+          if (r.width < 24 || r.width > 150 || r.height < 16 || r.height > 96) return null;
+          if (r.top > 300 || r.left < 60) return null;
+          return r;
+        }
+        var nodes = document.querySelectorAll("div,span,li,a,button");
+        var all = [];
+        var balls = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          var r = chip(el);
+          if (!r) continue;
+          var t = compact(el);
+          if (t === "全部" || /^全部\\d+\\+?$/.test(t)) all.push({ top: r.top, left: r.left });
+          if (/^足球\\d*$/.test(t) && t.length <= 8) balls.push({ el: el, top: r.top, left: r.left });
+        }
+        if (!balls.length) return false;
+        if (all.length) {
+          balls.sort(function (a, b) {
+            var da = Math.abs(a.top - all[0].top) + Math.abs(a.left - all[0].left);
+            var db = Math.abs(b.top - all[0].top) + Math.abs(b.left - all[0].left);
+            return da - db;
+          });
+        }
+        balls[0].el.click();
+        return true;
+      })()`);
+    return clicked ? "clicked" : "miss";
+  }
+
+  /** 滚球列表上的足球分类。已经停在这个 TAB 上就不再点。 */
+  private async openLiveFootballTab(): Promise<"selected" | "clicked" | "miss"> {
+    if (!this.page) return "miss";
+    let chip = await this.clickFootballChip();
+    if (chip === "miss") {
+      const nav = (await this.clickNavTab("滚球盘")) || (await this.clickNavTab("滚球"));
+      wlog(`live football nav=${nav}`);
+      await sleep(700);
+      chip = await this.clickFootballChip();
+    }
+    if (chip === "miss") return "miss";
+    if (chip === "clicked") {
+      await this.sniffer
+        .waitFor("other", 4000, (rec) => String(rec.url).includes("/v1/match/getList"))
+        .catch(() => null);
+    }
+    await sleep(chip === "clicked" ? 300 : 200);
+    await this.favoritesListScrollTo(0);
+    await sleep(180);
+    wlog(`live football tab=${chip}`);
+    return chip;
+  }
+
+  private async ensureLiveFootballTab(): Promise<void> {
+    const state = await this.footballChipState();
+    if (state === "selected") return;
+    await this.openLiveFootballTab();
+  }
+
+  private async scanLiveFootballBoard(): Promise<
+    Array<{
+      match_id: number;
+      home: string;
+      away: string;
+      league?: string;
+      on_screen: boolean;
+      list_scroll_top?: number;
+      slots: FBFavoriteCalibSlot[];
+      reason?: string;
+    }>
+  > {
+    if (!this.page) return [];
+    const seen = new Map<
+      string,
+      {
+        match_id: number;
+        home: string;
+        away: string;
+        on_screen: boolean;
+        list_scroll_top?: number;
+        slots: FBFavoriteCalibSlot[];
+      }
+    >();
+    let stall = 0;
+    for (let step = 0; step < 24; step++) {
+      const raw = String(
+        await this.page.evaluate(`(() => {
+          function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+          function inSlip(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              var cls = String(p.className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function listScrollTop() {
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row']");
+            for (var ri = 0; ri < rows.length; ri++) {
+              var p = rows[ri].parentElement;
+              for (var up = 0; up < 14 && p; up++) {
+                var d = p.scrollHeight - p.clientHeight;
+                if (d > 48 && p.clientHeight > 80) return p.scrollTop;
+                p = p.parentElement;
+              }
+            }
+            return 0;
+          }
+          function cellLocked(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              if (p.classList && p.classList.contains("is-lock")) return true;
+              if (p.querySelector && p.querySelector(".icon-lock")) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function teamLines(el) {
+            var lines = String(el.innerText || "").split(/\\n/);
+            var names = [];
+            for (var i = 0; i < lines.length; i++) {
+              var raw = lines[i].trim();
+              var c = norm(raw);
+              if (c.length < 2 || c.length > 28) continue;
+              if (/^\\d/.test(c)) continue;
+              if (/独赢|让球|大小|角球|波胆|更多|上半场|下半场|中场|完场|半场/.test(c)) continue;
+              if (/^\\d+\\.\\d{2}$/.test(c) || /^\\d{1,3}:\\d{2}$/.test(c)) continue;
+              names.push(raw);
+              if (names.length >= 2) break;
+            }
+            return names;
+          }
+          function slotsFor(row) {
+            var tr = row.getBoundingClientRect();
+            var headers = [];
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 4000) {
+              var t = norm(w.currentNode.nodeValue || "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              var hr = el.getBoundingClientRect();
+              if (hr.bottom > tr.top + 24 || hr.bottom < tr.top - 520) continue;
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
+            }
+            headers.sort(function (a, b) { return b.bottom - a.bottom; });
+            var header = headers[0];
+            var slots = [];
+            if (!header) return slots;
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 4000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.top < tr.top - 8 || r.top > tr.bottom + 8) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 70) continue;
+              slots.push({ y: r.top, kind: cellLocked(node) ? "lock" : "odds", el: node, v: v });
+            }
+            slots.sort(function (a, b) { return a.y - b.y; });
+            var out = [];
+            for (var k = 0; k < slots.length; k++) {
+              var last = out[out.length - 1];
+              if (last && Math.abs(last.y - slots[k].y) < 10) continue;
+              out.push(slots[k]);
+              if (out.length >= 3) break;
+            }
+            return out;
+          }
+          var labels = ["YES", "NO", "和"];
+          var sides = ["主", "客", "和"];
+          var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row']");
+          var vh = window.innerHeight || 800;
+          var found = [];
+          var seen = {};
+          var scroll = listScrollTop();
+          for (var ri = 0; ri < rows.length; ri++) {
+            var el = rows[ri];
+            if (!el.offsetParent || inSlip(el)) continue;
+            var box = el.getBoundingClientRect();
+            if (box.height < 36 || box.height > 190 || box.width < 160) continue;
+            if (box.bottom < 48 || box.top > vh - 8) continue;
+            var names = teamLines(el);
+            if (names.length < 2) continue;
+            var key = norm(names[0]) + "|" + norm(names[1]);
+            if (seen[key]) continue;
+            seen[key] = 1;
+            var col = slotsFor(el);
+            var built = [];
+            for (var si = 0; si < 3; si++) {
+              var pick = col[si];
+              if (!pick) {
+                built.push({ selection_type: si + 1, label: labels[si], side: sides[si], kind: "miss", locked: true });
+                continue;
+              }
+              var br = pick.el.getBoundingClientRect();
+              built.push({
+                selection_type: si + 1,
+                label: labels[si],
+                side: sides[si],
+                kind: pick.kind,
+                locked: pick.kind === "lock",
+                odds: pick.v || "",
+                click_x: Math.round(br.left + br.width / 2),
+                click_y: Math.round(br.top + br.height / 2),
+              });
+            }
+            found.push({ home: names[0], away: names[1], slots: built, list_scroll_top: scroll });
+          }
+          return JSON.stringify(found);
+        })()`),
+      );
+      let batch: Array<{
+        home: string;
+        away: string;
+        slots: FBFavoriteCalibSlot[];
+        list_scroll_top?: number;
+      }> = [];
+      try {
+        batch = JSON.parse(raw);
+      } catch {
+        batch = [];
+      }
+      let added = 0;
+      const vpH = Number(await this.page.evaluate(`window.innerHeight || 800`)) || 800;
+      for (const row of batch) {
+        const key = `${this.normTeam(row.home)}|${this.normTeam(row.away)}`;
+        if (!key || seen.has(key)) continue;
+        const odds = (row.slots || []).filter((s) => s.kind === "odds" && !s.locked);
+        const inView = odds.length >= 3 && odds.every((s) => {
+          const y = Number(s.click_y ?? 0);
+          return y > 8 && y < vpH - 8;
+        });
+        if (!inView && odds.length > 0) continue;
+        seen.set(key, {
+          match_id: 0,
+          home: row.home,
+          away: row.away,
+          on_screen: true,
+          list_scroll_top: row.list_scroll_top,
+          slots: row.slots || [],
+        });
+        added++;
+      }
+      if (step > 0 && added === 0) {
+        stall++;
+        if (stall >= 2) break;
+      } else {
+        stall = 0;
+      }
+      await this.favoritesListScrollBy(420);
+      await sleep(160);
+    }
+    wlog(`live football rows=${seen.size}`);
+    return [...seen.values()];
+  }
+
+  private listMatchesFromSniff(): Array<{ id: number; home: string; away: string }> {
+    const out: Array<{ id: number; home: string; away: string }> = [];
+    const seen = new Set<number>();
+    const walk = (node: unknown, depth: number) => {
+      if (!node || depth > 6) return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, depth + 1);
+        return;
+      }
+      if (typeof node !== "object") return;
+      const rec = node as { id?: unknown; ts?: Array<{ na?: string }>; records?: unknown; data?: unknown };
+      const id = Number(rec.id || 0);
+      const teams = Array.isArray(rec.ts) ? rec.ts : [];
+      const home = String(teams[0]?.na || "").trim();
+      const away = String(teams[1]?.na || "").trim();
+      if (id > 0 && home && away && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, home, away });
+      }
+      if (rec.records) walk(rec.records, depth + 1);
+      if (rec.data) walk(rec.data, depth + 1);
+    };
+    for (const rec of this.sniffer.getRecent(40, "other")) {
+      if (!String(rec.url).includes("/v1/match/getList")) continue;
+      walk(rec.response_body, 0);
+    }
+    return out;
+  }
+
+  private async attachLiveFootballMatchIDs(
+    rows: Array<{ match_id: number; home: string; away: string }>,
+    preferIDs: number[],
+  ): Promise<void> {
+    const claim = (id: number, home: string, away: string) => {
+      const row = rows.find(
+        (r) => r.match_id === 0 && this.teamsMatch(r.home, home) && this.teamsMatch(r.away, away),
+      );
+      if (!row || rows.some((r) => r.match_id === id)) return;
+      row.match_id = id;
+      this.jumpTeamNames.set(id, [row.home, row.away]);
+    };
+    for (const item of this.listMatchesFromSniff()) claim(item.id, item.home, item.away);
+    for (const id of preferIDs) {
+      if (rows.some((r) => r.match_id === id)) continue;
+      const named = await this.lookupFavoriteMatch(id);
+      if (named.home && named.away) claim(id, named.home, named.away);
+    }
+  }
+
   async calibrateFavorites(matchIds?: number[]): Promise<FBCalibrateFavoritesResp> {
     if (this.state === "BOOTING") {
       return { ok: false, matches: [], cached_count: 0, reason: "worker booting" };
     }
     if (!this.page) return { ok: false, matches: [], cached_count: 0, reason: "page not initialized" };
     const ids = [...new Set((matchIds || []).map((n) => Number(n)).filter((n) => n > 0))];
-    if (!ids.length) {
-      return { ok: false, matches: [], cached_count: 0, reason: "match_ids required" };
-    }
     return this.runSerialized(() => this.calibrateFavoritesLocked(ids));
   }
 
@@ -843,21 +1214,12 @@ export class FBBrowserWorker {
     const prevState = this.state;
     this.state = "BUSY";
     try {
-      const roster: Array<{ id: number; home: string; away: string; league: string }> = [];
-      for (const id of matchIds) {
-        const t = await this.lookupFavoriteMatch(id);
-        if (t.home && t.away) {
-          roster.push({ id, home: t.home, away: t.away, league: t.league });
-          this.jumpTeamNames.set(id, [t.home, t.away]);
-        }
+      const opened = await this.openLiveFootballTab();
+      if (opened === "miss") {
+        return { ok: false, matches: [], cached_count: 0, reason: "滚球足球 TAB 没点到" };
       }
-      if (!roster.length) {
-        return { ok: false, matches: [], cached_count: 0, reason: "could not resolve favorite match names" };
-      }
-      await this.openFavoritesTab();
-      await this.favoritesListHardResetTop();
-      const ordered = await this.orderFavoritesRoster(roster);
-      const scanned = await this.scanAllFavoriteCalibRows(ordered);
+      const scanned = await this.scanLiveFootballBoard();
+      await this.attachLiveFootballMatchIDs(scanned, matchIds);
       const outMatches: FBFavoriteCalibMatch[] = [];
       const prevCalib = new Map(this.favoritesCalib);
       this.favoritesCalib.clear();
@@ -878,15 +1240,15 @@ export class FBBrowserWorker {
       let lockedSkipCount = 0;
       let scanFailCount = 0;
       for (const m of scanned) {
-        const meta = roster.find((r) => r.id === m.match_id);
         const slots = m.slots || [];
-        const tradable = m.on_screen && hasUsableOdds(slots);
-        const lockedSkip = !tradable && all1X2Locked(slots);
+        const named = Boolean(m.home && m.away && m.match_id > 0);
+        const tradable = named && m.on_screen && hasUsableOdds(slots);
+        const lockedSkip = named && !tradable && all1X2Locked(slots);
         const entry: FBFavoriteCalibMatch = {
           match_id: m.match_id,
           home: m.home,
           away: m.away,
-          league: meta?.league,
+          league: m.league,
           on_screen: tradable,
           list_scroll_top: m.list_scroll_top,
           slots,
@@ -901,31 +1263,32 @@ export class FBBrowserWorker {
         } else {
           scanFailCount++;
           entry.on_screen = false;
-          entry.reason = [m.reason, "no usable 1X2 odds coords"].filter(Boolean).join("; ");
+          entry.reason = [m.reason, m.match_id > 0 ? "no usable 1X2 odds coords" : "没有对上 match_id"]
+            .filter(Boolean)
+            .join("; ");
         }
         outMatches.push(entry);
       }
       this.favoritesCalibAtMs = Date.now();
       wlog(
-        `calibrate favorites cached=${this.favoritesCalib.size} locked_skip=${lockedSkipCount} scan_fail=${scanFailCount} ids=${[...this.favoritesCalib.keys()].join(",")}`,
+        `calibrate live-football cached=${this.favoritesCalib.size} locked_skip=${lockedSkipCount} scan_fail=${scanFailCount} ids=${[...this.favoritesCalib.keys()].join(",")}`,
       );
-      await this.favoritesListHardResetTop();
       const got = this.favoritesCalib.size;
       let ok = true;
       let reason: string | undefined;
-      if (scanFailCount > 0 && got === 0) {
+      if (got === 0) {
         this.favoritesCalib = prevCalib;
         ok = false;
-        reason = `calibrate incomplete: ${scanFailCount}/${roster.length} running matches not visible`;
+        reason = `滚球足球扫到 ${scanned.length} 场，没有可下单坐标`;
       } else if (lockedSkipCount > 0 || scanFailCount > 0) {
-        reason = `running ${roster.length}: cached ${got}, locked ${lockedSkipCount}, not visible ${scanFailCount}`;
+        reason = `足球 ${scanned.length}: 内存 ${got}, 封盘 ${lockedSkipCount}, 未写入 ${scanFailCount}`;
       }
       return {
         ok,
         url: this.page.url(),
         matches: outMatches,
         cached_count: got,
-        favorites_total: roster.length,
+        favorites_total: scanned.length,
         locked_skip_count: lockedSkipCount,
         reason,
       };
@@ -2987,7 +3350,7 @@ export class FBBrowserWorker {
         reason: "calib click_x/y missing",
       };
     }
-    await this.ensureMyFavoritesTabLight();
+    await this.ensureLiveFootballTab();
     const scrollTop = calib.list_scroll_top;
     if (scrollTop != null && scrollTop >= 0) {
       await this.favoritesListScrollTo(scrollTop);
@@ -3177,7 +3540,7 @@ export class FBBrowserWorker {
           accepted_stake: 0,
           reject_code: "CALIB_REQUIRED",
           reject_reason:
-            "no calibrate cache for match; POST /v1/fb/calibrate-favorites first — place-bet uses memory click_x/y only",
+            "no calibrate cache for match; 滚球足球坐标还没进内存",
         });
       }
       const home = calib.home;

@@ -100,6 +100,7 @@ export class CDPSniffer {
     if (m.betSubmitPaths.some((p) => lower.includes(p.toLowerCase()))) return "bet";
     if (m.orderStatusPaths.some((p) => lower.includes(p.toLowerCase()))) return "order_status";
     if (m.matchDetailPaths.some((p) => lower.includes(p.toLowerCase()))) return "match_detail";
+    if (lower.includes("/v1/match/getlist")) return "other";
     if (m.balancePaths.some((p) => lower.includes(p.toLowerCase()))) return "balance";
     if (lower.includes("/v1/order/") || lower.includes("/bet/") || lower.includes("order/")) return "other";
     return null;

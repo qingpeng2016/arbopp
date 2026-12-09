@@ -99,9 +99,6 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 			parent = context.Background()
 		}
 		ids := e.runningFBMatchIDs()
-		if len(ids) == 0 {
-			return
-		}
 		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 		defer cancel()
 		out, err := e.fbExecutor.CalibrateFavorites(ctx, ids)
@@ -406,9 +403,9 @@ func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBC
 	if total <= 0 {
 		total = len(out.Matches)
 	}
-	title := "差异报价 FB在跑场次坐标"
+	title := "差异报价 滚球足球坐标"
 	fields := []notification.FieldPair{
-		{Key: "在跑场次", Value: strconv.Itoa(total)},
+		{Key: "滚球足球", Value: strconv.Itoa(total)},
 		{Key: "已写入内存", Value: strconv.Itoa(memoryCached)},
 		{Key: "锁盘跳过", Value: strconv.Itoa(out.LockedSkipCount)},
 	}
