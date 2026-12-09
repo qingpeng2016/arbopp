@@ -74,7 +74,7 @@ func gracefulExit(container *dig.Container) {
 			return err
 		}
 		if err := container.Invoke(function); err != nil {
-			notification.SendErrorLog(context.Background(), "run robot data core-service failed", zap.String("error", err.Error()))
+			notification.SendErrorLog(context.Background(), "run robot 1data core-service failed", zap.String("error", err.Error()))
 			panic(err)
 		}
 
