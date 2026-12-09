@@ -845,154 +845,8 @@ export class FBBrowserWorker {
       if (!roster.length) {
         return { ok: false, matches: [], cached_count: 0, reason: "could not resolve favorite match names" };
       }
-      const scannedRaw = String(
-        await this.page.evaluate(`(async () => {
-          var roster = ${JSON.stringify(roster.map((r) => ({ id: r.id, home: r.home, away: r.away })))};
-          function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-          function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
-          function inSlip(el) {
-            var p = el;
-            for (var i = 0; i < 8 && p; i++) {
-              var cls = String(p.className || "");
-              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
-              p = p.parentElement;
-            }
-            return false;
-          }
-          function clickExact(want) {
-            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            var steps = 0;
-            while (w.nextNode() && steps++ < 4000) {
-              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
-              if (t !== want) continue;
-              var el = w.currentNode.parentElement;
-              if (!el || !el.offsetParent || inSlip(el)) continue;
-              el.click();
-              return true;
-            }
-            return false;
-          }
-          function findAnchor(home, away) {
-            var nh = norm(home), na = norm(away);
-            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
-            var best = null, bestArea = 1e15;
-            for (var ri = 0; ri < rows.length; ri++) {
-              var el = rows[ri];
-              if (!el.offsetParent || inSlip(el)) continue;
-              var t = norm(el.innerText || "");
-              if (t.indexOf(nh) < 0) continue;
-              if (na && t.indexOf(na) < 0) continue;
-              var r = el.getBoundingClientRect();
-              if (r.height < 36 || r.height > 280 || r.width < 120) continue;
-              var area = r.width * r.height;
-              if (area < bestArea) { best = el; bestArea = area; }
-            }
-            return best;
-          }
-          function columnWithLocks(teamEl) {
-            var tr = teamEl.getBoundingClientRect();
-            var headers = [];
-            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            var steps = 0;
-            while (w.nextNode() && steps++ < 8000) {
-              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
-              if (t !== "独赢") continue;
-              var el = w.currentNode.parentElement;
-              if (!el || !el.offsetParent || inSlip(el)) continue;
-              var hr = el.getBoundingClientRect();
-              if (hr.bottom > tr.top + 24) continue;
-              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2 });
-            }
-            headers.sort(function (a, b) { return b.bottom - a.bottom; });
-            var header = headers[0];
-            if (!header) return [];
-            var slots = [];
-            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            var os = 0;
-            while (ow.nextNode() && os++ < 8000) {
-              var v = (ow.currentNode.nodeValue || "").trim();
-              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
-              var node = ow.currentNode.parentElement;
-              if (!node || !node.offsetParent || inSlip(node)) continue;
-              var r = node.getBoundingClientRect();
-              if (r.top < tr.top - 16 || r.top > tr.top + 130) continue;
-              if (Math.abs((r.left + r.width / 2) - header.hc) > 56) continue;
-              slots.push({ y: r.top, kind: "odds", el: node, v: v });
-            }
-            var locks = document.querySelectorAll(".is-lock, i.icon-lock");
-            for (var li = 0; li < locks.length; li++) {
-              var lk = locks[li];
-              var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
-              if (!host || !host.offsetParent || inSlip(host)) continue;
-              var lr = host.getBoundingClientRect();
-              if (lr.top < tr.top - 16 || lr.top > tr.top + 130) continue;
-              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 56) continue;
-              slots.push({ y: lr.top, kind: "lock", el: host, v: "" });
-            }
-            slots.sort(function (a, b) { return a.y - b.y; });
-            var out = [];
-            for (var k = 0; k < slots.length; k++) {
-              var last = out[out.length - 1];
-              if (last && Math.abs(last.y - slots[k].y) < 10) continue;
-              out.push(slots[k]);
-              if (out.length >= 3) break;
-            }
-            return out;
-          }
-          clickExact("我的关注");
-          await sleep(600);
-          var labels = ["YES", "NO", "和"];
-          var sides = ["主", "客", "和"];
-          var matches = [];
-          for (var mi = 0; mi < roster.length; mi++) {
-            var row = roster[mi];
-            var anchor = findAnchor(row.home, row.away);
-            if (!anchor) {
-              matches.push({ match_id: row.id, home: row.home, away: row.away, on_screen: false, slots: [], reason: "row not visible" });
-              continue;
-            }
-            anchor.scrollIntoView({ block: "center" });
-            await sleep(120);
-            anchor = findAnchor(row.home, row.away) || anchor;
-            var col = columnWithLocks(anchor);
-            var slots = [];
-            for (var si = 1; si <= 3; si++) {
-              var cell = col[si - 1];
-              if (!cell) {
-                slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
-                continue;
-              }
-              var br = cell.el.getBoundingClientRect();
-              slots.push({
-                selection_type: si,
-                label: labels[si - 1],
-                side: sides[si - 1],
-                kind: cell.kind,
-                locked: cell.kind === "lock",
-                odds: cell.v || "",
-                click_x: Math.round(br.left + br.width / 2),
-                click_y: Math.round(br.top + br.height / 2),
-              });
-            }
-            matches.push({ match_id: row.id, home: row.home, away: row.away, on_screen: true, slots: slots });
-          }
-          return JSON.stringify({ ok: true, matches: matches });
-        })()`),
-      );
-      let parsed: { ok?: boolean; matches?: Array<{
-        match_id: number;
-        home: string;
-        away: string;
-        on_screen: boolean;
-        slots: FBFavoriteCalibSlot[];
-        reason?: string;
-      }> } = {};
-      try {
-        parsed = JSON.parse(scannedRaw);
-      } catch {
-        return { ok: false, matches: [], cached_count: 0, reason: scannedRaw.slice(0, 200) };
-      }
-      const scanned = parsed.matches || [];
+      await this.openFavoritesTab();
+      const scanned = await this.scanAllFavoriteCalibRows(roster);
       const outMatches: FBFavoriteCalibMatch[] = [];
       this.favoritesCalib.clear();
       for (const m of scanned) {
@@ -1023,6 +877,223 @@ export class FBBrowserWorker {
     } finally {
       this.busy = false;
       this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
+    }
+  }
+
+  private async scanAllFavoriteCalibRows(
+    roster: Array<{ id: number; home: string; away: string; league: string }>,
+  ): Promise<
+    Array<{
+      match_id: number;
+      home: string;
+      away: string;
+      on_screen: boolean;
+      slots: FBFavoriteCalibSlot[];
+      reason?: string;
+    }>
+  > {
+    if (!this.page) return [];
+    await this.page.evaluate(() => {
+      let best: Element | null = null;
+      let bestDelta = 0;
+      document.querySelectorAll("div").forEach((el) => {
+        const d = el.scrollHeight - el.clientHeight;
+        if (d > bestDelta && d > 48) {
+          bestDelta = d;
+          best = el;
+        }
+      });
+      const scrollEl = best as HTMLElement | null;
+      if (scrollEl) scrollEl.scrollTop = 0;
+    }).catch(() => {});
+    await sleep(250);
+    const out: Array<{
+      match_id: number;
+      home: string;
+      away: string;
+      on_screen: boolean;
+      slots: FBFavoriteCalibSlot[];
+      reason?: string;
+    }> = [];
+    for (const row of roster) {
+      let one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+      if (!one.on_screen) {
+        await this.page.mouse.wheel(0, -2400).catch(() => {});
+        await sleep(200);
+        await this.page.evaluate(() => {
+          let best: Element | null = null;
+          let bestDelta = 0;
+          document.querySelectorAll("div").forEach((el) => {
+            const d = el.scrollHeight - el.clientHeight;
+            if (d > bestDelta && d > 48) {
+              bestDelta = d;
+              best = el;
+            }
+          });
+          const scrollEl = best as HTMLElement | null;
+          if (scrollEl) scrollEl.scrollTop = 0;
+        }).catch(() => {});
+        await sleep(200);
+        for (let i = 0; i < 18; i++) {
+          one = await this.scanOneFavoriteCalibRow(row.home, row.away);
+          if (one.on_screen) break;
+          await this.page.mouse.wheel(0, 380).catch(() => {});
+          await sleep(160);
+        }
+      }
+      out.push({
+        match_id: row.id,
+        home: row.home,
+        away: row.away,
+        on_screen: one.on_screen,
+        slots: one.slots,
+        reason: one.reason,
+      });
+    }
+    return out;
+  }
+
+  private async scanOneFavoriteCalibRow(
+    home: string,
+    away: string,
+  ): Promise<{ on_screen: boolean; slots: FBFavoriteCalibSlot[]; reason?: string }> {
+    if (!this.page) return { on_screen: false, slots: [], reason: "no page" };
+    const raw = String(
+      await this.page.evaluate(
+      `((home, away) => {
+          function norm(s) {
+            return String(s || "")
+              .replace(/\\s+/g, "")
+              .replace(/（/g, "(")
+              .replace(/）/g, ")");
+          }
+          function teamInText(team, hay) {
+            if (!team) return true;
+            var t = norm(team);
+            if (hay.indexOf(t) >= 0) return true;
+            var core = t.replace(/\\(女\\)/g, "");
+            if (core.length >= 2 && hay.indexOf(core) >= 0) return true;
+            if (t.length >= 2 && hay.indexOf(t.slice(0, 2)) >= 0) return true;
+            return false;
+          }
+          function inSlip(el) {
+            var p = el;
+            for (var i = 0; i < 8 && p; i++) {
+              var cls = String(p.className || "");
+              if (cls.indexOf("menu-bet") >= 0 || cls.indexOf("betting") >= 0) return true;
+              p = p.parentElement;
+            }
+            return false;
+          }
+          function findAnchor(home, away) {
+            var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+            var best = null, bestArea = 1e15;
+            var vh = window.innerHeight || 800;
+            for (var ri = 0; ri < rows.length; ri++) {
+              var el = rows[ri];
+              if (!el.offsetParent || inSlip(el)) continue;
+              var t = norm(el.innerText || "");
+              if (!teamInText(home, t)) continue;
+              if (away && !teamInText(away, t)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.width < 100 || r.height < 24) continue;
+              if (r.bottom < 4 || r.top > vh - 4) continue;
+              var area = r.width * r.height;
+              if (area < bestArea) { best = el; bestArea = area; }
+            }
+            return best;
+          }
+          function columnWithLocks(teamEl) {
+            var tr = teamEl.getBoundingClientRect();
+            var headers = [];
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var steps = 0;
+            while (w.nextNode() && steps++ < 8000) {
+              var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+              if (t !== "独赢") continue;
+              var el = w.currentNode.parentElement;
+              if (!el || !el.offsetParent || inSlip(el)) continue;
+              var hr = el.getBoundingClientRect();
+              if (hr.bottom > tr.top + 40) continue;
+              if (hr.bottom < tr.top - 200) continue;
+              headers.push({ bottom: hr.bottom, hc: hr.left + hr.width / 2, gap: tr.top - hr.bottom });
+            }
+            headers.sort(function (a, b) {
+              if (a.gap !== b.gap) return a.gap - b.gap;
+              return b.bottom - a.bottom;
+            });
+            var header = headers[0];
+            if (!header) return [];
+            var slots = [];
+            var ow = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var os = 0;
+            while (ow.nextNode() && os++ < 8000) {
+              var v = (ow.currentNode.nodeValue || "").trim();
+              if (!/^\\d+\\.\\d{2}$/.test(v)) continue;
+              var node = ow.currentNode.parentElement;
+              if (!node || !node.offsetParent || inSlip(node)) continue;
+              var r = node.getBoundingClientRect();
+              if (r.top < tr.top - 20 || r.top > tr.top + 150) continue;
+              if (Math.abs((r.left + r.width / 2) - header.hc) > 72) continue;
+              slots.push({ y: r.top, kind: "odds", el: node, v: v });
+            }
+            var locks = document.querySelectorAll(".is-lock, i.icon-lock");
+            for (var li = 0; li < locks.length; li++) {
+              var lk = locks[li];
+              var host = lk.closest ? lk.closest(".is-lock") : lk.parentElement;
+              if (!host || !host.offsetParent || inSlip(host)) continue;
+              var lr = host.getBoundingClientRect();
+              if (lr.top < tr.top - 20 || lr.top > tr.top + 150) continue;
+              if (Math.abs((lr.left + lr.width / 2) - header.hc) > 72) continue;
+              slots.push({ y: lr.top, kind: "lock", el: host, v: "" });
+            }
+            slots.sort(function (a, b) { return a.y - b.y; });
+            var out = [];
+            for (var k = 0; k < slots.length; k++) {
+              var last = out[out.length - 1];
+              if (last && Math.abs(last.y - slots[k].y) < 10) continue;
+              out.push(slots[k]);
+              if (out.length >= 3) break;
+            }
+            return out;
+          }
+          var labels = ["YES", "NO", "和"];
+          var sides = ["主", "客", "和"];
+          var anchor = findAnchor(home, away);
+          if (!anchor) {
+            return JSON.stringify({ on_screen: false, slots: [], reason: "row not visible" });
+          }
+          anchor.scrollIntoView({ block: "center" });
+          anchor = findAnchor(home, away) || anchor;
+          var col = columnWithLocks(anchor);
+          var slots = [];
+          for (var si = 1; si <= 3; si++) {
+            var cell = col[si - 1];
+            if (!cell) {
+              slots.push({ selection_type: si, label: labels[si - 1], side: sides[si - 1], kind: "miss", locked: true });
+              continue;
+            }
+            var br = cell.el.getBoundingClientRect();
+            slots.push({
+              selection_type: si,
+              label: labels[si - 1],
+              side: sides[si - 1],
+              kind: cell.kind,
+              locked: cell.kind === "lock",
+              odds: cell.v || "",
+              click_x: Math.round(br.left + br.width / 2),
+              click_y: Math.round(br.top + br.height / 2),
+            });
+          }
+          return JSON.stringify({ on_screen: true, slots: slots });
+        })(${JSON.stringify(home)}, ${JSON.stringify(away)})`,
+      ),
+    );
+    try {
+      const parsed = JSON.parse(raw) as { on_screen: boolean; slots: FBFavoriteCalibSlot[]; reason?: string };
+      return parsed;
+    } catch {
+      return { on_screen: false, slots: [], reason: raw.slice(0, 120) };
     }
   }
 
