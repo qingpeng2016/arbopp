@@ -578,7 +578,7 @@ export class FBBrowserWorker {
   }> {
     const base = this.sniffer.lastApiBase || "https://sportapi.fastball2.com";
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const timer = setTimeout(() => ctrl.abort(), 12_000);
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -593,18 +593,28 @@ export class FBBrowserWorker {
       }
       const cookie = String(this.sniffer.lastApiCookie || "").trim();
       if (cookie) headers.cookie = cookie;
-      const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
-        signal: ctrl.signal,
-      });
-      const text = await resp.text();
-      const parsed = this.parseMatchDetailJson(matchId, text);
-      if (parsed.home && parsed.away) return parsed;
-      const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
-      if (viaPage.home && viaPage.away) return viaPage;
-      return parsed.reason ? parsed : viaPage;
+      const body = JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 });
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
+            method: "POST",
+            headers,
+            body,
+            signal: ctrl.signal,
+          });
+          const text = await resp.text();
+          const parsed = this.parseMatchDetailJson(matchId, text);
+          if (parsed.home && parsed.away) return parsed;
+          const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
+          if (viaPage.home && viaPage.away) return viaPage;
+          return parsed.reason ? parsed : viaPage;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) await sleep(400);
+        }
+      }
+      throw lastErr;
     } catch (err) {
       const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
       if (viaPage.home && viaPage.away) return viaPage;
@@ -1245,6 +1255,21 @@ export class FBBrowserWorker {
       return { ...base, reason: meta.reason || "match names not found" };
     }
     const sportId = meta.sportId > 0 ? meta.sportId : 1;
+    // 已在关注里则绝不点星（FB 星标是 toggle，重复点会取消收藏）
+    const alreadyLs = await this.isMatchInFollowingStorage(sportId, matchId);
+    const alreadyStore = await this.isMatchInStoreFollowing(sportId, matchId);
+    if (alreadyLs || alreadyStore) {
+      await this.mergeFollowingStorage(sportId, [matchId]);
+      wlog(`favorite skip star match=${matchId} already following ls=${alreadyLs} store=${alreadyStore}`);
+      return {
+        ...base,
+        ok: true,
+        already_in_storage: true,
+        storage_updated: true,
+        store_updated: false,
+        starred_on_list: false,
+      };
+    }
     // 盘前/早盘优先：联赛 deep link（selectors type=1）→ 早盘列表滚动 → 滚球列表 → 再联赛
     let starred = false;
     if (meta.leagueId > 0) {
@@ -1340,6 +1365,32 @@ export class FBBrowserWorker {
         var data = {};
         try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) { data = {}; }
         var list = (data[String(arg.sportId)] || []).map(Number);
+        return JSON.stringify(list.indexOf(Number(arg.matchId)) >= 0);
+      })(${JSON.stringify({ sportId, matchId })})`),
+    );
+    return raw.includes("true");
+  }
+
+  private async isMatchInStoreFollowing(sportId: number, matchId: number): Promise<boolean> {
+    if (!this.page) return false;
+    const raw = String(
+      await this.page.evaluate(`((arg) => {
+        function getStore() {
+          var nodes = document.querySelectorAll("*");
+          for (var i = 0; i < nodes.length; i++) {
+            var vm = nodes[i].__vue__;
+            while (vm) {
+              if (vm.$store) return vm.$store;
+              vm = vm.$parent;
+            }
+          }
+          return null;
+        }
+        var store = getStore();
+        if (!store) return "false";
+        var mod = store.state.matches || store.state.follow || store.state.following || {};
+        var following = mod.following || mod;
+        var list = following && following[arg.sportId] ? following[arg.sportId].map(Number) : [];
         return JSON.stringify(list.indexOf(Number(arg.matchId)) >= 0);
       })(${JSON.stringify({ sportId, matchId })})`),
     );
@@ -1483,7 +1534,36 @@ export class FBBrowserWorker {
     return this.clickFollowStarInList(home, away);
   }
 
+  private async isFollowStarCollectedOnRow(row: Locator): Promise<boolean> {
+    return row
+      .evaluate((el) => {
+        const root = el as HTMLElement;
+        const nodes = [
+          root,
+          ...Array.from(
+            root.querySelectorAll(
+              ".icon-collect, .league-collect-icon, .match-follow, [class*='collect'], i.icon-star",
+            ),
+          ),
+        ];
+        for (const node of nodes) {
+          const cls = (node.className || "").toString().toLowerCase();
+          if (/(^|[\s_-])(on|active|collected|followed|selected|checked)([\s_-]|$)/.test(cls)) return true;
+          if (cls.includes("collect-on") || cls.includes("icon-collect-on")) return true;
+        }
+        const painted = root.querySelector(
+          ".icon-collect.on, .icon-collect.active, .collected, [class*='collect'][class*='active'], [class*='collect-on']",
+        );
+        return !!painted;
+      })
+      .catch(() => false);
+  }
+
   private async clickFollowStarOnRow(row: Locator): Promise<boolean> {
+    if (await this.isFollowStarCollectedOnRow(row)) {
+      wlog("favorite star already on row, skip click (toggle)");
+      return true;
+    }
     const selectors = [
       ".icon-collect",
       ".league-collect-icon",
@@ -1495,6 +1575,10 @@ export class FBBrowserWorker {
     for (const sel of selectors) {
       const star = row.locator(sel).first();
       if (await star.isVisible({ timeout: 250 }).catch(() => false)) {
+        if (await this.isFollowStarCollectedOnRow(star)) {
+          wlog("favorite star already on icon, skip click (toggle)");
+          return true;
+        }
         await star.click({ delay: jitter(20, 45), timeout: 3000 }).catch(() => {});
         await sleep(300);
         return true;
@@ -1502,9 +1586,17 @@ export class FBBrowserWorker {
     }
     const parent = row.locator("xpath=ancestor::*[contains(@class,'match-main') or contains(@class,'match-item')][1]");
     if (await parent.count()) {
+      if (await this.isFollowStarCollectedOnRow(parent)) {
+        wlog("favorite star already on parent row, skip click (toggle)");
+        return true;
+      }
       for (const sel of selectors) {
         const star = parent.locator(sel).first();
         if (await star.isVisible({ timeout: 200 }).catch(() => false)) {
+          if (await this.isFollowStarCollectedOnRow(star)) {
+            wlog("favorite star already on parent icon, skip click (toggle)");
+            return true;
+          }
           await star.click({ delay: jitter(20, 45), timeout: 3000 }).catch(() => {});
           await sleep(300);
           return true;
