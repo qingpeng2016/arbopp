@@ -98,7 +98,6 @@ func (e *Entry) storeFBCalibrate(parent context.Context) {
 		if parent == nil {
 			parent = context.Background()
 		}
-		e.ensureRunningFBFavorites(parent)
 		ids := e.runningFBMatchIDs()
 		if len(ids) == 0 {
 			return
@@ -151,55 +150,6 @@ func (e *Entry) runningFBMatchIDs() []int64 {
 		}
 	}
 	return ids
-}
-
-func (e *Entry) ensureRunningFBFavorites(ctx context.Context) {
-	if e == nil || e.fbExecutor == nil {
-		return
-	}
-	want := e.runningFBMatchIDs()
-	if len(want) == 0 {
-		return
-	}
-	listCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	listed, err := e.fbExecutor.ListFavoriteMatchIDs(listCtx)
-	cancel()
-	if err != nil || !listed.OK {
-		return
-	}
-	have := make(map[int64]struct{}, len(listed.MatchIDs))
-	for _, id := range listed.MatchIDs {
-		have[id] = struct{}{}
-	}
-	for _, id := range want {
-		if _, ok := have[id]; ok {
-			continue
-		}
-		favCtx, favCancel := context.WithTimeout(ctx, 45*time.Second)
-		out, favErr := e.fbExecutor.FavoriteMatch(favCtx, id)
-		favCancel()
-		if favErr != nil || !out.OK {
-			reason := strings.TrimSpace(out.Reason)
-			if reason == "" && favErr != nil {
-				reason = favErr.Error()
-			}
-			if fbFavoriteRetryLater(reason) {
-				continue
-			}
-			notification.SendErrorLog(ctx, "strategy_entry-fb-favorite-match-failed",
-				zap.Int64("match_id", id),
-				zap.String("reason", reason),
-			)
-			continue
-		}
-	}
-}
-
-func fbFavoriteRetryLater(reason string) bool {
-	r := strings.ToLower(strings.TrimSpace(reason))
-	return strings.Contains(r, "deadline exceeded") ||
-		strings.Contains(r, "context canceled") ||
-		strings.Contains(r, "worker busy")
 }
 
 func fbMatchTradableForCache(m httpentity.FBFavoriteCalibMatch) bool {

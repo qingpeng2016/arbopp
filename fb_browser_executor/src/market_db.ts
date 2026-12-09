@@ -108,6 +108,51 @@ ORDER BY platform_market_id ASC`,
   }
 }
 
+type RunningStrategyDesc = {
+  groups?: Array<{ markets?: Record<string, number | string> }>;
+};
+
+/** 策略心跳在跑场次：stat_kv map_key_audit / market_running_count_strategy 里的 FB market.id → platform_market_id */
+export async function listRunningFBMatchIDs(): Promise<number[]> {
+  const opts = mysqlConnectionOptions();
+  const conn = await mysql.createConnection(opts);
+  try {
+    const [rows] = await conn.execute(
+      `SELECT description FROM stat_kv WHERE group_name = ? AND item_key = ? LIMIT 1`,
+      ["map_key_audit", "market_running_count_strategy"],
+    );
+    const desc = String((rows as Array<{ description?: string | null }>)[0]?.description || "").trim();
+    if (!desc) return [];
+    const parsed = JSON.parse(desc) as RunningStrategyDesc;
+    const rowIDs: number[] = [];
+    for (const g of parsed.groups || []) {
+      for (const [platform, raw] of Object.entries(g.markets || {})) {
+        if (platform.toUpperCase() !== FB_PLATFORM) continue;
+        const id = Number(raw);
+        if (id > 0) rowIDs.push(id);
+      }
+    }
+    const uniqueRows = [...new Set(rowIDs)];
+    if (!uniqueRows.length) return [];
+    const placeholders = uniqueRows.map(() => "?").join(",");
+    const [markets] = await conn.execute(
+      `SELECT TRIM(platform_market_id) AS platform_market_id
+       FROM market
+       WHERE id IN (${placeholders})
+         AND UPPER(TRIM(platform)) = ?`,
+      [...uniqueRows, FB_PLATFORM],
+    );
+    const ids: number[] = [];
+    for (const row of markets as Array<{ platform_market_id?: string }>) {
+      const n = Number(String(row.platform_market_id || "").trim());
+      if (n > 0) ids.push(n);
+    }
+    return [...new Set(ids)];
+  } finally {
+    await conn.end();
+  }
+}
+
 export function parseUpcomingHoursParam(raw: string | null | undefined): { hours: number } | { error: string } {
   const text = String(raw ?? "").trim();
   if (!text) return { error: "query hours required, (0,168]" };

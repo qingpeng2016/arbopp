@@ -488,7 +488,11 @@ export class FBBrowserWorker {
       }
       const home = data.ts?.[0]?.na?.trim() || "";
       const away = data.ts?.[1]?.na?.trim() || "";
-      if (home && away) this.jumpTeamNames.set(matchId, [home, away]);
+      const begin = Number((data as { bt?: number }).bt || 0);
+      if (home && away) {
+        this.jumpTeamNames.set(matchId, [home, away]);
+        wlog(`favorite detail match=${matchId} ms=${data.ms} bt=${begin} ${home} vs ${away}`);
+      }
       return {
         home,
         away,
@@ -576,6 +580,8 @@ export class FBBrowserWorker {
     ss: number;
     reason?: string;
   }> {
+    const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
+    if (viaPage.home && viaPage.away) return viaPage;
     const base = this.sniffer.lastApiBase || "https://sportapi.fastball2.com";
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12_000);
@@ -1432,6 +1438,295 @@ export class FBBrowserWorker {
     return this.runSerialized(() => this.favoriteMatchFastLocked(matchId));
   }
 
+  /** 手动收藏在跑场次：点列表星标，并确认「我的关注」里看得到。localStorage 有号不算成功。 */
+  async favoriteRunningMatches(matchIds: number[]): Promise<{
+    ok: boolean;
+    match_ids: number[];
+    results: Array<{
+      match_id: number;
+      ok: boolean;
+      on_page: boolean;
+      home?: string;
+      away?: string;
+      reason?: string;
+    }>;
+  }> {
+    const failed = (reason: string) => ({
+      ok: false,
+      match_ids: matchIds,
+      results: matchIds.map((match_id) => ({ match_id, ok: false, on_page: false, reason })),
+    });
+    if (this.state === "BOOTING") return failed("worker booting");
+    if (!this.page) return failed("page not initialized");
+    return this.runSerialized(() => this.favoriteRunningMatchesLocked(matchIds));
+  }
+
+  private async favoriteRunningMatchesLocked(matchIds: number[]): Promise<{
+    ok: boolean;
+    match_ids: number[];
+    results: Array<{
+      match_id: number;
+      ok: boolean;
+      on_page: boolean;
+      home?: string;
+      away?: string;
+      reason?: string;
+    }>;
+  }> {
+    const results: Array<{
+      match_id: number;
+      ok: boolean;
+      on_page: boolean;
+      home?: string;
+      away?: string;
+      reason?: string;
+    }> = [];
+    this.busy = true;
+    const prevState = this.state;
+    this.state = "BUSY";
+    try {
+      for (const matchId of matchIds) {
+        results.push(await this.favoriteOneOntoPage(matchId));
+      }
+      return { ok: results.every((r) => r.ok), match_ids: matchIds, results };
+    } finally {
+      this.busy = false;
+      this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
+    }
+  }
+
+  private async favoriteOneOntoPage(matchId: number): Promise<{
+    match_id: number;
+    ok: boolean;
+    on_page: boolean;
+    home?: string;
+    away?: string;
+    reason?: string;
+  }> {
+    const meta = await this.lookupFavoriteMatch(matchId);
+    if (!meta.home || !meta.away) {
+      return { match_id: matchId, ok: false, on_page: false, reason: meta.reason || "match names not found" };
+    }
+    wlog(
+      `favorite-running lookup match=${matchId} league=${meta.leagueId} ms=${meta.ms} ${meta.home} vs ${meta.away}`,
+    );
+    const seen = async () => this.favoritesPageShows(meta.home, meta.away);
+    if (meta.ms === 0) {
+      if (await seen()) {
+        return { match_id: matchId, ok: true, on_page: true, home: meta.home, away: meta.away };
+      }
+      if ((await this.clickStarViaSearch(matchId, meta.home, meta.away)) && (await seen())) {
+        wlog(`favorite-running starred match=${matchId} ${meta.home} vs ${meta.away}`);
+        return { match_id: matchId, ok: true, on_page: true, home: meta.home, away: meta.away };
+      }
+      wlog(`favorite-running ended match=${matchId} not on FB list ${meta.home} vs ${meta.away}`);
+      return {
+        match_id: matchId,
+        ok: false,
+        on_page: false,
+        home: meta.home,
+        away: meta.away,
+        reason: "比赛已结束，FB 当前列表没有这场",
+      };
+    }
+    if (await seen()) {
+      wlog(`favorite-running on page match=${matchId} ${meta.home} vs ${meta.away}`);
+      return { match_id: matchId, ok: true, on_page: true, home: meta.home, away: meta.away };
+    }
+    const clicked = await this.clickStarForMatch(matchId, meta, true);
+    if (await seen()) {
+      wlog(`favorite-running starred match=${matchId} ${meta.home} vs ${meta.away}`);
+      return { match_id: matchId, ok: true, on_page: true, home: meta.home, away: meta.away };
+    }
+    if (!clicked) await this.clickStarForMatch(matchId, meta, true);
+    const onPage = await seen();
+    wlog(`favorite-running retry match=${matchId} on_page=${onPage} ${meta.home} vs ${meta.away}`);
+    return {
+      match_id: matchId,
+      ok: onPage,
+      on_page: onPage,
+      home: meta.home,
+      away: meta.away,
+      reason: onPage ? undefined : "not on 我的关注",
+    };
+  }
+
+  private nameNeedles(name: string): string[] {
+    const extra: Record<string, string[]> = {
+      奥迪萨: ["奥里萨", "奥迪沙"],
+      高阿: ["果阿", "果阿FC"],
+    };
+    const out = [name.trim()];
+    for (const alt of extra[name.trim()] || []) out.push(alt);
+    return out.filter((s) => s.length > 0);
+  }
+
+  private async clickStarForMatch(
+    matchId: number,
+    meta: { home: string; away: string; leagueId: number },
+    _force: boolean,
+  ): Promise<boolean> {
+    const hashes = ["#/?type=-1&sportId=1", "#/?type=-1&sportId=0"];
+    if (meta.leagueId > 0) {
+      hashes.push(`#/?sportId=1&type=-1&leagueId=${meta.leagueId}&matchId=${matchId}`);
+      hashes.push(`#/?sportId=1&type=1&leagueId=${meta.leagueId}&matchId=${matchId}`);
+    }
+    hashes.push("#/?sportId=1&type=1");
+    for (const hash of hashes) {
+      if (await this.scrollListAndStar(hash, matchId, meta.home, meta.away)) return true;
+    }
+    return this.clickStarViaSearch(matchId, meta.home, meta.away);
+  }
+
+  /** 滚真实列表容器，点这场队名旁边的星。不点页面上第一颗星（那是联赛收藏）。 */
+  private async scrollListAndStar(hash: string, matchId: number, home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    await this.setLocationHash(hash);
+    await sleep(700);
+    await this.favoritesListScrollTo(0);
+    let last = -1;
+    let stuck = 0;
+    for (let step = 0; step < 40; step++) {
+      if (await this.clickStarNearTeamText(home, away)) {
+        wlog(`favorite star list match=${matchId} step=${step} ${home} vs ${away} hash=${hash}`);
+        return true;
+      }
+      const top = await this.favoritesListScrollBy(480);
+      if (top === last) {
+        await this.page.mouse.wheel(0, 720);
+        stuck++;
+        if (stuck > 18) break;
+      } else {
+        stuck = 0;
+        last = top;
+      }
+      await sleep(120);
+    }
+    const sample = String(
+      await this.page
+        .evaluate(`(() => {
+          var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row']");
+          var names = [];
+          for (var i = 0; i < rows.length && names.length < 6; i++) {
+            var t = (rows[i].innerText || "").replace(/\\s+/g, " ").trim().slice(0, 50);
+            if (t) names.push(t);
+          }
+          return names.join(" || ");
+        })()`)
+        .catch(() => ""),
+    );
+    wlog(`favorite list miss match=${matchId} hash=${hash} top=${last} sample=${sample.slice(0, 220)}`);
+    return false;
+  }
+
+  private async clickStarNearTeamText(home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    const homes = this.nameNeedles(home);
+    const aways = this.nameNeedles(away);
+    const clicked = await this.page.evaluate(
+      `(() => {
+        var homes = ${JSON.stringify(homes)};
+        var aways = ${JSON.stringify(aways)};
+        function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+        function textHas(hay, names) {
+          for (var i = 0; i < names.length; i++) {
+            if (names[i] && hay.indexOf(norm(names[i])) >= 0) return true;
+          }
+          return false;
+        }
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        var seen = [];
+        while (walker.nextNode()) {
+          var raw = norm(walker.currentNode.nodeValue || "");
+          if (!textHas(raw, homes) && !textHas(raw, aways)) continue;
+          var el = walker.currentNode.parentElement;
+          for (var up = 0; up < 9 && el; up++) {
+            var hay = norm(el.innerText || "");
+            if (hay.length > 900) { el = el.parentElement; continue; }
+            if (!textHas(hay, homes)) { el = el.parentElement; continue; }
+            if (aways.length && !textHas(hay, aways) && hay.length > 40) { el = el.parentElement; continue; }
+            var star = el.querySelector(".icon-collect, .match-follow");
+            if (!star) { el = el.parentElement; continue; }
+            var cls = String(star.className || "");
+            if (cls.indexOf("league-collect") >= 0) { el = el.parentElement; continue; }
+            var key = homes.join(",") + "@" + hay.slice(0, 40);
+            if (seen.indexOf(key) >= 0) { el = el.parentElement; continue; }
+            seen.push(key);
+            star.click();
+            return true;
+          }
+        }
+        return false;
+      })()`,
+    );
+    return clicked === true;
+  }
+
+  private async clickStarViaSearch(matchId: number, home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    const queries = this.nameNeedles(home).slice(0, 2);
+    for (const query of queries) {
+      await this.dismissBlockingOverlays();
+      const trigger = await this.firstVisible(this.selectors.selectors.searchTrigger || [".menu-search-bar"], 800);
+      if (trigger) {
+        await trigger.click({ delay: 20 }).catch(() => {});
+        await sleep(250);
+      }
+      const input = await this.firstVisible(this.selectors.selectors.searchInput, 1500);
+      if (!input) {
+        wlog(`favorite search no input match=${matchId}`);
+        return false;
+      }
+      try {
+        await input.click({ timeout: 2500 });
+      } catch {
+        continue;
+      }
+      const filled = await input
+        .evaluate((el, q) => {
+          const node = el as HTMLInputElement;
+          node.focus();
+          node.value = q;
+          node.dispatchEvent(new Event("input", { bubbles: true }));
+          node.dispatchEvent(new Event("change", { bubbles: true }));
+          return node.value || "";
+        }, query)
+        .catch(() => "");
+      await this.page.keyboard.press("Enter").catch(() => {});
+      await sleep(1400);
+      wlog(`favorite search typed match=${matchId} q=${query} value=${filled}`);
+      if (await this.clickStarNearTeamText(home, away)) {
+        wlog(`favorite star search match=${matchId} q=${query} ${home} vs ${away}`);
+        return true;
+      }
+      const item = this.page
+        .locator(".search-content li, .search-content [class*='item'], .search-content [class*='match']")
+        .filter({ hasText: query.slice(0, 2) })
+        .first();
+      if (await item.isVisible({ timeout: 1200 }).catch(() => false)) {
+        await item.click({ timeout: 5000 }).catch(() => {});
+        await sleep(900);
+        if (await this.clickStarNearTeamText(home, away)) {
+          wlog(`favorite star after search open match=${matchId} q=${query}`);
+          return true;
+        }
+      }
+      const sample = await this.page
+        .locator(".search-content")
+        .innerText()
+        .catch(() => "");
+      wlog(`favorite search miss match=${matchId} q=${query} sample=${sample.replace(/\s+/g, " ").slice(0, 180)}`);
+    }
+    return false;
+  }
+
+  private async favoritesPageShows(home: string, away: string): Promise<boolean> {
+    await this.refreshMatchFollowingUI();
+    await this.openFavoritesTab();
+    const out = await this.verifyMatchesOnFavoritesPage([{ id: 0, home, away }]);
+    return out.found_count > 0;
+  }
+
   /** 心跳补收藏：只写 storage / Vuex，不切早盘、滚球、联赛页，避免挡住下单。 */
   private async favoriteMatchFastLocked(matchId: number): Promise<FBFavoriteMatchesResp> {
     const empty = (reason: string): FBFavoriteMatchesResp => ({
@@ -1463,7 +1758,7 @@ export class FBBrowserWorker {
     await this.mergeFollowingStorage(sportId, [matchId]);
     const store = await this.addMatchFollowingViaStore(sportId, matchId);
     const inLs = await this.isMatchInFollowingStorage(sportId, matchId);
-    const ok = store.updated || store.already || inLs;
+    const ok = store.updated || store.already;
     wlog(`favorite fast match=${matchId} ok=${ok} store=${store.updated} ls=${inLs}`);
     return {
       ok,
@@ -1873,7 +2168,12 @@ export class FBBrowserWorker {
   }
 
   /** 盘前：在「早盘」Tab 下滚动列表点收藏星。 */
-  private async tryClickFollowStarOnEarlyList(matchId: number, home: string, away: string): Promise<boolean> {
+  private async tryClickFollowStarOnEarlyList(
+    matchId: number,
+    home: string,
+    away: string,
+    force = false,
+  ): Promise<boolean> {
     if (!this.page) return false;
     const tabOk =
       (await this.clickNavTab("早盘")) || (await this.clickEarlyMarketTab().then(() => true).catch(() => false));
@@ -1882,18 +2182,23 @@ export class FBBrowserWorker {
     }
     await sleep(600);
     const row = await this.scrollLeagueListFindMatch(matchId, `${home} vs ${away}`);
-    if (row && (await this.clickFollowStarOnRow(row))) return true;
-    if (await this.clickFollowStarInList(home, away)) return true;
+    if (row && (await this.clickFollowStarOnRow(row, force))) return true;
+    if (await this.clickFollowStarInList(home, away, force)) return true;
     return false;
   }
 
-  private async tryClickFollowStarOnLiveList(matchId: number, home: string, away: string): Promise<boolean> {
+  private async tryClickFollowStarOnLiveList(
+    matchId: number,
+    home: string,
+    away: string,
+    force = false,
+  ): Promise<boolean> {
     if (!this.page) return false;
     await this.setLocationHash("#/?type=-1&sportId=0");
     await sleep(600);
     const row = await this.scrollLeagueListFindMatch(matchId, `${home} vs ${away}`);
-    if (row && (await this.clickFollowStarOnRow(row))) return true;
-    return this.clickFollowStarInList(home, away);
+    if (row && (await this.clickFollowStarOnRow(row, force))) return true;
+    return this.clickFollowStarInList(home, away, force);
   }
 
   private async tryClickFollowStarOnLeagueList(
@@ -1901,15 +2206,16 @@ export class FBBrowserWorker {
     leagueId: number,
     home: string,
     away: string,
+    force = false,
   ): Promise<boolean> {
     if (!this.page) return false;
     const row = await this.navigateToMatchViaLeagueUrls(matchId, leagueId, `${home} vs ${away}`);
     if (row) {
       await row.scrollIntoViewIfNeeded().catch(() => {});
       await sleep(200);
-      if (await this.clickFollowStarOnRow(row)) return true;
+      if (await this.clickFollowStarOnRow(row, force)) return true;
     }
-    return this.clickFollowStarInList(home, away);
+    return this.clickFollowStarInList(home, away, force);
   }
 
   private async isFollowStarCollectedOnRow(row: Locator): Promise<boolean> {
@@ -1937,8 +2243,8 @@ export class FBBrowserWorker {
       .catch(() => false);
   }
 
-  private async clickFollowStarOnRow(row: Locator): Promise<boolean> {
-    if (await this.isFollowStarCollectedOnRow(row)) {
+  private async clickFollowStarOnRow(row: Locator, force = false): Promise<boolean> {
+    if (!force && (await this.isFollowStarCollectedOnRow(row))) {
       wlog("favorite star already on row, skip click (toggle)");
       return true;
     }
@@ -1953,7 +2259,7 @@ export class FBBrowserWorker {
     for (const sel of selectors) {
       const star = row.locator(sel).first();
       if (await star.isVisible({ timeout: 250 }).catch(() => false)) {
-        if (await this.isFollowStarCollectedOnRow(star)) {
+        if (!force && (await this.isFollowStarCollectedOnRow(star))) {
           wlog("favorite star already on icon, skip click (toggle)");
           return true;
         }
@@ -1964,14 +2270,14 @@ export class FBBrowserWorker {
     }
     const parent = row.locator("xpath=ancestor::*[contains(@class,'match-main') or contains(@class,'match-item')][1]");
     if (await parent.count()) {
-      if (await this.isFollowStarCollectedOnRow(parent)) {
+      if (!force && (await this.isFollowStarCollectedOnRow(parent))) {
         wlog("favorite star already on parent row, skip click (toggle)");
         return true;
       }
       for (const sel of selectors) {
         const star = parent.locator(sel).first();
         if (await star.isVisible({ timeout: 200 }).catch(() => false)) {
-          if (await this.isFollowStarCollectedOnRow(star)) {
+          if (!force && (await this.isFollowStarCollectedOnRow(star))) {
             wlog("favorite star already on parent icon, skip click (toggle)");
             return true;
           }
@@ -1984,11 +2290,11 @@ export class FBBrowserWorker {
     return false;
   }
 
-  private async clickFollowStarInList(home: string, away: string): Promise<boolean> {
+  private async clickFollowStarInList(home: string, away: string, force = false): Promise<boolean> {
     if (!this.page) return false;
     for (let scroll = 0; scroll < 8; scroll++) {
       const row = await this.findMatchRowLocator(0, `${home} vs ${away}`);
-      if (row && (await this.clickFollowStarOnRow(row))) {
+      if (row && (await this.clickFollowStarOnRow(row, force))) {
         wlog(`favorite star click home=${home} away=${away}`);
         return true;
       }
@@ -2129,8 +2435,13 @@ export class FBBrowserWorker {
             var nh = norm(home), na = norm(away);
             function teamHit(team, hay) {
               if (!team) return true;
-              if (hay.indexOf(team) >= 0) return true;
-              if (team.length >= 2 && hay.indexOf(team.slice(0, 2)) >= 0) return true;
+              var aliases = { "奥迪萨": ["奥里萨", "奥迪沙"], "高阿": ["果阿"] };
+              var names = [team].concat(aliases[team] || []);
+              for (var ni = 0; ni < names.length; ni++) {
+                var one = names[ni];
+                if (hay.indexOf(one) >= 0) return true;
+                if (one.length >= 2 && hay.indexOf(one.slice(0, 2)) >= 0) return true;
+              }
               var parts = team.split(/[\\s·]+/);
               for (var pi = 0; pi < parts.length; pi++) {
                 if (parts[pi].length >= 3 && hay.indexOf(parts[pi]) >= 0) return true;
@@ -2186,8 +2497,13 @@ export class FBBrowserWorker {
               var nh = norm(home), na = norm(away);
               function teamHit(team, hay) {
                 if (!team) return true;
-                if (hay.indexOf(team) >= 0) return true;
-                if (team.length >= 2 && hay.indexOf(team.slice(0, 2)) >= 0) return true;
+                var aliases = { "奥迪萨": ["奥里萨", "奥迪沙"], "高阿": ["果阿"] };
+                var names = [team].concat(aliases[team] || []);
+                for (var ni = 0; ni < names.length; ni++) {
+                  var one = names[ni];
+                  if (hay.indexOf(one) >= 0) return true;
+                  if (one.length >= 2 && hay.indexOf(one.slice(0, 2)) >= 0) return true;
+                }
                 var parts = team.split(/[\\s·]+/);
                 for (var pi = 0; pi < parts.length; pi++) {
                   if (parts[pi].length >= 3 && hay.indexOf(parts[pi]) >= 0) return true;
