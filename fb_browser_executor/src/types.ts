@@ -150,6 +150,7 @@ export interface FBFavoriteMatchResult {
   ok: boolean;
   already_in_storage?: boolean;
   storage_updated?: boolean;
+  store_updated?: boolean;
   starred_on_list?: boolean;
   on_favorites_page?: boolean;
   reason?: string;

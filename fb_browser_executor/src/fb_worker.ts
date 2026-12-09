@@ -454,6 +454,117 @@ export class FBBrowserWorker {
     this.heldPages = [];
   }
 
+  private parseMatchDetailJson(
+    matchId: number,
+    text: string,
+  ): {
+    home: string;
+    away: string;
+    league: string;
+    leagueId: number;
+    sportId: number;
+    ms: number;
+    ss: number;
+    reason?: string;
+  } {
+    if (text.trimStart().startsWith("<")) {
+      return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "detail blocked" };
+    }
+    try {
+      const json = JSON.parse(text) as {
+        data?: {
+          id?: number;
+          sid?: number;
+          ms?: number;
+          ss?: number;
+          lg?: { na?: string; id?: number };
+          ts?: Array<{ na?: string }>;
+        };
+      };
+      const data = json.data;
+      if (!data || Number(data.id) !== matchId) {
+        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "match id not found" };
+      }
+      const home = data.ts?.[0]?.na?.trim() || "";
+      const away = data.ts?.[1]?.na?.trim() || "";
+      if (home && away) this.jumpTeamNames.set(matchId, [home, away]);
+      return {
+        home,
+        away,
+        league: data.lg?.na?.trim() || "",
+        leagueId: Number(data.lg?.id || 0),
+        sportId: Number(data.sid || 1),
+        ms: Number(data.ms ?? -1),
+        ss: Number(data.ss ?? -1),
+      };
+    } catch (err) {
+      return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: String(err) };
+    }
+  }
+
+  private async lookupFavoriteMatchViaPage(matchId: number): Promise<{
+    home: string;
+    away: string;
+    league: string;
+    leagueId: number;
+    sportId: number;
+    ms: number;
+    ss: number;
+    reason?: string;
+  }> {
+    if (!this.page) {
+      return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "no page" };
+    }
+    const apiBase = this.sniffer.lastApiBase || "";
+    const raw = await this.page
+      .evaluate(async (arg: { matchId: number; apiBase: string }) => {
+        let origin = arg.apiBase || "";
+        if (!origin) {
+          const entries = performance.getEntriesByType("resource");
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const name = entries[i].name || "";
+            if (name.indexOf("/v1/") < 0) continue;
+            try {
+              origin = new URL(name).origin;
+              break;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!origin) return "";
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const resp = await fetch(origin + "/v1/match/getMatchDetail", {
+            method: "POST",
+            credentials: "include",
+            signal: ctrl.signal,
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({ languageType: "CMN", matchId: arg.matchId, oddsType: 1 }),
+          });
+          return await resp.text();
+        } catch (err) {
+          return JSON.stringify({ __err: String(err) });
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { matchId, apiBase })
+      .catch((err) => JSON.stringify({ __err: String(err) }));
+    if (!raw) {
+      return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "page fetch empty" };
+    }
+    if (raw.startsWith("{") && raw.includes('"__err"')) {
+      try {
+        const j = JSON.parse(raw) as { __err?: string };
+        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: j.__err || "page fetch failed" };
+      } catch {
+        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "page fetch failed" };
+      }
+    }
+    return this.parseMatchDetailJson(matchId, raw);
+  }
+
   private async lookupFavoriteMatch(matchId: number): Promise<{
     home: string;
     away: string;
@@ -488,36 +599,14 @@ export class FBBrowserWorker {
         signal: ctrl.signal,
       });
       const text = await resp.text();
-      if (text.trimStart().startsWith("<")) {
-        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "detail blocked" };
-      }
-      const json = JSON.parse(text) as {
-        data?: {
-          id?: number;
-          sid?: number;
-          ms?: number;
-          ss?: number;
-          lg?: { na?: string; id?: number };
-          ts?: Array<{ na?: string }>;
-        };
-      };
-      const data = json.data;
-      if (!data || Number(data.id) !== matchId) {
-        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "match id not found" };
-      }
-      const home = data.ts?.[0]?.na?.trim() || "";
-      const away = data.ts?.[1]?.na?.trim() || "";
-      if (home && away) this.jumpTeamNames.set(matchId, [home, away]);
-      return {
-        home,
-        away,
-        league: data.lg?.na?.trim() || "",
-        leagueId: Number(data.lg?.id || 0),
-        sportId: Number(data.sid || 1),
-        ms: Number(data.ms ?? -1),
-        ss: Number(data.ss ?? -1),
-      };
+      const parsed = this.parseMatchDetailJson(matchId, text);
+      if (parsed.home && parsed.away) return parsed;
+      const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
+      if (viaPage.home && viaPage.away) return viaPage;
+      return parsed.reason ? parsed : viaPage;
     } catch (err) {
+      const viaPage = await this.lookupFavoriteMatchViaPage(matchId);
+      if (viaPage.home && viaPage.away) return viaPage;
       return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: String(err) };
     } finally {
       clearTimeout(timer);
@@ -984,7 +1073,7 @@ export class FBBrowserWorker {
         const inLs = await this.isMatchInFollowingStorage(sid, r.match_id);
         r.already_in_storage = inLs;
         r.storage_updated = inLs;
-        if (inLs || r.starred_on_list) r.ok = true;
+        if (inLs || r.starred_on_list || r.store_updated) r.ok = true;
       }
       const lsSnap = String(
         await this.page?.evaluate(`localStorage.getItem("_following_") || ""`).catch(() => ""),
@@ -994,6 +1083,7 @@ export class FBBrowserWorker {
       let pageCount = 0;
       if (verify) {
         for (const [sid, mids] of sportBuckets) await this.mergeFollowingStorage(sid, mids);
+        await this.refreshMatchFollowingUI();
         await this.openFavoritesTab();
         const roster = results
           .filter((r) => r.home && r.away)
@@ -1062,16 +1152,81 @@ export class FBBrowserWorker {
     if (!starred) {
       starred = await this.tryClickFollowStarOnLiveList(matchId, meta.home, meta.away);
     }
+    if (!starred && meta.leagueId > 0) {
+      await this.clickEarlyMarketTab().catch(() => {});
+      starred = await this.tryClickFollowStarOnLeagueList(matchId, meta.leagueId, meta.home, meta.away);
+    }
+    await this.mergeFollowingStorage(sportId, [matchId]);
+    const store = await this.addMatchFollowingViaStore(sportId, matchId);
     const inLs = await this.isMatchInFollowingStorage(sportId, matchId);
-    const ok = starred || inLs;
+    const ok = starred || store.updated || store.already || inLs;
+    let reason: string | undefined;
+    if (!ok) {
+      const parts = ["could not favorite on list (star)"];
+      if (!store.updated && !store.already && store.reason) parts.push(`store: ${store.reason}`);
+      if (!inLs) parts.push("not in _following_ storage");
+      reason = parts.join("; ");
+    }
     return {
       ...base,
       ok,
-      already_in_storage: inLs,
-      storage_updated: false,
+      already_in_storage: inLs || store.already,
+      storage_updated: inLs,
+      store_updated: store.updated,
       starred_on_list: starred,
-      reason: ok ? undefined : "could not favorite on list (star) and not yet in storage",
+      reason,
     };
+  }
+
+  /** 让「我的关注」列表从 Vuex + storage 重新拉取，仅写 localStorage 时页面常为 0 条。 */
+  private async refreshMatchFollowingUI(): Promise<void> {
+    if (!this.page) return;
+    await this.page.evaluate(`(() => {
+      return new Promise(function (resolve) {
+        function getStore() {
+          var nodes = document.querySelectorAll("*");
+          for (var i = 0; i < nodes.length; i++) {
+            var vm = nodes[i].__vue__;
+            while (vm) {
+              if (vm.$store) return vm.$store;
+              vm = vm.$parent;
+            }
+          }
+          return null;
+        }
+        var store = getStore();
+        if (!store) {
+          resolve("no_store");
+          return;
+        }
+        var keys = Object.keys(store._actions || {});
+        var pending = 0;
+        var done = false;
+        function finish() {
+          if (done) return;
+          done = true;
+          resolve("ok");
+        }
+        function tick() {
+          if (pending <= 0) finish();
+        }
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          if (k.indexOf("FetchStorageMatchFollowing") < 0 && k.indexOf("FetchMatchFollowing") < 0) continue;
+          if (k.indexOf("League") >= 0) continue;
+          pending++;
+          store
+            .dispatch(k)
+            .catch(function () {})
+            .finally(function () {
+              pending--;
+              tick();
+            });
+        }
+        setTimeout(finish, pending > 0 ? 900 : 200);
+      });
+    })`);
+    await sleep(400);
   }
 
   private async isMatchInFollowingStorage(sportId: number, matchId: number): Promise<boolean> {
@@ -1297,14 +1452,24 @@ export class FBBrowserWorker {
           `((home, away) => {
             function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
             var nh = norm(home), na = norm(away);
+            function teamHit(team, hay) {
+              if (!team) return true;
+              if (hay.indexOf(team) >= 0) return true;
+              if (team.length >= 2 && hay.indexOf(team.slice(0, 2)) >= 0) return true;
+              var parts = team.split(/[\\s·]+/);
+              for (var pi = 0; pi < parts.length; pi++) {
+                if (parts[pi].length >= 3 && hay.indexOf(parts[pi]) >= 0) return true;
+              }
+              return false;
+            }
             function findAnchor() {
               var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
               for (var ri = 0; ri < rows.length; ri++) {
                 var el = rows[ri];
                 if (!el.offsetParent) continue;
                 var t = norm(el.innerText || "");
-                if (t.indexOf(nh) < 0) continue;
-                if (na && t.indexOf(na) < 0) continue;
+                if (!teamHit(nh, t)) continue;
+                if (na && !teamHit(na, t)) continue;
                 return true;
               }
               return false;
@@ -1344,13 +1509,23 @@ export class FBBrowserWorker {
             `((home, away) => {
               function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
               var nh = norm(home), na = norm(away);
+              function teamHit(team, hay) {
+                if (!team) return true;
+                if (hay.indexOf(team) >= 0) return true;
+                if (team.length >= 2 && hay.indexOf(team.slice(0, 2)) >= 0) return true;
+                var parts = team.split(/[\\s·]+/);
+                for (var pi = 0; pi < parts.length; pi++) {
+                  if (parts[pi].length >= 3 && hay.indexOf(parts[pi]) >= 0) return true;
+                }
+                return false;
+              }
               var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
               for (var ri = 0; ri < rows.length; ri++) {
                 var el = rows[ri];
                 if (!el.offsetParent) continue;
                 var t = norm(el.innerText || "");
-                if (t.indexOf(nh) < 0) continue;
-                if (na && t.indexOf(na) < 0) continue;
+                if (!teamHit(nh, t)) continue;
+                if (na && !teamHit(na, t)) continue;
                 return JSON.stringify({ on_screen: true });
               }
               return JSON.stringify({ on_screen: false, reason: "not found after scroll" });
