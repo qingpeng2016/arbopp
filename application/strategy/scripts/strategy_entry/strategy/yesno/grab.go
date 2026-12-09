@@ -1,6 +1,7 @@
 package yesno
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -204,9 +205,17 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	fbMarketBlocked := false
 	fbMarketBlockReason := ""
 	if tradeOK && !tradeMock && !openBlocked {
-		if blocked, why := BlockFireIfFBLegLocked(&r.w.Ops, tradePick.Yes, tradePick.No); blocked {
+		if blocked, why := BlockFireIfFBPrecheck(&r.w.Ops, tradePick.Yes, tradePick.No); blocked {
 			fbMarketBlocked = true
 			fbMarketBlockReason = why
+			if r.w.Ops.NotifyFBFirePrecheckSkipped != nil {
+				for _, leg := range []ExecSide{tradePick.Yes, tradePick.No} {
+					if strings.EqualFold(strings.TrimSpace(leg.Platform), appcommon.PlatformFB) {
+						r.w.Ops.NotifyFBFirePrecheckSkipped(mapKey, why, leg.Index)
+						break
+					}
+				}
+			}
 		}
 	}
 	arbID := ""
@@ -339,9 +348,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		case fireIntervalBlocked:
 			reason = "fire_min_interval"
 		case fbMarketBlocked:
-			reason = "fb_market_locked"
+			reason = "fb_fire_precheck_blocked"
 			if fbMarketBlockReason != "" {
-				reason = "fb_market_locked:" + fbMarketBlockReason
+				reason = fbMarketBlockReason
 			}
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"

@@ -1,7 +1,7 @@
 import http from "node:http";
 import { loadAppConfig } from "./config.js";
 import { FBBrowserWorker } from "./fb_worker.js";
-import type { FBMarketLockReq, FBPlaceBetReq, FBPrewarmReq, FBTrioResp, SniffRecord } from "./types.js";
+import type { FBFavoriteMatchesReq, FBMarketLockReq, FBPlaceBetReq, FBPrewarmReq, FBTrioResp, SniffRecord } from "./types.js";
 
 const cfg = loadAppConfig();
 const worker = new FBBrowserWorker(cfg);
@@ -97,6 +97,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/v1/fb/favorite-matches") {
+      const body = await readJsonBody<FBFavoriteMatchesReq>(req);
+      const out = await worker.favoriteMatches(body);
+      if (!out.ok) {
+        console.warn(`[fb-server] favorite-matches failed: ${out.reason ?? "unknown"}`);
+      } else {
+        console.log(
+          `[fb-server] favorite-matches ok n=${out.results.length} on_page=${out.favorites_page_count}`,
+        );
+      }
+      sendJson(res, out.ok ? 200 : 409, out);
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/v1/fb/calibrate-favorites") {
       const out = await worker.calibrateFavorites();
       if (!out.ok) {
@@ -176,7 +190,7 @@ async function main(): Promise<void> {
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[fb-server] listening on http://${cfg.host}:${cfg.port}`);
     console.log(
-      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
+      `[fb-server] endpoints: GET /v1/fb/health | POST /v1/fb/go-home | POST /v1/fb/favorite-matches | POST /v1/fb/calibrate-favorites | POST /v1/fb/arm-trio | POST /v1/fb/prewarm | POST /v1/fb/market-locked | POST /v1/fb/place-bet | GET /v1/fb/sniff | POST /v1/fb/reload-selectors`,
     );
   });
   await worker.start();

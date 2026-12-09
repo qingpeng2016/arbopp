@@ -134,6 +134,35 @@ export interface FBCalibrateFavoritesResp {
   reason?: string;
 }
 
+export interface FBFavoriteMatchesReq {
+  match_ids: number[];
+  /** 收藏后打开「我的关注」逐场校验行是否在屏上 */
+  verify?: boolean;
+}
+
+export interface FBFavoriteMatchResult {
+  match_id: number;
+  home?: string;
+  away?: string;
+  league?: string;
+  sport_id?: number;
+  league_id?: number;
+  ok: boolean;
+  already_in_storage?: boolean;
+  storage_updated?: boolean;
+  starred_on_list?: boolean;
+  on_favorites_page?: boolean;
+  reason?: string;
+}
+
+export interface FBFavoriteMatchesResp {
+  ok: boolean;
+  results: FBFavoriteMatchResult[];
+  verified_on_favorites_page: boolean;
+  favorites_page_count: number;
+  reason?: string;
+}
+
 export interface FBMarketLockReq {
   match_id: number;
   market_id?: number;

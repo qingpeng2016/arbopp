@@ -237,18 +237,38 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			return w.entry.OrderCount(), w.entry.Params().MaxOrderCount
 		},
 		BookAgeMs: w.bookAgeMs,
-		FBLegMarketLocked: func(outcomeIndex int) (bool, string) {
+		FBFirePrecheck: func(outcomeIndex int) (bool, string) {
 			if w.entry == nil || w.entry.fbExecutor == nil || outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
-				return false, ""
+				return true, "fb_executor_not_ready"
 			}
-			locked, detail, err := CheckFBLegMarketLocked(w.Ctx, w.entry.fbExecutor, &w.Outcomes[outcomeIndex])
+			return w.entry.fbFirePrecheckOutcome(&w.Outcomes[outcomeIndex])
+		},
+		NotifyFBFirePrecheckSkipped: func(mapKey, reason string, outcomeIndex int) {
+			if w.entry == nil || outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
+				return
+			}
+			oc := &w.Outcomes[outcomeIndex]
+			cfg, err := broker.ParseFBOutcomeConfig(oc)
 			if err != nil {
-				if detail == "" {
-					detail = err.Error()
-				}
-				return true, detail
+				w.entry.notifyFBFirePrecheckSkipped(w.Ctx, mapKey, reason, 0, "", "")
+				return
 			}
-			return locked, detail
+			home := ""
+			if oc.OutcomeName != nil {
+				home = strings.TrimSpace(*oc.OutcomeName)
+			}
+			away := ""
+			w.entry.fbCacheMu.RLock()
+			if fav, ok := w.entry.fbFavoriteByMatch[cfg.MatchID]; ok {
+				if fav.Home != "" {
+					home = fav.Home
+				}
+				if fav.Away != "" {
+					away = fav.Away
+				}
+			}
+			w.entry.fbCacheMu.RUnlock()
+			w.entry.notifyFBFirePrecheckSkipped(w.Ctx, mapKey, reason, cfg.MatchID, home, away)
 		},
 		FireTimeListJSON: w.fireTimeListJSON,
 		SimOrdersEnabled: func() bool {

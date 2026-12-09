@@ -15,6 +15,9 @@ import type {
   FBCalibrateFavoritesResp,
   FBFavoriteCalibMatch,
   FBFavoriteCalibSlot,
+  FBFavoriteMatchResult,
+  FBFavoriteMatchesReq,
+  FBFavoriteMatchesResp,
   FBMarketLockReq,
   FBMarketLockResp,
   FBPrewarmReq,
@@ -455,6 +458,7 @@ export class FBBrowserWorker {
     home: string;
     away: string;
     league: string;
+    leagueId: number;
     sportId: number;
     ms: number;
     ss: number;
@@ -464,27 +468,42 @@ export class FBBrowserWorker {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "application/json",
+        origin: "https://www.fb.vip",
+        referer: "https://www.fb.vip/",
+      };
+      const auth = String(this.sniffer.lastApiAuth || "").trim();
+      if (auth) {
+        const authKey = String(this.sniffer.lastApiAuthHeader || "authorization").toLowerCase();
+        headers[authKey] = auth;
+      }
+      const cookie = String(this.sniffer.lastApiCookie || "").trim();
+      if (cookie) headers.cookie = cookie;
       const resp = await fetch(`${base}/v1/match/getMatchDetail`, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          origin: "https://www.fb.vip",
-          referer: "https://www.fb.vip/",
-        },
+        headers,
         body: JSON.stringify({ languageType: "CMN", matchId, oddsType: 1 }),
         signal: ctrl.signal,
       });
       const text = await resp.text();
       if (text.trimStart().startsWith("<")) {
-        return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: "detail blocked" };
+        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "detail blocked" };
       }
       const json = JSON.parse(text) as {
-        data?: { id?: number; sid?: number; ms?: number; ss?: number; lg?: { na?: string }; ts?: Array<{ na?: string }> };
+        data?: {
+          id?: number;
+          sid?: number;
+          ms?: number;
+          ss?: number;
+          lg?: { na?: string; id?: number };
+          ts?: Array<{ na?: string }>;
+        };
       };
       const data = json.data;
       if (!data || Number(data.id) !== matchId) {
-        return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: "match id not found" };
+        return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: "match id not found" };
       }
       const home = data.ts?.[0]?.na?.trim() || "";
       const away = data.ts?.[1]?.na?.trim() || "";
@@ -493,12 +512,13 @@ export class FBBrowserWorker {
         home,
         away,
         league: data.lg?.na?.trim() || "",
+        leagueId: Number(data.lg?.id || 0),
         sportId: Number(data.sid || 1),
         ms: Number(data.ms ?? -1),
         ss: Number(data.ss ?? -1),
       };
     } catch (err) {
-      return { home: "", away: "", league: "", sportId: 0, ms: -1, ss: -1, reason: String(err) };
+      return { home: "", away: "", league: "", leagueId: 0, sportId: 0, ms: -1, ss: -1, reason: String(err) };
     } finally {
       clearTimeout(timer);
     }
@@ -915,6 +935,443 @@ export class FBBrowserWorker {
       this.busy = false;
       this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
     }
+  }
+
+  async favoriteMatches(req: FBFavoriteMatchesReq): Promise<FBFavoriteMatchesResp> {
+    if (this.state === "BOOTING") {
+      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "worker booting" };
+    }
+    if (!this.page) {
+      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "page not initialized" };
+    }
+    return this.runSerialized(() => this.favoriteMatchesLocked(req));
+  }
+
+  private async favoriteMatchesLocked(req: FBFavoriteMatchesReq): Promise<FBFavoriteMatchesResp> {
+    if (!this.page) {
+      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "page not initialized" };
+    }
+    if (!(await this.ensureHomeSession())) {
+      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "NEED_AUTH" };
+    }
+    const ids = [...new Set((req.match_ids || []).map((n) => Number(n)).filter((n) => n > 0))];
+    if (!ids.length) {
+      return { ok: false, results: [], verified_on_favorites_page: false, favorites_page_count: 0, reason: "match_ids required" };
+    }
+    const verify = req.verify !== false;
+    this.busy = true;
+    const prevState = this.state;
+    this.state = "BUSY";
+    const results: FBFavoriteMatchResult[] = [];
+    try {
+      for (const matchId of ids) {
+        results.push(await this.ensureMatchFavorited(matchId));
+      }
+      const sportBuckets = new Map<number, number[]>();
+      for (const r of results) {
+        if (!r.home || !r.away) continue;
+        const sid = r.sport_id && r.sport_id > 0 ? r.sport_id : 1;
+        const arr = sportBuckets.get(sid) || [];
+        arr.push(r.match_id);
+        sportBuckets.set(sid, arr);
+      }
+      for (const [sid, mids] of sportBuckets) {
+        await this.mergeFollowingStorage(sid, mids);
+      }
+      for (const r of results) {
+        if (!r.home) continue;
+        const sid = r.sport_id && r.sport_id > 0 ? r.sport_id : 1;
+        const inLs = await this.isMatchInFollowingStorage(sid, r.match_id);
+        r.already_in_storage = inLs;
+        r.storage_updated = inLs;
+        if (inLs || r.starred_on_list) r.ok = true;
+      }
+      const lsSnap = String(
+        await this.page?.evaluate(`localStorage.getItem("_following_") || ""`).catch(() => ""),
+      );
+      wlog(`favorite-matches following ls=${lsSnap.slice(0, 200)}`);
+      let verifiedOnPage = false;
+      let pageCount = 0;
+      if (verify) {
+        for (const [sid, mids] of sportBuckets) await this.mergeFollowingStorage(sid, mids);
+        await this.openFavoritesTab();
+        const roster = results
+          .filter((r) => r.home && r.away)
+          .map((r) => ({ id: r.match_id, home: r.home!, away: r.away! }));
+        const verifyOut = await this.verifyMatchesOnFavoritesPage(roster);
+        pageCount = verifyOut.found_count;
+        verifiedOnPage = verifyOut.found_count === roster.length && roster.length > 0;
+        for (const r of results) {
+          const hit = verifyOut.by_id.get(r.match_id);
+          if (hit) {
+            r.on_favorites_page = hit.on_screen;
+            if (!hit.on_screen && r.ok) {
+              r.ok = false;
+              r.reason = hit.reason || "not visible on favorites page";
+            }
+          }
+        }
+      } else {
+        verifiedOnPage = results.every((r) => r.ok);
+      }
+      for (const [sid, mids] of sportBuckets) await this.mergeFollowingStorage(sid, mids);
+      const ok = results.every((r) => r.ok) && (!verify || verifiedOnPage);
+      wlog(
+        `favorite-matches done ok=${ok} n=${results.length} on_page=${pageCount} ids=${results.map((r) => r.match_id).join(",")}`,
+      );
+      return {
+        ok,
+        results,
+        verified_on_favorites_page: verifiedOnPage,
+        favorites_page_count: pageCount,
+        reason: ok ? undefined : "some matches not favorited or not on favorites page",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        results,
+        verified_on_favorites_page: false,
+        favorites_page_count: 0,
+        reason: String(err),
+      };
+    } finally {
+      this.busy = false;
+      this.state = this.loggedIn ? "READY" : prevState === "BUSY" ? "NEED_AUTH" : prevState;
+    }
+  }
+
+  private async ensureMatchFavorited(matchId: number): Promise<FBFavoriteMatchResult> {
+    const meta = await this.lookupFavoriteMatch(matchId);
+    const base: FBFavoriteMatchResult = {
+      match_id: matchId,
+      home: meta.home,
+      away: meta.away,
+      league: meta.league,
+      sport_id: meta.sportId,
+      league_id: meta.leagueId,
+      ok: false,
+    };
+    if (!meta.home || !meta.away) {
+      return { ...base, reason: meta.reason || "match names not found" };
+    }
+    const sportId = meta.sportId > 0 ? meta.sportId : 1;
+    let starred = false;
+    if (meta.leagueId > 0) {
+      starred = await this.tryClickFollowStarOnLeagueList(matchId, meta.leagueId, meta.home, meta.away);
+    }
+    if (!starred) {
+      starred = await this.tryClickFollowStarOnLiveList(matchId, meta.home, meta.away);
+    }
+    const inLs = await this.isMatchInFollowingStorage(sportId, matchId);
+    const ok = starred || inLs;
+    return {
+      ...base,
+      ok,
+      already_in_storage: inLs,
+      storage_updated: false,
+      starred_on_list: starred,
+      reason: ok ? undefined : "could not favorite on list (star) and not yet in storage",
+    };
+  }
+
+  private async isMatchInFollowingStorage(sportId: number, matchId: number): Promise<boolean> {
+    if (!this.page) return false;
+    const raw = String(
+      await this.page.evaluate(`((arg) => {
+        var data = {};
+        try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) { data = {}; }
+        var list = (data[String(arg.sportId)] || []).map(Number);
+        return JSON.stringify(list.indexOf(Number(arg.matchId)) >= 0);
+      })(${JSON.stringify({ sportId, matchId })})`),
+    );
+    return raw.includes("true");
+  }
+
+  private async mergeFollowingStorage(sportId: number, matchIds: number[]): Promise<void> {
+    if (!this.page || !matchIds.length) return;
+    await this.page.evaluate(`((arg) => {
+      var data = {};
+      try { data = JSON.parse(localStorage.getItem("_following_") || "{}") || {}; } catch (e) { data = {}; }
+      var sid = String(arg.sportId);
+      var set = {};
+      (data[sid] || []).forEach(function (n) { set[Number(n)] = true; });
+      (arg.matchIds || []).forEach(function (n) { if (Number(n) > 0) set[Number(n)] = true; });
+      data[sid] = Object.keys(set).map(Number);
+      localStorage.setItem("_following_", JSON.stringify(data));
+    })(${JSON.stringify({ sportId, matchIds })})`);
+  }
+
+  private async addMatchFollowingViaStore(
+    sportId: number,
+    matchId: number,
+  ): Promise<{ already: boolean; updated: boolean; reason?: string }> {
+    if (!this.page) return { already: false, updated: false, reason: "no page" };
+    const raw = String(
+      await this.page.evaluate(`((arg) => {
+        return new Promise(function(resolve) {
+          var sportId = Number(arg.sportId), matchId = Number(arg.matchId);
+          function getStore() {
+            var nodes = document.querySelectorAll("*");
+            for (var i = 0; i < nodes.length; i++) {
+              var vm = nodes[i].__vue__;
+              while (vm) {
+                if (vm.$store) return vm.$store;
+                vm = vm.$parent;
+              }
+            }
+            return null;
+          }
+          function addLocalFollowing(sportId, matchId) {
+            var key = "_following_";
+            var data = {};
+            try { data = JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch (e) { data = {}; }
+            var sid = String(sportId);
+            var list = (data[sid] || []).map(Number);
+            if (list.indexOf(matchId) >= 0) return { already: true, updated: false };
+            data[sid] = list.concat([matchId]);
+            localStorage.setItem(key, JSON.stringify(data));
+            return { already: false, updated: true };
+          }
+          var store = getStore();
+          if (!store) {
+            var loc = addLocalFollowing(sportId, matchId);
+            resolve(JSON.stringify(loc));
+            return;
+          }
+          var fetchKey = "", setKey = "";
+          var actions = store._actions || {};
+          for (var k in actions) {
+            if (!Object.prototype.hasOwnProperty.call(actions, k)) continue;
+            if (k.indexOf("FetchStorageMatchFollowing") >= 0) fetchKey = k;
+            if (k.indexOf("SetMatchFollowing") >= 0 && k.indexOf("SetLeagueFollowing") < 0) setKey = k;
+          }
+          if (fetchKey) store.dispatch(fetchKey);
+          var mod = store.state.matches || store.state.follow || store.state.following || {};
+          var following = mod.following || mod;
+          var list = following && following[sportId] ? following[sportId].map(Number) : [];
+          if (list.indexOf(matchId) >= 0) {
+            resolve(JSON.stringify({ already: true, updated: false }));
+            return;
+          }
+          if (!setKey) {
+            resolve(JSON.stringify({ already: false, updated: false, reason: "SetMatchFollowing action missing" }));
+            return;
+          }
+          store.dispatch(setKey, { sportId: sportId, matchId: matchId }).then(function () {
+            var mod2 = store.state.matches || store.state.follow || store.state.following || {};
+            var following2 = mod2.following || mod2;
+            var list2 = following2 && following2[sportId] ? following2[sportId].map(Number) : [];
+            var ok = list2.indexOf(matchId) >= 0;
+            resolve(JSON.stringify({ already: false, updated: ok, reason: ok ? "" : "dispatch ok but id not in store" }));
+          }).catch(function (err) {
+            resolve(JSON.stringify({ already: false, updated: false, reason: String(err) }));
+          });
+        });
+      })(${JSON.stringify({ sportId, matchId })})`),
+    );
+    try {
+      const parsed = JSON.parse(raw) as { already: boolean; updated: boolean; reason?: string };
+      return parsed;
+    } catch {
+      if (raw.includes("updated")) {
+        try {
+          return JSON.parse(raw.slice(raw.indexOf("{"))) as { already: boolean; updated: boolean; reason?: string };
+        } catch {
+          /* fall through */
+        }
+      }
+      return { already: false, updated: false, reason: raw.slice(0, 120) };
+    }
+  }
+
+  private async tryClickFollowStarOnLiveList(matchId: number, home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    await this.setLocationHash("#/?type=-1&sportId=0");
+    await sleep(600);
+    const row = await this.scrollLeagueListFindMatch(matchId, `${home} vs ${away}`);
+    if (row && (await this.clickFollowStarOnRow(row))) return true;
+    return this.clickFollowStarInList(home, away);
+  }
+
+  private async tryClickFollowStarOnLeagueList(
+    matchId: number,
+    leagueId: number,
+    home: string,
+    away: string,
+  ): Promise<boolean> {
+    if (!this.page) return false;
+    const row = await this.navigateToMatchViaLeagueUrls(matchId, leagueId, `${home} vs ${away}`);
+    if (row) {
+      await row.scrollIntoViewIfNeeded().catch(() => {});
+      await sleep(200);
+      if (await this.clickFollowStarOnRow(row)) return true;
+    }
+    return this.clickFollowStarInList(home, away);
+  }
+
+  private async clickFollowStarOnRow(row: Locator): Promise<boolean> {
+    const selectors = [
+      ".icon-collect",
+      ".league-collect-icon",
+      ".match-follow",
+      "[class*='collect']",
+      "[class*='follow']",
+      "i.icon-star",
+    ];
+    for (const sel of selectors) {
+      const star = row.locator(sel).first();
+      if (await star.isVisible({ timeout: 250 }).catch(() => false)) {
+        await star.click({ delay: jitter(20, 45), timeout: 3000 }).catch(() => {});
+        await sleep(300);
+        return true;
+      }
+    }
+    const parent = row.locator("xpath=ancestor::*[contains(@class,'match-main') or contains(@class,'match-item')][1]");
+    if (await parent.count()) {
+      for (const sel of selectors) {
+        const star = parent.locator(sel).first();
+        if (await star.isVisible({ timeout: 200 }).catch(() => false)) {
+          await star.click({ delay: jitter(20, 45), timeout: 3000 }).catch(() => {});
+          await sleep(300);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private async clickFollowStarInList(home: string, away: string): Promise<boolean> {
+    if (!this.page) return false;
+    for (let scroll = 0; scroll < 8; scroll++) {
+      const row = await this.findMatchRowLocator(0, `${home} vs ${away}`);
+      if (row && (await this.clickFollowStarOnRow(row))) {
+        wlog(`favorite star click home=${home} away=${away}`);
+        return true;
+      }
+      await this.page.mouse.wheel(0, 640);
+      await sleep(220);
+    }
+    return false;
+  }
+
+  private async openFavoritesTab(): Promise<void> {
+    if (!this.page) return;
+    await this.setLocationHash("#/?type=-1&sportId=0");
+    await sleep(500);
+    const tab = this.page.getByText("我的关注", { exact: true }).first();
+    if (await tab.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await tab.click({ timeout: 5000 }).catch(() => {});
+    } else {
+      await this.page.evaluate(`(() => {
+        var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) {
+          var t = (w.currentNode.nodeValue || "").replace(/\\s+/g, "");
+          if (t !== "我的关注") continue;
+          var el = w.currentNode.parentElement;
+          if (el && el.offsetParent) { el.click(); return; }
+        }
+      })()`);
+    }
+    await sleep(1200);
+    for (let s = 0; s < 6; s++) {
+      await this.page.mouse.wheel(0, 520);
+      await sleep(120);
+    }
+    for (let s = 0; s < 6; s++) {
+      await this.page.mouse.wheel(0, -520);
+      await sleep(120);
+    }
+  }
+
+  private async verifyMatchesOnFavoritesPage(
+    roster: Array<{ id: number; home: string; away: string }>,
+  ): Promise<{ found_count: number; by_id: Map<number, { on_screen: boolean; reason?: string }> }> {
+    if (!this.page) {
+      return { found_count: 0, by_id: new Map() };
+    }
+    const byId = new Map<number, { on_screen: boolean; reason?: string }>();
+    let found = 0;
+    for (const row of roster) {
+      const raw = String(
+        await this.page.evaluate(
+          `((home, away) => {
+            function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+            var nh = norm(home), na = norm(away);
+            function findAnchor() {
+              var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+              for (var ri = 0; ri < rows.length; ri++) {
+                var el = rows[ri];
+                if (!el.offsetParent) continue;
+                var t = norm(el.innerText || "");
+                if (t.indexOf(nh) < 0) continue;
+                if (na && t.indexOf(na) < 0) continue;
+                return true;
+              }
+              return false;
+            }
+            if (findAnchor()) return JSON.stringify({ on_screen: true });
+            return JSON.stringify({ on_screen: false, reason: "row not on favorites page" });
+          })(${JSON.stringify(row.home)}, ${JSON.stringify(row.away)})`,
+        ),
+      );
+      let parsed: { on_screen?: boolean; reason?: string } = {};
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = { on_screen: false, reason: raw.slice(0, 80) };
+      }
+      const onScreen = !!parsed.on_screen;
+      if (onScreen) found++;
+      byId.set(row.id, { on_screen: onScreen, reason: parsed.reason });
+      if (!onScreen) {
+        await this.page.evaluate(
+          `((home, away) => {
+            var nh = String(home || "").replace(/\\s+/g, ""), na = String(away || "").replace(/\\s+/g, "");
+            var rows = document.querySelectorAll("[class*='match']");
+            for (var i = 0; i < rows.length; i++) {
+              var el = rows[i];
+              var t = (el.innerText || "").replace(/\\s+/g, "");
+              if (t.indexOf(nh) >= 0 && t.indexOf(na) >= 0) {
+                el.scrollIntoView({ block: "center" });
+                return;
+              }
+            }
+          })(${JSON.stringify(row.home)}, ${JSON.stringify(row.away)})`,
+        );
+        await sleep(300);
+        const retryRaw = String(
+          await this.page.evaluate(
+            `((home, away) => {
+              function norm(s) { return String(s || "").replace(/\\s+/g, ""); }
+              var nh = norm(home), na = norm(away);
+              var rows = document.querySelectorAll(".match-main, .match-item, [class*='match-main'], [class*='match-row'], [class*='home-match']");
+              for (var ri = 0; ri < rows.length; ri++) {
+                var el = rows[ri];
+                if (!el.offsetParent) continue;
+                var t = norm(el.innerText || "");
+                if (t.indexOf(nh) < 0) continue;
+                if (na && t.indexOf(na) < 0) continue;
+                return JSON.stringify({ on_screen: true });
+              }
+              return JSON.stringify({ on_screen: false, reason: "not found after scroll" });
+            })(${JSON.stringify(row.home)}, ${JSON.stringify(row.away)})`,
+          ),
+        );
+        try {
+          const retry = JSON.parse(retryRaw) as { on_screen?: boolean; reason?: string };
+          if (retry.on_screen) {
+            found++;
+            byId.set(row.id, { on_screen: true });
+          } else {
+            byId.set(row.id, { on_screen: false, reason: retry.reason || parsed.reason });
+          }
+        } catch {
+          /* keep first result */
+        }
+      }
+      wlog(`favorite verify id=${row.id} ${row.home}|${row.away} on_screen=${byId.get(row.id)?.on_screen}`);
+    }
+    return { found_count: found, by_id: byId };
   }
 
   private async quickChineseNames(matchId: number): Promise<{ home: string; away: string }> {

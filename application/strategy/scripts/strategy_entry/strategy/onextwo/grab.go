@@ -1,9 +1,11 @@
 package onextwo
 
 import (
+	"strings"
 	"sync"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
@@ -123,9 +125,17 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	fbMarketBlocked := false
 	fbMarketBlockReason := ""
 	if tradeOK && !tradeMock && !openBlocked {
-		if blocked, why := yesno.BlockFireIfFBLegLocked(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); blocked {
+		if blocked, why := yesno.BlockFireIfFBPrecheck(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); blocked {
 			fbMarketBlocked = true
 			fbMarketBlockReason = why
+			if r.w.Ops.NotifyFBFirePrecheckSkipped != nil {
+				for _, leg := range tradePick.Legs {
+					if strings.EqualFold(strings.TrimSpace(leg.Platform), appcommon.PlatformFB) {
+						r.w.Ops.NotifyFBFirePrecheckSkipped(mapKey, why, leg.Index)
+						break
+					}
+				}
+			}
 		}
 	}
 	arbID := ""
@@ -250,9 +260,9 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		case fireIntervalBlocked:
 			reason = "fire_min_interval"
 		case fbMarketBlocked:
-			reason = "fb_market_locked"
+			reason = "fb_fire_precheck_blocked"
 			if fbMarketBlockReason != "" {
-				reason = "fb_market_locked:" + fbMarketBlockReason
+				reason = fbMarketBlockReason
 			}
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"

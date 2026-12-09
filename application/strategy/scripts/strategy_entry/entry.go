@@ -19,6 +19,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
@@ -80,6 +81,11 @@ type Entry struct {
 	fbCalibAt        time.Time // last successful「我的关注」独赢位校准
 	fbCalibRunning   bool
 	fbCalibNotifyAt  time.Time
+	fbCacheMu        sync.RWMutex
+	fbFavoriteByMatch map[int64]httpentity.FBFavoriteCalibMatch
+	fbLockByKey      map[string]fbLockSnapshot
+	fbSkipNotifyMu   sync.Mutex
+	fbSkipNotifyAt   map[string]time.Time
 }
 
 type running struct {
@@ -609,7 +615,7 @@ func (e *Entry) loop(ctx context.Context) {
 		calibDone := make(chan struct{})
 		go func() {
 			defer close(calibDone)
-			e.runFBCalibrateLoop(calibCtx)
+			e.runFBExecutorBackground(calibCtx)
 		}()
 		defer func() {
 			cancelCalib()
