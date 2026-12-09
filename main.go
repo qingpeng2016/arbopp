@@ -67,7 +67,7 @@ func gracefulExit(container *dig.Container) {
 
 	logger.InfoZ(context.Background(), "graceful-shutdown-start")
 
-	// 根据运行模式决定停止哪些服务
+	// 根据运行模式决定停止哪些服务1
 	if conf2.IsRunBot() {
 		var function any = func(bot *strategy.Entry) error {
 			err := bot.Stop()
