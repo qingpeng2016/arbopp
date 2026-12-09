@@ -183,6 +183,9 @@ func (e *Entry) ensureRunningFBFavorites(ctx context.Context) {
 			if reason == "" && favErr != nil {
 				reason = favErr.Error()
 			}
+			if fbFavoriteRetryLater(reason) {
+				continue
+			}
 			notification.SendErrorLog(ctx, "strategy_entry-fb-favorite-match-failed",
 				zap.Int64("match_id", id),
 				zap.String("reason", reason),
@@ -190,6 +193,13 @@ func (e *Entry) ensureRunningFBFavorites(ctx context.Context) {
 			continue
 		}
 	}
+}
+
+func fbFavoriteRetryLater(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	return strings.Contains(r, "deadline exceeded") ||
+		strings.Contains(r, "context canceled") ||
+		strings.Contains(r, "worker busy")
 }
 
 func fbMatchTradableForCache(m httpentity.FBFavoriteCalibMatch) bool {

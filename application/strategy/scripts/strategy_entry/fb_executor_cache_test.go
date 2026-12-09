@@ -6,6 +6,18 @@ import (
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 )
 
+func TestFBFavoriteRetryLater(t *testing.T) {
+	if !fbFavoriteRetryLater("fb executor POST /v1/fb/favorite-match: context deadline exceeded") {
+		t.Fatal("deadline should retry without alarm")
+	}
+	if !fbFavoriteRetryLater("worker busy") {
+		t.Fatal("busy should retry without alarm")
+	}
+	if fbFavoriteRetryLater("store follow update failed") {
+		t.Fatal("real failure should still alarm")
+	}
+}
+
 func TestApplyFBCalibrateKeepsOnlyTradable(t *testing.T) {
 	e := &Entry{fbFavoriteByMatch: map[int64]httpentity.FBFavoriteCalibMatch{
 		9: {MatchID: 9, OnScreen: true},

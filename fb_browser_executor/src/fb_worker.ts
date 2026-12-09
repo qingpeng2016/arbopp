@@ -1419,7 +1419,71 @@ export class FBBrowserWorker {
   }
 
   async favoriteMatch(matchId: number): Promise<FBFavoriteMatchesResp> {
-    return this.favoriteMatches({ match_ids: [matchId], verify: false });
+    const empty = (reason: string): FBFavoriteMatchesResp => ({
+      ok: false,
+      results: [],
+      verified_on_favorites_page: false,
+      favorites_page_count: 0,
+      reason,
+    });
+    if (this.state === "BOOTING") return empty("worker booting");
+    if (!this.page) return empty("page not initialized");
+    if (this.busy) return empty("worker busy");
+    return this.runSerialized(() => this.favoriteMatchFastLocked(matchId));
+  }
+
+  /** 心跳补收藏：只写 storage / Vuex，不切早盘、滚球、联赛页，避免挡住下单。 */
+  private async favoriteMatchFastLocked(matchId: number): Promise<FBFavoriteMatchesResp> {
+    const empty = (reason: string): FBFavoriteMatchesResp => ({
+      ok: false,
+      results: [],
+      verified_on_favorites_page: false,
+      favorites_page_count: 0,
+      reason,
+    });
+    if (!this.page) return empty("page not initialized");
+    if (this.busy) return empty("worker busy");
+    await this.refreshSessionState();
+    if (!this.loggedIn) return empty("NEED_AUTH");
+    const meta = await this.lookupFavoriteMatch(matchId);
+    if (!meta.home || !meta.away) return empty(meta.reason || "match names not found");
+    const sportId = meta.sportId > 0 ? meta.sportId : 1;
+    const alreadyLs = await this.isMatchInFollowingStorage(sportId, matchId);
+    const alreadyStore = await this.isMatchInStoreFollowing(sportId, matchId);
+    if (alreadyLs || alreadyStore) {
+      await this.mergeFollowingStorage(sportId, [matchId]);
+      wlog(`favorite fast skip match=${matchId} already following`);
+      return {
+        ok: true,
+        results: [{ match_id: matchId, home: meta.home, away: meta.away, ok: true, already_in_storage: true }],
+        verified_on_favorites_page: false,
+        favorites_page_count: 0,
+      };
+    }
+    await this.mergeFollowingStorage(sportId, [matchId]);
+    const store = await this.addMatchFollowingViaStore(sportId, matchId);
+    const inLs = await this.isMatchInFollowingStorage(sportId, matchId);
+    const ok = store.updated || store.already || inLs;
+    wlog(`favorite fast match=${matchId} ok=${ok} store=${store.updated} ls=${inLs}`);
+    return {
+      ok,
+      results: [
+        {
+          match_id: matchId,
+          home: meta.home,
+          away: meta.away,
+          league: meta.league,
+          ok,
+          already_in_storage: inLs || store.already,
+          storage_updated: inLs,
+          store_updated: store.updated,
+          reason: ok ? undefined : store.reason || "store follow update failed",
+        },
+      ],
+      verified_on_favorites_page: false,
+      favorites_page_count: 0,
+      reason: ok ? undefined : store.reason || "store follow update failed",
+    };
   }
 
   async favoriteMatches(req: FBFavoriteMatchesReq): Promise<FBFavoriteMatchesResp> {
