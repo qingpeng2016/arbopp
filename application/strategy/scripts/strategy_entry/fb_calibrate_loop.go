@@ -155,10 +155,6 @@ func (e *Entry) notifyFBCalibrateSuccess(ctx context.Context, out httpentity.FBC
 			Value: line,
 		})
 	}
-	notification.SendErrorLog(ctx, "strategy_entry-fb-calibrate-ok",
-		zap.Int("cached_count", out.CachedCount),
-		zap.Int("on_screen", len(onScreen)),
-	)
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "差异报价 FB内存坐标已更新", fields)
 }
 

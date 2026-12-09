@@ -70,7 +70,18 @@ func (c *ExecutorClient) PrewarmMatch(ctx context.Context, req entity.FBPrewarmR
 
 func (c *ExecutorClient) CalibrateFavorites(ctx context.Context) (entity.FBCalibrateFavoritesResp, error) {
 	var out entity.FBCalibrateFavoritesResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{}, &out)
+	// 全表扫收藏位常 >15s，勿用默认 ExecutorClient 的 15s 总超时。
+	timeout := 90 * time.Second
+	if d, ok := ctx.Deadline(); ok {
+		if u := time.Until(d); u > 0 && u < timeout {
+			timeout = u
+		}
+	}
+	hc := &http.Client{Timeout: timeout, Transport: c.http.Transport}
+	if hc.Transport == nil {
+		hc.Transport = http.DefaultTransport
+	}
+	err := c.doJSONWithClient(ctx, hc, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{}, &out)
 	return out, err
 }
 
@@ -81,6 +92,13 @@ func (c *ExecutorClient) MarketLocked(ctx context.Context, req entity.FBMarketLo
 }
 
 func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body any, dst any) error {
+	return c.doJSONWithClient(ctx, c.http, method, path, body, dst)
+}
+
+func (c *ExecutorClient) doJSONWithClient(ctx context.Context, hc *http.Client, method, path string, body any, dst any) error {
+	if hc == nil {
+		hc = c.http
+	}
 	var r io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -100,7 +118,7 @@ func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body a
 	if c.secret != "" {
 		req.Header.Set("X-FB-Secret", c.secret)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("fb executor %s %s: %w", method, path, err)
 	}
