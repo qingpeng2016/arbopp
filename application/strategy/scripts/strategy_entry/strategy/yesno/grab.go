@@ -1,7 +1,6 @@
 package yesno
 
 import (
-	"strings"
 	"sync"
 	"time"
 
@@ -198,26 +197,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
-	fbMarketBlocked := false
-	fbMarketBlockReason := ""
-	if tradeOK && !tradeMock && !openBlocked {
-		if blocked, why := BlockFireIfFBPrecheck(&r.w.Ops, tradePick.Yes, tradePick.No); blocked {
-			fbMarketBlocked = true
-			fbMarketBlockReason = why
-			if r.w.Ops.NotifyFBFirePrecheckSkipped != nil {
-				for _, leg := range []ExecSide{tradePick.Yes, tradePick.No} {
-					if strings.EqualFold(strings.TrimSpace(leg.Platform), appcommon.PlatformFB) {
-						r.w.Ops.NotifyFBFirePrecheckSkipped(mapKey, why, leg.Index)
-						break
-					}
-				}
-			}
-		}
-	}
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked && !fbMarketBlocked && ctx.Err() == nil {
+	if tradeOK && !openBlocked && ctx.Err() == nil {
 		if GlobalFireLockEnabled(&r.w.Ops) {
 			if !TryAcquireGlobalFire(&r.w.Ops) {
 				globalFireBlocked = true
@@ -340,11 +323,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "global_fire_lock_held"
 		case fireIntervalBlocked:
 			reason = "fire_min_interval"
-		case fbMarketBlocked:
-			reason = "fb_fire_precheck_blocked"
-			if fbMarketBlockReason != "" {
-				reason = fbMarketBlockReason
-			}
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:

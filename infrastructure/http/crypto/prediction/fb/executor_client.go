@@ -107,29 +107,6 @@ func (c *ExecutorClient) FavoriteMatch(ctx context.Context, matchID int64) (enti
 	return out, err
 }
 
-func (c *ExecutorClient) CalibrateFavorites(ctx context.Context, matchIDs []int64) (entity.FBCalibrateFavoritesResp, error) {
-	var out entity.FBCalibrateFavoritesResp
-	// 全表扫收藏位常 >15s，勿用默认 ExecutorClient 的 15s 总超时。
-	timeout := 90 * time.Second
-	if d, ok := ctx.Deadline(); ok {
-		if u := time.Until(d); u > 0 && u < timeout {
-			timeout = u
-		}
-	}
-	hc := &http.Client{Timeout: timeout, Transport: c.http.Transport}
-	if hc.Transport == nil {
-		hc.Transport = http.DefaultTransport
-	}
-	err := c.doJSONWithClient(ctx, hc, http.MethodPost, "/v1/fb/calibrate-favorites", map[string]any{"match_ids": matchIDs}, &out)
-	return out, err
-}
-
-func (c *ExecutorClient) MarketLocked(ctx context.Context, req entity.FBMarketLockReq) (entity.FBMarketLockResp, error) {
-	var out entity.FBMarketLockResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/fb/market-locked", req, &out)
-	return out, err
-}
-
 func (c *ExecutorClient) doJSON(ctx context.Context, method, path string, body any, dst any) error {
 	return c.doJSONWithClient(ctx, c.http, method, path, body, dst)
 }

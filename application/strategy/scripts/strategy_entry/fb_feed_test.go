@@ -72,20 +72,12 @@ func (fbTestExecutor) GetOrderStatus(context.Context, string) (httpentity.FBOrde
 
 func (fbTestExecutor) PrewarmMatch(context.Context, httpentity.FBPrewarmReq) error { return nil }
 
-func (fbTestExecutor) CalibrateFavorites(context.Context, []int64) (httpentity.FBCalibrateFavoritesResp, error) {
-	return httpentity.FBCalibrateFavoritesResp{}, nil
-}
-
 func (fbTestExecutor) ListFavoriteMatchIDs(context.Context) (httpentity.FBFavoriteIDsResp, error) {
 	return httpentity.FBFavoriteIDsResp{OK: true}, nil
 }
 
 func (fbTestExecutor) FavoriteMatch(context.Context, int64) (httpentity.FBFavoriteMatchResp, error) {
 	return httpentity.FBFavoriteMatchResp{OK: true}, nil
-}
-
-func (fbTestExecutor) MarketLocked(context.Context, httpentity.FBMarketLockReq) (httpentity.FBMarketLockResp, error) {
-	return httpentity.FBMarketLockResp{OK: true, Locked: false}, nil
 }
 
 type fbStrategyOrders struct {
@@ -185,7 +177,6 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				}
 				e.paramBox.Store(params)
 				w := newWatch(t.Context(), e, g)
-				w.Ops.FBFirePrecheck = func(int) (bool, string) { return false, "" }
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())
 				} else {

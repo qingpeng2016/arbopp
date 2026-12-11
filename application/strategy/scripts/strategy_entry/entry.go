@@ -76,19 +76,9 @@ type Entry struct {
 	detectLatOnextwo  *DetectLatency
 	fireLatYesno      *DetectLatency
 	fireLatOnextwo    *DetectLatency
-	fbPrewarmMu       sync.Mutex
-	fbPrewarmAt       map[int64]time.Time // match_id → last prewarm
-	fbCalibMu         sync.Mutex
-	fbCalibAt         time.Time // last successful「我的关注」独赢位校准
-	fbCalibRunning    bool
-	fbCalibNotifyAt   time.Time
-	fbCalibOKNotifyAt time.Time
-	fbCacheMu         sync.RWMutex
-	fbFavoriteByMatch map[int64]httpentity.FBFavoriteCalibMatch
-	fbLockByKey       map[string]fbLockSnapshot
-	fbSkipNotifyMu    sync.Mutex
-	fbSkipNotifyAt    map[string]time.Time
-	endedMapKeys      map[string]struct{} // FB ms=0，已结束，不再纳入策略
+	fbPrewarmMu  sync.Mutex
+	fbPrewarmAt  map[int64]time.Time // match_id → last prewarm
+	endedMapKeys map[string]struct{} // FB ms=0，已结束，不再纳入策略
 }
 
 type running struct {
@@ -612,18 +602,6 @@ func (e *Entry) loop(ctx context.Context) {
 		defer func() {
 			cancelPoll()
 			<-pollDone
-		}()
-	}
-	if e.fbExecutor != nil {
-		calibCtx, cancelCalib := context.WithCancel(ctx)
-		calibDone := make(chan struct{})
-		go func() {
-			defer close(calibDone)
-			e.runFBExecutorBackground(calibCtx)
-		}()
-		defer func() {
-			cancelCalib()
-			<-calibDone
 		}()
 	}
 	httpCtx, cancelHTTP := context.WithCancel(ctx)

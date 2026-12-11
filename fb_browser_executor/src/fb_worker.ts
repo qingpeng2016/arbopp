@@ -262,8 +262,8 @@ export class FBBrowserWorker {
         sleep(32000),
       ]);
       await this.page.bringToFront().catch(() => {});
-    } else if (this.isBaseHost(opened)) {
-      wlog(`keep existing page ${opened}`);
+    } else if (this.isSportsSpa(opened)) {
+      wlog(`keep existing sports page ${opened}`);
     } else {
       console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
       await Promise.race([
@@ -386,13 +386,19 @@ export class FBBrowserWorker {
         return { ok: false, logged_in: false, url: "", reason: "page not initialized" };
       }
       const prevUrl = page.url();
-      if (this.loggedIn && this.isBaseHost(prevUrl) && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
+      if (this.isPickerHost(prevUrl)) {
+        return { ok: true, logged_in: this.loggedIn, url: prevUrl };
+      }
+      if (this.loggedIn && this.isSportsSpa(prevUrl) && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
         return { ok: true, logged_in: true, url: prevUrl };
       }
 
       this.activeMatchId = 0;
       await page.bringToFront();
-      if (!this.isBaseHost(page.url()) || !page.url().includes("#/") || page.url().includes("leagueId=") || page.url().includes("type=5")) {
+      const cur = page.url();
+      if (this.isSportsSpa(cur) && (!cur.includes("#/") || cur.includes("leagueId=") || cur.includes("matchId=") || cur.includes("type=5"))) {
+        await page.goto(this.sportsHome(cur), { waitUntil: "domcontentloaded", timeout: 30000 });
+      } else if (!this.isSportsSpa(cur) && !this.isPickerHost(cur)) {
         await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
       }
       await page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
@@ -3992,14 +3998,37 @@ export class FBBrowserWorker {
     return resp;
   }
 
-  /** 启动页。122.com 会再跳到镜像，这里只认入口域名。 */
-  private isBaseHost(url: string): boolean {
+  /** 122.com 是选线入口，登录后会跳到别的体育站。 */
+  private isPickerHost(url: string): boolean {
     try {
       const host = new URL(url).hostname.toLowerCase();
-      const base = new URL(this.selectors.baseUrl).hostname.toLowerCase();
-      return host === base || host.endsWith(`.${base}`);
+      return host === "122.com" || host.endsWith(".122.com");
     } catch {
       return false;
+    }
+  }
+
+  /** 已经进入体育站（不是 122 选线页，也不是 fb.vip）。 */
+  private isSportsSpa(url: string): boolean {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      if (!host || host === "122.com" || host.endsWith(".122.com")) return false;
+      if (host === "fb.vip" || host.endsWith(".fb.vip")) return false;
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      return u.pathname.includes("index.html") || u.hash.startsWith("#/");
+    } catch {
+      return false;
+    }
+  }
+
+  private sportsHome(url: string): string {
+    try {
+      const u = new URL(url);
+      const path = u.pathname.includes("index.html") ? u.pathname : "/index.html";
+      return `${u.origin}${path}#/`;
+    } catch {
+      return this.selectors.baseUrl;
     }
   }
 
@@ -4696,8 +4725,10 @@ export class FBBrowserWorker {
   /** evaluate 悬挂时回到首页，避免下一单 CDP 永久排队。 */
   private async recoverStuckPage(): Promise<void> {
     if (!this.page) return;
+    const current = this.page.url();
+    const target = this.isSportsSpa(current) ? this.sportsHome(current) : this.selectors.baseUrl;
     await this.page
-      .goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20_000 })
+      .goto(target, { waitUntil: "domcontentloaded", timeout: 20_000 })
       .catch(() => {});
     await sleep(600);
   }

@@ -1,11 +1,9 @@
 package onextwo
 
 import (
-	"strings"
 	"sync"
 	"time"
 
-	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
@@ -119,26 +117,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
-	fbMarketBlocked := false
-	fbMarketBlockReason := ""
-	if tradeOK && !tradeMock && !openBlocked {
-		if blocked, why := yesno.BlockFireIfFBPrecheck(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); blocked {
-			fbMarketBlocked = true
-			fbMarketBlockReason = why
-			if r.w.Ops.NotifyFBFirePrecheckSkipped != nil {
-				for _, leg := range tradePick.Legs {
-					if strings.EqualFold(strings.TrimSpace(leg.Platform), appcommon.PlatformFB) {
-						r.w.Ops.NotifyFBFirePrecheckSkipped(mapKey, why, leg.Index)
-						break
-					}
-				}
-			}
-		}
-	}
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked && !fbMarketBlocked && ctx.Err() == nil {
+	if tradeOK && !openBlocked && ctx.Err() == nil {
 		if yesno.GlobalFireLockEnabled(&r.w.Ops) {
 			if !yesno.TryAcquireGlobalFire(&r.w.Ops) {
 				globalFireBlocked = true
@@ -253,11 +235,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "global_fire_lock_held"
 		case fireIntervalBlocked:
 			reason = "fire_min_interval"
-		case fbMarketBlocked:
-			reason = "fb_fire_precheck_blocked"
-			if fbMarketBlockReason != "" {
-				reason = fbMarketBlockReason
-			}
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
