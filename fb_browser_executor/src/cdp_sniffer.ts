@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { Page, Response } from "patchright";
 import type { SelectorConfig } from "./config.js";
 import type { FBLiveQuoteSnap, SniffRecord } from "./types.js";
@@ -108,6 +110,36 @@ export class CDPSniffer {
 
   private loggedSearch = false;
 
+  /** 把页面自己发的下单请求原样落盘（Authorization 只留长度），用来还原协议，不进内存 records。 */
+  private async captureOrderCall(resp: Response, respText: string): Promise<void> {
+    try {
+      const req = resp.request();
+      const headers = req.allHeaders ? await req.allHeaders() : req.headers();
+      const safeHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(headers)) {
+        const lk = k.toLowerCase();
+        if (lk === "cookie") safeHeaders[k] = `<${String(v).length} chars>`;
+        else if (/authorization|token/.test(lk)) safeHeaders[k] = `<${String(v).length} chars>`;
+        else safeHeaders[k] = String(v);
+      }
+      const line = JSON.stringify({
+        ts_ms: Date.now(),
+        method: req.method(),
+        url: resp.url(),
+        status: resp.status(),
+        request_headers: safeHeaders,
+        request_body_raw: req.postData() || "",
+        response_text: respText.slice(0, 6000),
+      });
+      const dir = path.resolve(process.cwd(), "log");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(path.join(dir, "fb_bet_capture.jsonl"), line + "\n");
+      console.log(`[sniff] order call captured -> log/fb_bet_capture.jsonl ${resp.url()}`);
+    } catch {
+      // ignore capture failures
+    }
+  }
+
   private async handleResponse(resp: Response): Promise<void> {
     const url = resp.url();
     if (!this.loggedSearch && /queryMatch|Recommend|search/i.test(url)) {
@@ -119,9 +151,9 @@ export class CDPSniffer {
     if (!category) return;
 
     const req = resp.request();
-    if (category === "match_detail") {
+    if (/\/v1\//.test(url)) {
       const headerMap = req.allHeaders ? await req.allHeaders() : req.headers();
-      if (!this.loggedDetailHeaderKeys) {
+      if (category === "match_detail" && !this.loggedDetailHeaderKeys) {
         this.loggedDetailHeaderKeys = true;
         console.log(`[sniff] detail header keys=${Object.keys(headerMap).join(",")}`);
       }
@@ -129,6 +161,9 @@ export class CDPSniffer {
         if (!value) continue;
         if (key.toLowerCase() === "cookie") this.lastApiCookie = value;
         if (/authorization|^token$|x-token|player-token/i.test(key)) {
+          if (this.lastApiAuth !== value) {
+            console.log(`[sniff] api auth captured header=${key} len=${value.length} url=${url.slice(0, 80)}`);
+          }
           this.lastApiAuth = value;
           this.lastApiAuthHeader = key;
         }
@@ -145,11 +180,16 @@ export class CDPSniffer {
     }
 
     let respBody: unknown;
+    let respText = "";
     try {
-      const text = await resp.text();
-      respBody = redactObject(safeParseJson(text));
+      respText = await resp.text();
+      respBody = redactObject(safeParseJson(respText));
     } catch {
       return;
+    }
+
+    if (/\/v1\/order\/(bet\/|getStakeOrderStatus|reserve\/bet)/i.test(url)) {
+      void this.captureOrderCall(resp, respText);
     }
 
     let reqBody: unknown;

@@ -7,6 +7,7 @@ import (
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
@@ -23,7 +24,13 @@ func QuoteExecSide(w *watchgroup.Watch, view book.Snapshot, index int) (ExecSide
 	rate := TradeFeeRate(platform, deref(oc.Category), deref(oc.SubCategory), oc.Config, w.Ops.TradeFee)
 	side := ExecSide{Side: Side{Index: index, Fee: rate}, OutcomeID: oc.ID, Platform: platform,
 		MarketID: oc.PlatformMarketOutcomeID, YesToken: oc.YesTokenID, NoToken: oc.NoTokenID,
-		yesQuote: w.Quote(view, index, true), noQuote: w.Quote(view, index, false)}
+		MatchName: deref(oc.MarketName),
+		yesQuote:  w.Quote(view, index, true), noQuote: w.Quote(view, index, false)}
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		if cfg, err := broker.ParseFBOutcomeConfig(oc); err == nil {
+			side.Board = broker.FBBoardLabel(cfg, side.MatchName, deref(oc.OutcomeName), 0)
+		}
+	}
 	side.YesPx, side.YesSz, _ = side.yesQuote.Top()
 	side.NoPx, side.NoSz, _ = side.noQuote.Top()
 	return side, side.YesPx > 0 || side.NoPx > 0

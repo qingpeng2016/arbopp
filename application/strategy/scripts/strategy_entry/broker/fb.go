@@ -152,7 +152,7 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 		out.Fill = fill
 		return out, nil
 	case "PENDING_CONFIRM":
-		return out, fmt.Errorf("fb order pending confirm: %s", strings.TrimSpace(resp.RejectReason))
+		return out, fmt.Errorf("fb order pending confirm: %s", fbReasonWithBoard(resp.RejectReason, fbCfg, oc, resp.AcceptedOdds))
 	default:
 		reason := strings.TrimSpace(resp.RejectReason)
 		if reason == "" {
@@ -161,8 +161,20 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 		if reason == "" {
 			reason = resp.Status
 		}
-		return out, fmt.Errorf("fb bet rejected: %s", reason)
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(reason, fbCfg, oc, resp.AcceptedOdds))
 	}
+}
+
+func fbReasonWithBoard(reason string, cfg FBOutcomeConfig, oc *persistententity.MarketOutcome, odds float64) string {
+	reason = strings.TrimSpace(reason)
+	if strings.Contains(reason, "盘口 ") {
+		return reason
+	}
+	board := FBBoardLabel(cfg, derefStr(oc.MarketName), derefStr(oc.OutcomeName), odds)
+	if reason == "" {
+		return board
+	}
+	return reason + " | " + board
 }
 
 func derefStr(p *string) string {
@@ -170,6 +182,36 @@ func derefStr(p *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*p)
+}
+
+// FBBoardLabel 是这场下到哪个盘口，写进拒单原因和通知。
+func FBBoardLabel(cfg FBOutcomeConfig, matchName, outcomeName string, odds float64) string {
+	if strings.TrimSpace(matchName) == "" {
+		matchName = fmt.Sprintf("match=%d", cfg.MatchID)
+	}
+	sel := "未知"
+	switch cfg.Selection {
+	case 1:
+		sel = "主"
+	case 2:
+		sel = "客"
+	case 3:
+		sel = "和"
+	}
+	if name := strings.TrimSpace(outcomeName); name != "" && name != sel {
+		sel = sel + " " + name
+	}
+	market := "盘口"
+	if cfg.MarketType == 1005 {
+		market = "胜平负"
+	} else if cfg.MarketType > 0 {
+		market = fmt.Sprintf("mty=%d", cfg.MarketType)
+	}
+	line := fmt.Sprintf("比赛 %s 盘口 %s %s market=%d", matchName, market, sel, cfg.MarketID)
+	if odds > 1 {
+		line += fmt.Sprintf(" @ %.2f", odds)
+	}
+	return line
 }
 
 // FBStakeForShares 用两位小数本金买够 netQty 份额。赔率 3.09、份额 6 时本金是 1.95，不是 floor 出来的 1。

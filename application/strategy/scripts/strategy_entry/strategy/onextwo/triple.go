@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 // TriplePick 三路 YES 或三路 NO 组合。
@@ -23,9 +22,7 @@ type TriplePick struct {
 	SizeCheckOK bool
 }
 
-func (p TriplePick) mockOnly() bool {
-	return watchgroup.HasFB(p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform)
-}
+func (p TriplePick) mockOnly() bool { return false }
 
 func outcomeNormFromGroupKey(groupKey string) string {
 	parts := strings.Split(groupKey, "|")

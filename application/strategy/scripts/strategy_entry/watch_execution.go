@@ -37,8 +37,7 @@ func (w *watch) canTradeLocal(platform string) bool {
 func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 	oc := &w.Outcomes[outcomeIndex]
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		dryRun := w.entry != nil && w.entry.Params().SimOrdersEnabled
-		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, dryRun)
+		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
 	}
 	if w.entry.Params().SimOrdersEnabled {
 		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
@@ -104,7 +103,7 @@ func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun
 func (w *watch) sendMockLeg(outcomeIndex int, buyYes bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
 	platform := strings.ToUpper(strings.TrimSpace(w.Outcomes[outcomeIndex].Platform))
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, true)
+		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
 	}
 	w.recordPreAPI(platform)
 	res := broker.SimulateSend(px, qty)

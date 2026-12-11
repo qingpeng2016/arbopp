@@ -138,6 +138,7 @@ type ExecSide struct {
 	Side
 	OutcomeID                             uint
 	Platform, MarketID, YesToken, NoToken string
+	MatchName, Board                      string
 	yesQuote, noQuote                     watchgroup.LegQuote
 }
 

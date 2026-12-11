@@ -66,6 +66,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "side_a", Value: sideLabel(a.Platform, hit.Pick.YesBuyYes)},
 		{Key: "side_b", Value: sideLabel(b.Platform, hit.Pick.NoBuyYes)},
 		{Key: "qty", Value: strconv.FormatFloat(hit.Pick.Qty, 'f', -1, 64)},
+		{Key: "match", Value: firstNonEmpty(a.MatchName, b.MatchName)},
+		{Key: "board_a", Value: a.Board},
+		{Key: "board_b", Value: b.Board},
 		{Key: "per_share", Value: strconv.FormatFloat(hit.Pick.Per, 'f', -1, 64)},
 		{Key: "fill_a", Value: strconv.FormatFloat(hit.YesFill, 'f', -1, 64)},
 		{Key: "fill_b", Value: strconv.FormatFloat(hit.NoFill, 'f', -1, 64)},
@@ -316,6 +319,10 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
 	tp, ta, tq := OrderTradeFill(px, fill)
+	isSim := OrderSimFlag(d.SimOrders, send)
+	if strings.EqualFold(s.Platform, appcommon.PlatformFB) {
+		isSim = 0
+	}
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType, StrategyMode: persistententity.StrategyModeWSTaker,
 		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,
@@ -328,7 +335,7 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		Fee:          decimal.NewFromFloat(send.Fee).Round(8),
 		Status:       status,
 		OrderTrigger: persistententity.OrderTriggerLocal,
-		IsSim:        OrderSimFlag(d.SimOrders, send),
+		IsSim:        isSim,
 		Node:         strings.ToUpper(strings.TrimSpace(conf.GetRunNode())),
 		ErrMsg:       errMsg,
 		SentAt:       sentAt,
@@ -354,6 +361,15 @@ func sideLabel(platform string, buyYes bool) string {
 		s = "YES"
 	}
 	return strings.ToUpper(strings.TrimSpace(platform)) + " " + s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func sideToken(platform, yesToken, noToken string, buyYes bool) string {

@@ -28,7 +28,7 @@ type FilledPick struct {
 	SizeCheckOK         bool
 }
 
-func (p FilledPick) mockOnly() bool { return watchgroup.HasFB(p.Yes.Platform, p.No.Platform) }
+func (p FilledPick) mockOnly() bool { return false }
 
 func (r *Runner) bestFilledPick(group OutcomeGroup) (FilledPick, bool) {
 	_, best, ok := r.AllFilledPicks(group, r.limits())

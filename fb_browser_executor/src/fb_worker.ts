@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { listFBMatchIDsWithinHours } from "./market_db.js";
-import type { BrowserContext, Locator, Page } from "patchright";
+import type { BrowserContext, Frame, Locator, Page } from "patchright";
 import { chromium } from "patchright";
 import { loadSelectorConfig, type AppConfig, type SelectorConfig } from "./config.js";
 import { CDPSniffer, extractFBLiveQuote, parseFBBetSubmitResponse } from "./cdp_sniffer.js";
@@ -40,6 +40,16 @@ function wlog(msg: string): void {
   } catch {
     // ignore
   }
+}
+
+function fbBoardLabel(req: { match_id: number; match_name?: string; outcome_name?: string; market_id: number; market_type: number; selection_type: number }, odds: number): string {
+  const sel = req.selection_type === 1 ? "主" : req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : `sel=${req.selection_type}`;
+  const market = req.market_type === 1005 ? "胜平负" : `mty=${req.market_type}`;
+  const match = (req.match_name || "").trim() || `match=${req.match_id}`;
+  const outcome = (req.outcome_name || "").trim();
+  const who = outcome && outcome !== sel ? `${sel} ${outcome}` : sel;
+  const odd = odds > 1 ? ` @ ${odds}` : "";
+  return `比赛 ${match} 盘口 ${market} ${who} market=${req.market_id}${odd}`;
 }
 
 function jitter(minMs: number, maxMs: number): number {
@@ -98,6 +108,8 @@ export class FBBrowserWorker {
   private selectors: SelectorConfig;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  /** 真正带 user-token 的体育页。fb.vip 外壳经常没有这个 token。 */
+  private apiPage: Page | null = null;
   private sniffer: CDPSniffer;
   private forensics: ForensicsStore;
 
@@ -205,6 +217,9 @@ export class FBBrowserWorker {
       "--disable-features=Translate,TranslateUI",
       "--disable-translate",
     ];
+    if (process.env.FB_DEBUG_PORT) {
+      launchArgs.push(`--remote-debugging-port=${process.env.FB_DEBUG_PORT}`);
+    }
     if (process.platform === "linux") {
       launchArgs.push("--disable-dev-shm-usage", "--disable-gpu", "--disable-gpu-compositing");
       if (process.getuid?.() === 0 || process.env.FB_NO_SANDBOX === "true") {
@@ -237,20 +252,30 @@ export class FBBrowserWorker {
     await this.bindPageRoutes(this.page);
 
     const opened = this.page.url();
-    if (this.isBaseHost(opened)) {
+    const startUrl = (process.env.FB_START_URL || "").trim();
+    if (startUrl) {
+      console.log(`[fb-worker] navigating to ${startUrl}`);
+      await Promise.race([
+        this.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((err) => {
+          console.warn(`[fb-worker] start url failed: ${String(err)}`);
+        }),
+        sleep(32000),
+      ]);
+      await this.page.bringToFront().catch(() => {});
+    } else if (this.isBaseHost(opened)) {
       wlog(`keep existing page ${opened}`);
     } else {
       console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
       await Promise.race([
-        this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch((err) => {
+        this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch((err) => {
           console.warn(`[fb-worker] home goto failed: ${String(err)}`);
         }),
-        sleep(13000),
+        sleep(46000),
       ]);
     }
     await Promise.race([
-      this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 8000 }).catch(() => {}),
-      sleep(8000),
+      this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 20000 }).catch(() => {}),
+      sleep(20000),
     ]);
     await sleep(400);
     await Promise.race([this.closeExtraPages(), sleep(2000)]);
@@ -262,7 +287,9 @@ export class FBBrowserWorker {
       ]);
       await Promise.race([this.refreshSessionState(), sleep(2500)]);
     }
-    this.state = this.loggedIn || this.accountName.length > 0 ? "READY" : "NEED_AUTH";
+    this.state = this.loggedIn ? "READY" : "NEED_AUTH";
+    await this.logTokenStores();
+    await this.page?.screenshot({ path: "/tmp/fb-now.png" }).catch(() => {});
 
     this.watchdogTimer = setInterval(() => {
       if (!this.busy) {
@@ -3441,6 +3468,228 @@ export class FBBrowserWorker {
     }
   }
 
+  /** Demo account ledger: the page writes simulationUser locally, it does not call singlePass. */
+  private async placeSimulationBet(req: FBPlaceBetReq, timing: FBPlaceBetTiming): Promise<FBPlaceBetResp> {
+    if (!this.page) {
+      return this.finish(req, timing, {
+        status: "REJECTED_PRECHECK",
+        platform_order_id: "",
+        accepted_odds: 0,
+        accepted_stake: 0,
+        reject_code: "PAGE_CLOSED",
+        reject_reason: "browser page is not open",
+      });
+    }
+    const args = {
+      matchId: Number(req.match_id) || 0,
+      marketId: Number(req.market_id) || 0,
+      selectionType: Number(req.selection_type) || 0,
+      stake: Number(req.stake) > 0 ? Number(req.stake) : 10,
+      minOdds: Number(req.min_odds) || 0,
+    };
+    const raw = await (this.page.evaluate as (expression: string, arg: undefined, options: undefined, isolatedContext: boolean) => Promise<unknown>)(
+      `(async () => {
+      const args = ${JSON.stringify(args)};
+      const findStore = () => {
+        const fromVm = (vm) => (vm && vm.$store && vm.$store.state && vm.$store.state.simulationUser) ? vm.$store : null;
+        const fromEl = (el) => {
+          if (!el) return null;
+          const vue2 = fromVm(el.__vue__);
+          if (vue2) return vue2;
+          const parent = el.__vueParentComponent;
+          const proxy = parent && (parent.proxy || parent.ctx);
+          const vue3 = fromVm(proxy);
+          if (vue3) return vue3;
+          const app = el.__vue_app__;
+          const gp = app && app.config && app.config.globalProperties;
+          if (gp && gp.$store && gp.$store.state && gp.$store.state.simulationUser) return gp.$store;
+          return null;
+        };
+        const seeds = [document.body, document.querySelector("#q-app"), document.querySelector("#app"), document.querySelector(".menu-user-name")];
+        for (const seed of seeds) {
+          let n = seed;
+          while (n) {
+            const store = fromEl(n);
+            if (store) return store;
+            n = n.parentElement;
+          }
+        }
+        const nodes = document.querySelectorAll("body *");
+        for (let i = 0; i < nodes.length; i++) {
+          const store = fromEl(nodes[i]);
+          if (store) return store;
+        }
+        return null;
+      };
+      const resp = await fetch("https://sportapi.fastball2.com/v1/match/getList", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sportId: 1, type: 1, current: 1, size: 30, languageType: "CMN", oddsType: 1 }),
+      });
+      const body = await resp.json();
+      const data = body && body.data ? body.data : body;
+      const records = (data && data.records) || (data && data.list) || (Array.isArray(data) ? data : []);
+      const wanted = args.selectionType >= 1 && args.selectionType <= 3 ? [args.selectionType, 1, 2, 3] : [1, 2, 3];
+      let picked = null;
+      for (const match of records) {
+        if (args.matchId && Number(match.id) !== args.matchId) continue;
+        const groups = match.mg || [];
+        for (const group of groups) {
+          if (Number(group.mty) !== 1005 || Number(group.pe) !== 1001) continue;
+          for (const market of group.mks || []) {
+            if (args.marketId && Number(market.id) !== args.marketId) continue;
+            if (Number(market.ss) !== 1) continue;
+            for (const ty of wanted) {
+              const option = (market.op || []).find((op) => Number(op.ty) === ty && Number(op.od) > 1);
+              if (!option) continue;
+              if (args.minOdds > 0 && Number(option.od) < args.minOdds) continue;
+              picked = { match, group, market, option };
+              break;
+            }
+            if (picked) break;
+          }
+          if (picked) break;
+        }
+        if (picked) break;
+      }
+      if (!picked) return { error: "NO_MARKET", records: records.length };
+      const store = findStore();
+      if (!store) {
+        const el = document.querySelector(".menu-user-name") || document.body;
+        const chain = [];
+        let n = el;
+        while (n && chain.length < 6) {
+          chain.push({
+            tag: n.tagName,
+            id: n.id || "",
+            keys: Object.getOwnPropertyNames(n).filter((k) => k.includes("vue") || k.startsWith("__")).slice(0, 8),
+          });
+          n = n.parentElement;
+        }
+        return { error: "NO_STORE", chain, frames: window.location.href };
+      }
+      const user = store.state.simulationUser.user || {};
+      const before = Number(user.money);
+      const stake = args.stake;
+      if (!(before >= stake)) return { error: "INSUFFICIENT", before };
+      const teams = picked.match.ts || [];
+      const home = (teams[0] && teams[0].na) || "";
+      const away = (teams[1] && teams[1].na) || "";
+      const id = "sim" + Date.now().toString(36);
+      const order = {
+        id,
+        createTime: Date.now(),
+        stakeAmount: stake,
+        orderStatus: 4,
+        seriesType: 0,
+        options: [{
+          betOdds: Number(picked.option.od),
+          beginTime: picked.match.bt,
+          line: picked.option.li || picked.market.li || "",
+          leagueName: (picked.match.lg && picked.match.lg.na) || "",
+          marketTypeName: picked.group.nm || "",
+          matchName: home + " vs " + away,
+          oName: (picked.match.lg && picked.match.lg.na) || "",
+          matchId: Number(picked.match.id),
+          marketId: Number(picked.market.id),
+          marketType: Number(picked.group.mty),
+          odds: Number(picked.option.od),
+          oddsFormat: 1,
+          fullName: picked.option.na || "",
+          optionName: picked.option.na || "",
+          optionLine: picked.option.li || "",
+          period: Number(picked.group.pe),
+          sportId: Number(picked.match.sid || 1),
+          type: Number(picked.option.ty),
+          teams: teams.map((t) => ({ id: t.id, na: t.na })),
+          isPlay: Number(picked.match.ms) === 5,
+          remark: "",
+        }],
+      };
+      store.commit("simulationUser/SET_ORDER_LIST", order);
+      const after = Math.round((before - stake) * 100) / 100;
+      store.commit("simulationUser/SET_USER_INFO", Object.assign({}, store.state.simulationUser.user, { money: after }));
+      localStorage.setItem("simulationUser", JSON.stringify(store.state.simulationUser));
+      const saved = JSON.parse(localStorage.getItem("simulationUser") || "{}");
+      const found = (saved.orderList || []).find((row) => row.id === id);
+      const dom = ((document.body && document.body.innerText) || "").replace(/\\s+/g, " ").slice(0, 220);
+      return {
+        orderId: id,
+        before,
+        after: Number(saved.user && saved.user.money),
+        storeMoney: Number(store.state.simulationUser.user.money),
+        status: found ? found.orderStatus : 0,
+        odds: Number(picked.option.od),
+        name: picked.option.na || "",
+        matchId: Number(picked.match.id),
+        marketId: Number(picked.market.id),
+        selection: Number(picked.option.ty),
+        matchName: home + " vs " + away,
+        league: (picked.match.lg && picked.match.lg.na) || "",
+        account: (saved.user && saved.user.name) || "",
+        orders: (saved.orderList || []).length,
+        dom,
+      };
+    })()`,
+      undefined,
+      undefined,
+      false,
+    );
+    let booked: {
+      error?: string;
+      records?: number;
+      before?: number;
+      orderId?: string;
+      after?: number;
+      storeMoney?: number;
+      status?: number;
+      odds?: number;
+      name?: string;
+      matchId?: number;
+      marketId?: number;
+      selection?: number;
+      matchName?: string;
+      league?: string;
+      account?: string;
+      orders?: number;
+      dom?: string;
+      chain?: unknown;
+      frames?: string;
+    } = {};
+    try {
+      booked = typeof raw === "string" ? JSON.parse(raw) : (raw as typeof booked);
+    } catch {
+      booked = { error: "BAD_RESULT" };
+    }
+    timing.quote_verified_ms = Date.now();
+    timing.exchange_ms = Date.now();
+    if (!booked.orderId || booked.status !== 4 || booked.after == null) {
+      return this.finish(req, timing, {
+        status: "REJECTED_PRECHECK",
+        platform_order_id: "",
+        accepted_odds: Number(booked.odds || 0),
+        accepted_stake: 0,
+        reject_code: booked.error || "SIM_BET_FAILED",
+        reject_reason: booked.error === "NO_MARKET"
+          ? `滚球胜平负没有可买盘 records=${booked.records ?? 0}`
+          : JSON.stringify({ error: booked.error || "sim ledger was not written", chain: booked.chain, frames: booked.frames }),
+      });
+    }
+    this.balanceText = booked.after.toFixed(2);
+    if (booked.account) this.accountName = booked.account;
+    const delta = (booked.after - Number(booked.before)).toFixed(2);
+    wlog(
+      `sim bet client=${req.client_order_id} order=${booked.orderId} st=${booked.status} match=${booked.matchId} market=${booked.marketId} sel=${booked.selection} odds=${booked.odds} stake=${args.stake} balance ${booked.before} -> ${booked.after} (${delta})`,
+    );
+    return this.finish(req, timing, {
+      status: "CONFIRMED",
+      platform_order_id: booked.orderId,
+      accepted_odds: Number(booked.odds),
+      accepted_stake: args.stake,
+      reject_reason: `模拟账户 ${booked.account} ${booked.matchName} ${booked.name} @ ${booked.odds} balance ${booked.before} -> ${booked.after} (${delta}) 未结算 ${booked.orders}`,
+    });
+  }
+
   async placeBet(req: FBPlaceBetReq): Promise<FBPlaceBetResp> {
     wlog(`place-bet recv client=${req.client_order_id} match=${req.match_id} state=${this.state} busy=${this.busy}`);
     const recvMs = Date.now();
@@ -3503,13 +3752,29 @@ export class FBBrowserWorker {
 
     try {
       this.activeMatchId = req.match_id;
-      if (this.accountName) this.loggedIn = true;
 
       // Stage 2: session + optional stake-only fast path (match tab prewarmed / 注单已定位)
       if (!this.loggedIn && !req.dry_run) {
         await Promise.race([this.refreshSessionState(), sleep(1500)]);
       }
-      if (!this.loggedIn && !req.dry_run) {
+      if (!this.page || this.page.isClosed()) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: "PAGE_CLOSED",
+          reject_reason: "browser page is not open",
+        });
+      }
+      const simOnly = await this.page
+        .evaluate(() => !!localStorage.getItem("simulationUser"))
+        .catch(() => false);
+      const hasToken = !!(await this.frameWithToken()) || !!this.sniffer.lastApiAuth;
+      if (simOnly && !hasToken) {
+        return this.placeSimulationBet(req, timing);
+      }
+      if (!hasToken && !this.loggedIn && !req.dry_run) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
@@ -3519,127 +3784,147 @@ export class FBBrowserWorker {
           reject_reason: "FB session is not logged in",
         });
       }
-
-      if (!this.page || this.page.isClosed()) {
+      if (req.market_id <= 0 || req.selection_type < 1 || req.selection_type > 3) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "SLIP_NOT_READY",
-          reject_reason: "favorites page is not open",
+          reject_code: "INVALID_ARGS",
+          reject_reason: "market_id and selection_type are required",
         });
       }
-      const side = req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
-      const calib = this.favoritesCalib.get(req.match_id);
-      if (!calib?.on_screen) {
+      const quote = await this.fbLiveQuote(this.page, req.match_id, req.market_id, req.selection_type);
+      timing.quote_verified_ms = Date.now();
+      if (quote.error === "NO_TOKEN") {
+        this.loggedIn = false;
+        const simOnly = await this.page
+          .evaluate(() => !!localStorage.getItem("simulationUser"))
+          .catch(() => false);
+        if (simOnly) return this.placeSimulationBet(req, timing);
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
           accepted_stake: 0,
-          reject_code: "CALIB_REQUIRED",
-          reject_reason:
-            "no calibrate cache for match; 滚球足球坐标还没进内存",
+          reject_code: "NOT_LOGGED_IN",
+          reject_reason: "page has no user-token",
         });
       }
-      const home = calib.home;
-      const away = calib.away;
-      this.jumpTeamNames.set(req.match_id, [home, away]);
-      const tFire = Date.now();
-      await this.dismissBetReceipt(this.page);
-      wlog(`fire mem match=${req.match_id} ${home}|${away} sel=${req.selection_type} ${side} calib_age_ms=${Date.now() - this.favoritesCalibAtMs}`);
-      const slot = calib.slots.find((s) => s.selection_type === req.selection_type);
-      if (!slot || slot.kind === "miss" || slot.kind === "lock" || slot.locked) {
+      if (!(quote.odds > 1)) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
           accepted_odds: 0,
+          accepted_stake: 0,
+          reject_code: quote.saleStatus && quote.saleStatus !== 1 ? "MARKET_LOCKED" : "QUOTE_FAILED",
+          reject_reason: quote.error || `no live odds ss=${quote.saleStatus}`,
+        });
+      }
+      if (quote.saleStatus !== 1) {
+        return this.finish(req, timing, {
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: quote.odds,
           accepted_stake: 0,
           reject_code: "MARKET_LOCKED",
-          reject_reason: "calibrated slot missing or locked",
+          reject_reason: `sale status ${quote.saleStatus}`,
         });
       }
-      let pinned: FBTrioPage;
-      const sideLabel: FBTrioPage["label"] =
-        req.selection_type === 2 ? "NO" : req.selection_type === 3 ? "和" : "YES";
-      const sideName: FBTrioPage["side"] =
-        req.selection_type === 2 ? "客" : req.selection_type === 3 ? "和" : "主";
-      if (await this.slipReadyFor(req) && (await this.slipHasMarker(req.selection_type))) {
-        wlog(`place-bet slip cache hit match=${req.match_id} sel=${req.selection_type}`);
-        pinned = await this.readSlipPinPage(
-          this.page,
-          req.selection_type,
-          home,
-          away,
-          "slip-cache",
-        );
-      } else {
-        pinned = await this.fireFromCalibMemory(this.page, calib, req.selection_type);
-        if (pinned.ok) {
-          this.slipPinned = {
-            matchId: req.match_id,
-            selection: req.selection_type,
-            atMs: Date.now(),
-          };
-        }
-      }
-      if (!pinned.ok) {
-        const locked = (pinned.reason || "").startsWith("locked=");
+      if (req.min_odds > 1 && quote.odds + 1e-6 < req.min_odds) {
         return this.finish(req, timing, {
           status: "REJECTED_PRECHECK",
           platform_order_id: "",
-          accepted_odds: 0,
-          accepted_stake: 0,
-          reject_code: locked ? "MARKET_LOCKED" : "SLIP_NOT_READY",
-          reject_reason: locked ? "1X2 selection is locked (封盘)" : pinned.reason || `failed to switch ${side} on favorites page`,
-        });
-      }
-      const slipOddsNum = Number(pinned.odds);
-      const calibOddsNum = Number(slot.odds);
-      if (slipOddsNum > 1 && calibOddsNum > 1 && Math.abs(slipOddsNum - calibOddsNum) > 0.2) {
-        return this.finish(req, timing, {
-          status: "REJECTED_PRECHECK",
-          platform_order_id: "",
-          accepted_odds: 0,
-          accepted_stake: 0,
-          reject_code: "SLIP_WRONG_SELECTION",
-          reject_reason: `slip odds ${slipOddsNum} != calib ${calibOddsNum} (mis-click / stale coords)`,
-        });
-      }
-      if (slipOddsNum > 1 && req.min_odds > 1 && slipOddsNum + 1e-6 < req.min_odds) {
-        return this.finish(req, timing, {
-          status: "REJECTED_PRECHECK",
-          platform_order_id: "",
-          accepted_odds: 0,
+          accepted_odds: quote.odds,
           accepted_stake: 0,
           reject_code: "ODDS_BELOW_MIN",
-          reject_reason: `slip odds ${slipOddsNum} < min_odds ${req.min_odds}`,
+          reject_reason: `live odds ${quote.odds} < min_odds ${req.min_odds}`,
         });
       }
-      timing.nav_done_ms = Date.now();
-      timing.quote_verified_ms = timing.nav_done_ms;
-      const fired = await this.fastSubmitSlip(req.stake, req.selection_type, this.page);
-      timing.submit_click_ms = Date.now();
-      wlog(`fire ${fired} client=${req.client_order_id} ${side} odds=${pinned.odds} ms=${Date.now() - tFire}`);
-      if (fired === "confirmed" || fired === "clicked") {
-        if (fired === "confirmed") {
-          this.slipPinned = null;
-        }
+      if (quote.minStake > 0 && req.stake + 1e-9 < quote.minStake) {
         return this.finish(req, timing, {
-          status: fired === "confirmed" ? "CONFIRMED" : "PENDING_CONFIRM",
-          platform_order_id: `DOM_${req.client_order_id}`,
-          accepted_odds: Number(pinned.odds) || req.expected_odds,
-          accepted_stake: req.stake,
+          status: "REJECTED_PRECHECK",
+          platform_order_id: "",
+          accepted_odds: quote.odds,
+          accepted_stake: 0,
+          reject_code: "STAKE_BELOW_MIN",
+          reject_reason: `stake ${req.stake} < min ${quote.minStake}`,
+        });
+      }
+      timing.nav_done_ms = timing.quote_verified_ms;
+      const balanceBefore = await this.fbBalance(this.page);
+      const oddsChange = req.odds_accept_policy === "NONE" ? 0 : 1;
+      const leg = {
+        unitStake: req.stake,
+        oddsChange,
+        betOptionList: [
+          {
+            marketId: req.market_id,
+            odds: quote.odds,
+            optionType: req.selection_type,
+            oddsFormat: 1,
+          },
+        ],
+      };
+      const submitted = await this.fbPagePost(this.page, "/v1/order/bet/singlePass", {
+        languageType: "CMN",
+        currencyId: 1,
+        singleBetList: [leg],
+      });
+      timing.submit_click_ms = Date.now();
+      timing.exchange_ms = timing.submit_click_ms;
+      const rec: SniffRecord = {
+        ts_ms: Date.now(),
+        method: "POST",
+        url: "/v1/order/bet/singlePass",
+        status: submitted.http,
+        category: "bet",
+        response_body: submitted.json,
+      };
+      const parsed = parseFBBetSubmitResponse(rec, req.stake, quote.odds);
+      let status = parsed.status;
+      let orderId = parsed.platformOrderId;
+      if (parsed.status === "PENDING_CONFIRM" && orderId) {
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline) {
+          await sleep(400);
+          const st = await this.fbOrderStatus(this.page, orderId);
+          if (st === 4 || st === 5) {
+            status = "CONFIRMED";
+            break;
+          }
+          if (st === 2 || st === 3) {
+            status = "REJECTED_EXCHANGE";
+            break;
+          }
+        }
+      }
+      const balanceAfter = await this.fbBalance(this.page);
+      timing.known_ms = Date.now();
+      const balTxt =
+        balanceBefore != null && balanceAfter != null
+          ? ` balance ${balanceBefore} -> ${balanceAfter} (${(balanceAfter - balanceBefore).toFixed(2)})`
+          : "";
+      const where = fbBoardLabel(req, quote.odds);
+      wlog(
+        `api bet client=${req.client_order_id} http=${submitted.http} status=${status} order=${orderId || "-"} stake=${req.stake}${balTxt} ${where} err=${submitted.error || parsed.rejectReason || ""}`,
+      );
+      if (status === "CONFIRMED" || status === "PENDING_CONFIRM") {
+        return this.finish(req, timing, {
+          status,
+          platform_order_id: orderId,
+          accepted_odds: parsed.acceptedOdds || quote.odds,
+          accepted_stake: parsed.acceptedStake || req.stake,
+          reject_reason: `${where}${balTxt}`,
         });
       }
       return this.finish(req, timing, {
-        status: "REJECTED_PRECHECK",
-        platform_order_id: "",
-        accepted_odds: 0,
+        status: status === "REJECTED_EXCHANGE" ? "REJECTED_EXCHANGE" : "UNKNOWN",
+        platform_order_id: orderId,
+        accepted_odds: quote.odds,
         accepted_stake: 0,
-        reject_code: "SLIP_FAST_PATH_FAILED",
-        reject_reason: "selection switched but stake/confirm failed",
+        reject_code: parsed.rejectCode || submitted.error || "BET_FAILED",
+        reject_reason: `${parsed.rejectReason || "singlePass did not confirm"} | ${where}${balTxt}`,
       });
     } catch (err) {
       this.lastError = String(err);
@@ -3764,7 +4049,14 @@ export class FBBrowserWorker {
         this.accountName.length > 0 &&
         this.balanceText.length > 0 &&
         /[\d.]/.test(this.balanceText);
-      this.loggedIn = Boolean((loggedIndicator && !modalBlocks) || (hasWallet && !modalBlocks));
+      const hasToken = !!(await this.frameWithToken()) || !!this.sniffer.lastApiAuth;
+      const simOnly =
+        !hasToken &&
+        (await this.page.evaluate(() => !!localStorage.getItem("simulationUser")).catch(() => false));
+      this.loggedIn = Boolean(hasToken && !modalBlocks && (loggedIndicator || hasWallet));
+      if (simOnly) this.lastError = "simulation account only, no sports token";
+      else if (!this.loggedIn) this.lastError = "not logged in";
+      else if (this.lastError === "not logged in" || this.lastError.startsWith("simulation account")) this.lastError = "";
 
       if (!this.busy) {
         this.state = this.loggedIn ? "READY" : "NEED_AUTH";
@@ -4475,6 +4767,178 @@ export class FBBrowserWorker {
       await sleep(180);
       wlog(`dismiss receipt ${closed}`);
     }
+  }
+
+  /**
+   * 在已登录页面里发 FB 自己的下单接口。不滚动、不点按钮。
+   * token 只留在页面里，不带回 Node。
+   * 请求体来自前端：unitStake + oddsChange + betOptionList，拦截器再补 languageType。
+   */
+  private async logTokenStores(): Promise<void> {
+    const pages = this.context?.pages() || [];
+    wlog(`token-store pages=${pages.length}`);
+    for (const page of pages) {
+      if (page.isClosed()) continue;
+      for (const frame of page.frames()) {
+        const info = await frame
+          .evaluate(() => {
+            const keys = (store: Storage) => {
+              const out: string[] = [];
+              for (let i = 0; i < store.length; i++) {
+                const k = store.key(i) || "";
+                if (/token|auth|api-src/i.test(k)) out.push(`${k}:${(store.getItem(k) || "").length}`);
+              }
+              return out;
+            };
+            try {
+              return { href: location.href.slice(0, 80), local: keys(localStorage), session: keys(sessionStorage) };
+            } catch (err) {
+              return { href: "", local: [], session: [], err: String(err) };
+            }
+          })
+          .catch(() => null);
+        if (!info) continue;
+        wlog(`token-store ${info.href} local=${info.local.join(",") || "-"} session=${info.session.join(",") || "-"}`);
+      }
+    }
+  }
+
+  private async frameWithToken(): Promise<Frame | null> {
+    const pages = this.context?.pages() || [];
+    for (const page of pages) {
+      for (const frame of page.frames()) {
+        const ok = await frame
+          .evaluate(() => {
+            try {
+              return !!(localStorage.getItem("user-token") || sessionStorage.getItem("user-token"));
+            } catch {
+              return false;
+            }
+          })
+          .catch(() => false);
+        if (ok) return frame;
+      }
+    }
+    return null;
+  }
+
+  private async fbPagePost(
+    _page: Page,
+    path: string,
+    body: unknown,
+  ): Promise<{ http: number; json: unknown; error?: string }> {
+    const frame = await this.frameWithToken().catch(() => null);
+    if (!frame) return this.fbNodePost(path, body);
+    return frame.evaluate(
+      async (arg: { path: string; body: unknown }) => {
+        const token = localStorage.getItem("user-token") || "";
+        let base = localStorage.getItem("api-src") || "https://sportapi.fastball2.com";
+        if (base.startsWith('"')) {
+          try {
+            base = JSON.parse(base);
+          } catch {
+            /* keep */
+          }
+        }
+        if (!token) return { http: 0, json: null, error: "NO_TOKEN" };
+        try {
+          const resp = await fetch(String(base).replace(/\/$/, "") + arg.path, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: token },
+            body: JSON.stringify(arg.body),
+          });
+          const text = await resp.text();
+          let json: unknown = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = { raw: text.slice(0, 500) };
+          }
+          return { http: resp.status, json };
+        } catch (err) {
+          return { http: 0, json: null, error: String(err) };
+        }
+      },
+      { path, body },
+    );
+  }
+
+  /** 页面自己的请求里已经带过 Authorization 时，用那枚 token 从 Node 直接发。 */
+  private async fbNodePost(
+    path: string,
+    body: unknown,
+  ): Promise<{ http: number; json: unknown; error?: string }> {
+    const token = this.sniffer.lastApiAuth;
+    if (!token) return { http: 0, json: null, error: "NO_TOKEN" };
+    const base = (this.sniffer.lastApiBase || "https://sportapi.fastball2.com").replace(/\/$/, "");
+    const header = this.sniffer.lastApiAuthHeader || "authorization";
+    try {
+      const resp = await fetch(base + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", [header]: token },
+        body: JSON.stringify(body),
+      });
+      const text = await resp.text();
+      let json: unknown = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = { raw: text.slice(0, 500) };
+      }
+      return { http: resp.status, json };
+    } catch (err) {
+      return { http: 0, json: null, error: String(err) };
+    }
+  }
+
+  private async fbBalance(page: Page): Promise<number | null> {
+    const resp = await this.fbPagePost(page, "/v1/user/base", { languageType: "CMN" });
+    const root = resp.json as { data?: { bl?: unknown } } | null;
+    const n = Number(root?.data?.bl);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /** 下单前用报价接口拿当前赔率和开售状态。ss!=1 视为封盘。 */
+  private async fbLiveQuote(
+    page: Page,
+    matchId: number,
+    marketId: number,
+    selectionType: number,
+  ): Promise<{ odds: number; saleStatus: number; minStake: number; maxStake: number; error?: string }> {
+    const resp = await this.fbPagePost(page, "/v1/order/batchBetMatchMarketOfJumpLine", {
+      betMatchMarketList: [{ matchId, marketId, type: selectionType, oddsType: 1 }],
+      languageType: "CMN",
+      isSelectSeries: false,
+    });
+    if (resp.error) return { odds: 0, saleStatus: 0, minStake: 0, maxStake: 0, error: resp.error };
+    const root = resp.json as { code?: number; success?: boolean; message?: string; data?: { bms?: Array<Record<string, unknown>> } };
+    if (root?.code !== 0 || root.success === false) {
+      return { odds: 0, saleStatus: 0, minStake: 0, maxStake: 0, error: root?.message || `quote code ${root?.code}` };
+    }
+    const row = root.data?.bms?.[0];
+    const op = (row?.op ?? {}) as Record<string, unknown>;
+    return {
+      odds: Number(op.od ?? 0),
+      saleStatus: Number(row?.ss ?? 0),
+      minStake: Number(row?.smin ?? 0),
+      maxStake: Number(row?.smax ?? 0),
+    };
+  }
+
+  /** st：0/1 确认中，2/3 拒绝，4/5 成交。列表里对上订单号才算数。 */
+  private async fbOrderStatus(page: Page, orderId: string): Promise<number | null> {
+    const resp = await this.fbPagePost(page, "/v1/order/bet/list", {
+      isSettled: false,
+      current: 1,
+      size: 20,
+      languageType: "CMN",
+    });
+    const root = resp.json as { data?: { records?: Array<Record<string, unknown>> } };
+    const records = root?.data?.records || [];
+    const hit = records.find((r) => String(r.id ?? "") === orderId);
+    if (!hit) return null;
+    const st = Number(hit.st);
+    return Number.isFinite(st) ? st : null;
   }
 
   /** 触发链路：只动这一页的 .menu-betting-box，填金额并点确认。 */

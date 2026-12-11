@@ -168,11 +168,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	r.recent.Prune(all[0].At)
 	for _, fp := range all {
 		mock := fp.mockOnly()
-		// 模拟盘总开关：含 FB 的组合必须 strategy_sim_orders_enabled=1 才允许 Fire。
-		if mock && !simOn {
-			continue
-		}
-		if !fp.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
+		if !fp.SizeCheckOK {
 			continue
 		}
 		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockPairKey(fp)].IsZero()) {
@@ -283,9 +279,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
 
 	for _, fp := range all {
-		if watchgroup.HasFB(platform) && !fp.mockOnly() {
-			continue
-		}
 		isTradeLeg := ordered && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
 			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes
 

@@ -132,6 +132,10 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("RUN_NODE", tc.node)
 			synctest.Test(t, func(t *testing.T) {
+				defer func() {
+					time.Sleep(9 * time.Second)
+					synctest.Wait()
+				}()
 				ptr := func(s string) *string { return &s }
 				mk := "v1|英超|epl-ars-sun-2026-11-21"
 				start := ptr("2026-11-21 16:00:00")
@@ -181,6 +185,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				}
 				e.paramBox.Store(params)
 				w := newWatch(t.Context(), e, g)
+				w.Ops.FBFirePrecheck = func(int) (bool, string) { return false, "" }
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())
 				} else {
@@ -189,9 +194,8 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				opps, orders := &fbStrategyOpps{}, &fbStrategyOrders{}
 				w.Ops.OppRepo = func() repository.ArbBinaryOpportunityRepo { return opps }
 				w.Ops.OrderRepo = func() repository.ArbBinaryOrderRepo { return orders }
-				w.Ops.SendOnOutcome = func(int, bool, float64, float64, uint8) (watchgroup.SendResult, error) {
-					t.Error("mock combination entered the real or relay sender")
-					return watchgroup.SendResult{}, errors.New("unexpected sender")
+				w.Ops.SendOnOutcome = func(_ int, _ bool, _ float64, qty float64, _ uint8) (watchgroup.SendResult, error) {
+					return watchgroup.SendResult{Fill: qty}, nil
 				}
 				var req []httpentity.FBSelection
 				for _, item := range w.fbSelections {
@@ -228,18 +232,22 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				for _, o := range orders.rows {
 					okStatus := o.Status == "FILLED" || (strings.EqualFold(o.Platform, "FB") && o.Status == "PARTIAL" && o.TradeQty.IsPositive())
 					sameFill := !tc.triple && !o.TradeQty.Equal(orders.rows[0].TradeQty)
-					if o.IsSim != 1 || !okStatus || sameFill || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
-						t.Fatalf("unexpected mock order %+v", o)
+					wantSim := 1
+					if strings.EqualFold(o.Platform, "FB") {
+						wantSim = 0
+					}
+					if o.IsSim != wantSim || !okStatus || sameFill || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
+						t.Fatalf("unexpected order %+v", o)
 					}
 				}
 				found := false
 				for _, opp := range opps.rows {
-					if opp.ArbOppNo == orders.rows[0].ArbOppNo && opp.ExtData != nil && strings.Contains(*opp.ExtData, `"execution_mode":"fb_mock"`) {
+					if opp.ArbOppNo == orders.rows[0].ArbOppNo && opp.ExtData != nil && strings.Contains(*opp.ExtData, `"execution_mode":"sim"`) {
 						found = true
 					}
 				}
-				if !found || e.OrderCount() != 0 {
-					t.Fatal("mock execution mode was not saved or consumed the live budget")
+				if !found || e.OrderCount() != 1 {
+					t.Fatal("live execution mode was not saved or did not consume one order slot")
 				}
 				api.quotes = nil
 				api.details.Groups = []httpentity.FBMarketGroup{}

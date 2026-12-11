@@ -92,10 +92,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	r.recent.Prune(all[0].At)
 	for _, p := range all {
 		mock := p.mockOnly()
-		if mock && !simOn {
-			continue
-		}
-		if !p.SizeCheckOK || (watchgroup.HasFB(platform) && !mock) {
+		if !p.SizeCheckOK {
 			continue
 		}
 		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockTripleKey(p)].IsZero()) {
@@ -207,9 +204,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
 	for _, p := range all {
-		if watchgroup.HasFB(platform) && !p.mockOnly() {
-			continue
-		}
 		isTrade := ordered && sameTriple(p, tradePick)
 		predOK, predSnap := predictTripleBookDetail(p)
 		if isTrade {
