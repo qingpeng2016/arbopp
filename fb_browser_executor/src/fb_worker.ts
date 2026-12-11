@@ -386,13 +386,13 @@ export class FBBrowserWorker {
         return { ok: false, logged_in: false, url: "", reason: "page not initialized" };
       }
       const prevUrl = page.url();
-      if (this.loggedIn && prevUrl.includes("fb.vip") && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
+      if (this.loggedIn && this.isBaseHost(prevUrl) && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
         return { ok: true, logged_in: true, url: prevUrl };
       }
 
       this.activeMatchId = 0;
       await page.bringToFront();
-      if (!page.url().includes("fb.vip") || !page.url().includes("#/") || page.url().includes("leagueId=") || page.url().includes("type=5")) {
+      if (!this.isBaseHost(page.url()) || !page.url().includes("#/") || page.url().includes("leagueId=") || page.url().includes("type=5")) {
         await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
       }
       await page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
@@ -3413,7 +3413,7 @@ export class FBBrowserWorker {
         return {
           ok: false,
           url: this.page?.url() || this.selectors.baseUrl,
-          reason: "NEED_AUTH: open fb.vip home in noVNC and log in once",
+          reason: "NEED_AUTH: open the sports home in noVNC and log in once",
         };
       }
       if (!this.context) return { ok: false, url: "", reason: "page not initialized" };
@@ -4697,7 +4697,7 @@ export class FBBrowserWorker {
   private async recoverStuckPage(): Promise<void> {
     if (!this.page) return;
     await this.page
-      .goto("https://www.fb.vip/pc/index.html#/", { waitUntil: "domcontentloaded", timeout: 20_000 })
+      .goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 20_000 })
       .catch(() => {});
     await sleep(600);
   }
