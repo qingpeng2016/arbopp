@@ -83,7 +83,8 @@ func fbTeamName(name string) string {
 	kept := words[:0]
 	for _, word := range words {
 		switch word {
-		case "fc", "cf", "sc", "afc", "ac", "fk":
+		case "fc", "cf", "sc", "afc", "ac", "fk",
+			"club", "saudi", "dsc", "usd", "mks", "deportivo", "faaliyetler":
 			continue
 		}
 		kept = append(kept, word)
@@ -97,6 +98,12 @@ func fbTeamName(name string) string {
 		return "northeast united"
 	case "bayer 04 leverkusen":
 		return "bayer leverkusen"
+	case "nuremberg", "1 nurnberg":
+		return "nurnberg"
+	case "al ittihad jeddah":
+		return "al ittihad"
+	case "blooming santa cruz":
+		return "blooming"
 	default:
 		return name
 	}

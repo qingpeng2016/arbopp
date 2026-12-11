@@ -251,7 +251,6 @@ export class FBBrowserWorker {
     await this.closeExtraPages();
     await this.bindPageRoutes(this.page);
 
-    const opened = this.page.url();
     const startUrl = (process.env.FB_START_URL || "").trim();
     if (startUrl) {
       console.log(`[fb-worker] navigating to ${startUrl}`);
@@ -262,16 +261,11 @@ export class FBBrowserWorker {
         sleep(32000),
       ]);
       await this.page.bringToFront().catch(() => {});
-    } else if (this.isSportsSpa(opened)) {
-      wlog(`keep existing sports page ${opened}`);
     } else {
-      console.log(`[fb-worker] navigating to ${this.selectors.baseUrl}`);
-      await Promise.race([
-        this.page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch((err) => {
-          console.warn(`[fb-worker] home goto failed: ${String(err)}`);
-        }),
-        sleep(46000),
-      ]);
+      console.log("[fb-worker] navigating to about:blank");
+      await this.page.goto("about:blank").catch((err) => {
+        console.warn(`[fb-worker] blank page failed: ${String(err)}`);
+      });
     }
     await Promise.race([
       this.page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 20000 }).catch(() => {}),
@@ -386,20 +380,18 @@ export class FBBrowserWorker {
         return { ok: false, logged_in: false, url: "", reason: "page not initialized" };
       }
       const prevUrl = page.url();
-      if (this.isPickerHost(prevUrl)) {
+      if (!this.isSportsSpa(prevUrl)) {
         return { ok: true, logged_in: this.loggedIn, url: prevUrl };
       }
-      if (this.loggedIn && this.isSportsSpa(prevUrl) && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
+      if (this.loggedIn && !prevUrl.includes("leagueId=") && !prevUrl.includes("matchId=")) {
         return { ok: true, logged_in: true, url: prevUrl };
       }
 
       this.activeMatchId = 0;
       await page.bringToFront();
       const cur = page.url();
-      if (this.isSportsSpa(cur) && (!cur.includes("#/") || cur.includes("leagueId=") || cur.includes("matchId=") || cur.includes("type=5"))) {
+      if (!cur.includes("#/") || cur.includes("leagueId=") || cur.includes("matchId=") || cur.includes("type=5")) {
         await page.goto(this.sportsHome(cur), { waitUntil: "domcontentloaded", timeout: 30000 });
-      } else if (!this.isSportsSpa(cur) && !this.isPickerHost(cur)) {
-        await page.goto(this.selectors.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
       }
       await page.locator(".menu-user").first().waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
       await sleep(500);
@@ -3998,16 +3990,6 @@ export class FBBrowserWorker {
     return resp;
   }
 
-  /** 122.com 是选线入口，登录后会跳到别的体育站。 */
-  private isPickerHost(url: string): boolean {
-    try {
-      const host = new URL(url).hostname.toLowerCase();
-      return host === "122.com" || host.endsWith(".122.com");
-    } catch {
-      return false;
-    }
-  }
-
   /** 已经进入体育站（不是 122 选线页，也不是 fb.vip）。 */
   private isSportsSpa(url: string): boolean {
     try {
@@ -4726,9 +4708,9 @@ export class FBBrowserWorker {
   private async recoverStuckPage(): Promise<void> {
     if (!this.page) return;
     const current = this.page.url();
-    const target = this.isSportsSpa(current) ? this.sportsHome(current) : this.selectors.baseUrl;
+    if (!this.isSportsSpa(current)) return;
     await this.page
-      .goto(target, { waitUntil: "domcontentloaded", timeout: 20_000 })
+      .goto(this.sportsHome(current), { waitUntil: "domcontentloaded", timeout: 20_000 })
       .catch(() => {});
     await sleep(600);
   }
