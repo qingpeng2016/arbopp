@@ -655,8 +655,13 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 	if ctx.Err() != nil {
 		return
 	}
+	prevAmount := e.Params().MaxOrderAmount
 	params := e.loadParams(ctx)
 	e.paramBox.Store(params)
+	if params.MaxOrderAmount != prevAmount {
+		logger.InfoZ(ctx, "strategy_entry-max-order-amount",
+			zap.Float64("max_order_amount", params.MaxOrderAmount))
+	}
 	e.wsStaggerBox.Store(e.loadWsStagger(ctx))
 	e.refreshCreds(ctx)
 	e.refreshFBUserToken(ctx)

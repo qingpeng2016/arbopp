@@ -1,6 +1,10 @@
 package yesno
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
+)
 
 func TestResolveNetQtyBandRejectsTightMax(t *testing.T) {
 	in := OrderSizeCheckInput{
@@ -20,6 +24,44 @@ func TestResolveNetQtyBandRejectsTightMax(t *testing.T) {
 	}
 	_ = qtyLow
 	_ = qtyHigh
+}
+
+func TestMaxOrderAmount14SkipsWhenFBMinForcesPolyOver(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.2, 0.8},
+		AskSizes:     []float64{500, 500},
+		PriceOnly:    []bool{true, false},
+		LegBuyYes:    []bool{true, false},
+		MaxOrderQty:  50,
+		AmountLimits: AmountLimits{FBMinStake: 10, MaxOrderAmount: 14},
+	}
+	chk := CheckOrderSize(in)
+	if chk.OK {
+		t.Fatalf("FB min stake 10 at 0.2 needs 50 shares, Poly 0.8 costs $40, cap 14 should skip, got %+v", chk)
+	}
+}
+
+func TestMaxOrderAmount14CapsBothLegs(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.5, 0.4},
+		AskSizes:     []float64{500, 500},
+		PriceOnly:    []bool{true, false},
+		LegBuyYes:    []bool{true, false},
+		MaxOrderQty:  50,
+		AmountLimits: AmountLimits{FBMinStake: 10, MaxOrderAmount: 14},
+	}
+	chk := CheckOrderSize(in)
+	if !chk.OK {
+		t.Fatalf("expected cap, %+v", chk)
+	}
+	if polyBuyNotionalUSDC(0.4, chk.Qty) > 14+1e-9 {
+		t.Fatalf("poly notional %.4f qty %.4f", polyBuyNotionalUSDC(0.4, chk.Qty), chk.Qty)
+	}
+	if broker.FBStakeForShares(chk.Qty, 2) > 14+1e-9 {
+		t.Fatalf("fb stake %.4f qty %.4f", broker.FBStakeForShares(chk.Qty, 2), chk.Qty)
+	}
 }
 
 func TestMaxOrderAmountSkipsWhenPolyWouldExceed(t *testing.T) {

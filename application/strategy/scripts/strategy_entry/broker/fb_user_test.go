@@ -1,9 +1,12 @@
 package broker
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -11,15 +14,16 @@ import (
 )
 
 func TestFBUserSelectionsSaleOpen(t *testing.T) {
-	n := 0
+	var n atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		n++
-		if n == 1 {
-			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.1}}]}}`))
-			return
+		n.Add(1)
+		buf, _ := io.ReadAll(r.Body)
+		ss := 1
+		if strings.Contains(string(buf), `"type":2`) {
+			ss = 0
 		}
-		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":0,"op":{"od":3}}]}}`))
+		fmt.Fprintf(w, `{"code":0,"success":true,"data":{"bms":[{"ss":%d,"op":{"od":2.1}}]}}`, ss)
 	}))
 	defer srv.Close()
 	sels := []httpentity.FBSelection{{MatchID: 1, MarketID: 2, Type: 1}, {MatchID: 1, MarketID: 2, Type: 2}}
@@ -30,8 +34,8 @@ func TestFBUserSelectionsSaleOpen(t *testing.T) {
 	if open {
 		t.Fatal("expected closed when any selection ss!=1")
 	}
-	if n != 2 {
-		t.Fatalf("expected 2 quote posts, got %d", n)
+	if n.Load() != 2 {
+		t.Fatalf("expected 2 quote posts, got %d", n.Load())
 	}
 }
 

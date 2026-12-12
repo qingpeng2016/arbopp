@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
@@ -195,24 +196,45 @@ func FBUserSelectionQuotes(ctx context.Context, apiBase, token string, selection
 	if !fbUserBaseOK(apiBase) || token == "" {
 		return nil, fmt.Errorf("fb user session is empty")
 	}
-	out := make([]FBLiveQuote, 0, len(selections))
-	// 同一 market 多选项一次性 batch 会 code=5，与 SendFBUser 一样逐腿报价。
-	for _, s := range selections {
-		body := map[string]any{
-			"betMatchMarketList": []map[string]any{{
-				"matchId": s.MatchID, "marketId": s.MarketID, "type": s.Type, "oddsType": 1,
-			}},
-			"languageType":   "CMN",
-			"isSelectSeries": false,
-		}
-		quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
-		if err != nil {
-			return nil, err
-		}
-		if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
-			return nil, fmt.Errorf("fb quote rejected: %s", quote.reason())
-		}
-		out = append(out, quote.liveQuote(s))
+	out := make([]FBLiveQuote, len(selections))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	// 同一 market 多选项一次性 batch 会 code=5，与 SendFBUser 一样逐腿报价，各腿并行。
+	for i, sel := range selections {
+		wg.Add(1)
+		go func(i int, sel httpentity.FBSelection) {
+			defer wg.Done()
+			body := map[string]any{
+				"betMatchMarketList": []map[string]any{{
+					"matchId": sel.MatchID, "marketId": sel.MarketID, "type": sel.Type, "oddsType": 1,
+				}},
+				"languageType":   "CMN",
+				"isSelectSeries": false,
+			}
+			quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("fb quote rejected: %s", quote.reason())
+				}
+				mu.Unlock()
+				return
+			}
+			out[i] = quote.liveQuote(sel)
+		}(i, sel)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }

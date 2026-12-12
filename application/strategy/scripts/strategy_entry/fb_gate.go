@@ -16,8 +16,8 @@ import (
 
 const fbSaleGateTimeout = 8 * time.Second
 
-// fbSaleGateInterval 正在盯的场复检 FB 是否封盘。整轮 reconcile 仍是 20s。
-const fbSaleGateInterval = 2 * time.Second
+// fbSaleGateInterval 正在盯的场复检 FB 是否封盘。各场并行。整轮 reconcile 仍是 20s。
+const fbSaleGateInterval = 1 * time.Second
 
 type fbSaleGate struct {
 	mu        sync.Mutex
@@ -131,27 +131,36 @@ func (e *Entry) sweepFBSaleGate(ctx context.Context) {
 		items = append(items, item{key: k, rw: rw, g: rw.group})
 	}
 	e.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, it := range items {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		closed, quotes := e.probeFBSale(ctx, it.g)
-		if it.rw.ws != nil && len(quotes) > 0 {
-			it.rw.ws.applyFBLiveQuotes(quotes)
-		}
-		e.alertFBMinStake(ctx, it.key, quotes)
-		if !closed {
-			continue
-		}
-		e.mu.Lock()
-		cur, ok := e.watches[it.key]
-		if ok && cur == it.rw {
-			e.noteFBSaleGate(ctx, it.key, true)
-			cur.cancel()
-			delete(e.watches, it.key)
-		}
-		e.mu.Unlock()
+		wg.Add(1)
+		go func(it item) {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			closed, quotes := e.probeFBSale(ctx, it.g)
+			if it.rw.ws != nil && len(quotes) > 0 {
+				it.rw.ws.applyFBLiveQuotes(quotes)
+			}
+			e.alertFBMinStake(ctx, it.key, quotes)
+			if !closed {
+				return
+			}
+			e.mu.Lock()
+			cur, ok := e.watches[it.key]
+			if ok && cur == it.rw {
+				e.noteFBSaleGate(ctx, it.key, true)
+				cur.cancel()
+				delete(e.watches, it.key)
+			}
+			e.mu.Unlock()
+		}(it)
 	}
+	wg.Wait()
 }
 
 // probeFBSale 用和封盘检查同一条实时报价判断是否开售，并带回 smin/smax。
