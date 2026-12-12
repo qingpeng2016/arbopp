@@ -2,7 +2,7 @@
 //
 //	go run ./cmd/fb_push_user_token --run_conf=test
 //
-// 成功时只打印「更新成功」，不打印 token。
+// 写入 54.95.66.116 的 platform.user_token。成功时只打印「更新成功」，不打印 token。
 package main
 
 import (
@@ -22,8 +22,12 @@ import (
 
 func main() {
 	executorURL := flag.String("executor", "http://127.0.0.1:18080", "local fb executor")
+	dbHost := flag.String("db_host", "54.95.66.116", "platform 库地址")
 	flag.Parse()
 	_ = conf.NewCfg()
+	if cfg := conf.GetMysqlMasterConf(); cfg != nil && strings.TrimSpace(*dbHost) != "" {
+		cfg.Host = strings.TrimSpace(*dbHost)
+	}
 
 	token, apiBase, err := readLocalSession(strings.TrimRight(strings.TrimSpace(*executorURL), "/"))
 	if err != nil {
