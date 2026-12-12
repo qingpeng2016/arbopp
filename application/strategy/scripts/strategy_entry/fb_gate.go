@@ -14,6 +14,9 @@ import (
 
 const fbSaleGateTimeout = 8 * time.Second
 
+// fbSaleGateInterval 正在盯的场复检 FB 是否封盘。整轮 reconcile 仍是 20s。
+const fbSaleGateInterval = 2 * time.Second
+
 type fbSaleGate struct {
 	mu     sync.Mutex
 	closed map[string]bool // map_key → 上次 reconcile 判定为封盘
@@ -107,6 +110,40 @@ func fbQuoteUpdatesClosed(updates []fbQuoteUpdate) bool {
 		}
 	}
 	return false
+}
+
+// sweepFBSaleGate 只停已经在盯、且 FB 已封盘的场。不开新场。
+func (e *Entry) sweepFBSaleGate(ctx context.Context) {
+	if e == nil || ctx.Err() != nil {
+		return
+	}
+	type item struct {
+		key string
+		rw  *running
+		g   group
+	}
+	e.mu.Lock()
+	items := make([]item, 0, len(e.watches))
+	for k, rw := range e.watches {
+		items = append(items, item{key: k, rw: rw, g: rw.group})
+	}
+	e.mu.Unlock()
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		if !e.fbGroupMarketClosed(ctx, it.g) {
+			continue
+		}
+		e.mu.Lock()
+		cur, ok := e.watches[it.key]
+		if ok && cur == it.rw {
+			e.noteFBSaleGate(ctx, it.key, true)
+			cur.cancel()
+			delete(e.watches, it.key)
+		}
+		e.mu.Unlock()
+	}
 }
 
 func (e *Entry) noteFBSaleGate(ctx context.Context, mapKey string, closed bool) {

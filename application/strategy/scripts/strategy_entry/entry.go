@@ -81,7 +81,7 @@ type Entry struct {
 	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
-	// fbSaleGate reconcile 每 20s 判定 FB 封盘，控制是否启动 Poly/FB 监控。
+	// fbSaleGate 封盘状态。正在盯的场每 2s 复检，整轮刷新仍是 20s。
 	fbSaleGate *fbSaleGate
 }
 
@@ -90,6 +90,7 @@ type running struct {
 	done     chan struct{}
 	sig      string
 	mapKey   string
+	group    group
 	httpFeed bool
 	ws       *watch
 }
@@ -623,15 +624,26 @@ func (e *Entry) loop(ctx context.Context) {
 	defer wallet.stop()
 	e.reconcile(ctx, &wallet)
 	tick := time.NewTicker(20 * time.Second)
+	sale := time.NewTicker(fbSaleGateInterval)
 	hb := time.NewTicker(2 * time.Minute)
 	defer tick.Stop()
+	defer sale.Stop()
 	defer hb.Stop()
+	var saleBusy atomic.Bool
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 			e.reconcile(ctx, &wallet)
+		case <-sale.C:
+			if !saleBusy.CompareAndSwap(false, true) {
+				continue
+			}
+			go func() {
+				defer saleBusy.Store(false)
+				e.sweepFBSaleGate(ctx)
+			}()
 		case <-hb.C:
 			e.notifyWSHeartbeat(ctx)
 		}
@@ -678,6 +690,7 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		// 如果比赛全局watches（也就是比赛没结束），且签名OK，就不管继续它跑。
 		// 否则就delete(e.watches, k)
 		if ok && signature(g) == rw.sig && rw.httpFeed == httpFeed {
+			rw.group = g
 			if e.fbGroupMarketClosed(ctx, g) {
 				e.noteFBSaleGate(ctx, k, true)
 				rw.cancel()
@@ -708,7 +721,7 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		e.noteFBSaleGate(ctx, k, false)
 		// 新增不在全局watches中的比赛，进行开启监控
 		wctx, cancel := context.WithCancel(ctx)
-		rw := &running{cancel: cancel, done: make(chan struct{}), sig: signature(g), mapKey: k, httpFeed: httpFeed}
+		rw := &running{cancel: cancel, done: make(chan struct{}), sig: signature(g), mapKey: k, group: g, httpFeed: httpFeed}
 		e.watches[k] = rw
 		go e.runWatch(wctx, rw, g)
 		added++
