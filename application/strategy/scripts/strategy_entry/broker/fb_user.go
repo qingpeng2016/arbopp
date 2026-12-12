@@ -1,0 +1,306 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+)
+
+// SendFBUser 用内存里的 user-token 直接打报价和下单，不经过浏览器。
+func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity.MarketOutcome, buyYes bool, netQty, impliedProbPx float64, opts FBSendOpts) (watchgroup.SendResult, error) {
+	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
+	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	token = strings.TrimSpace(token)
+	if !fbUserBaseOK(apiBase) || token == "" {
+		return out, fmt.Errorf("fb user session is empty")
+	}
+	if !buyYes {
+		return out, fmt.Errorf("fb legs only support buyYes")
+	}
+	if netQty <= 0 {
+		return out, fmt.Errorf("fb net qty must be positive")
+	}
+	fbCfg, err := ParseFBOutcomeConfig(oc)
+	if err != nil {
+		return out, err
+	}
+	expectedOdds := 0.0
+	if impliedProbPx > 0 && impliedProbPx < 1 {
+		expectedOdds = 1 / impliedProbPx
+	}
+	if !(expectedOdds > 1) {
+		expectedOdds, _ = fbCfg.DecimalOdds.Float64()
+	}
+	if !(expectedOdds > 1) {
+		return out, fmt.Errorf("fb expected decimal odds unknown")
+	}
+	stake := FBStakeForShares(netQty, expectedOdds)
+	if stake <= 0 {
+		return out, fmt.Errorf("fb stake from netQty=%.4f / odds=%.4f is zero", netQty, expectedOdds)
+	}
+	minOdds := opts.MinOdds
+	if minOdds <= 0 {
+		minOdds = math.Floor(expectedOdds*0.98*100) / 100
+	}
+	timeout := time.Duration(opts.DeadlineMS) * time.Millisecond
+	if timeout < 8*time.Second {
+		timeout = 8 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	quoteBody := map[string]any{
+		"betMatchMarketList": []map[string]any{{
+			"matchId": fbCfg.MatchID, "marketId": fbCfg.MarketID, "type": fbCfg.Selection, "oddsType": 1,
+		}},
+		"languageType":   "CMN",
+		"isSelectSeries": false,
+	}
+	quote, err := fbUserPost(cctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", quoteBody)
+	if err != nil {
+		return out, err
+	}
+	if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(quote.reason(), fbCfg, oc, 0))
+	}
+	liveOdds, saleStatus := quote.firstOdds()
+	if saleStatus != 1 || !(liveOdds > 1) {
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("sale status %d", saleStatus), fbCfg, oc, liveOdds))
+	}
+	if minOdds > 1 && liveOdds+1e-6 < minOdds {
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("live odds %.2f < min_odds %.2f", liveOdds, minOdds), fbCfg, oc, liveOdds))
+	}
+	if opts.DryRun {
+		out.Fill = netQty
+		now := time.Now().UnixMilli()
+		out.Timing = watchgroup.LegTiming{KnownMS: now, ExchangeMS: now}
+		return out, nil
+	}
+	betBody := map[string]any{
+		"languageType": "CMN",
+		"currencyId":   1,
+		"singleBetList": []map[string]any{{
+			"unitStake":  stake,
+			"oddsChange": 1,
+			"betOptionList": []map[string]any{{
+				"marketId": fbCfg.MarketID, "odds": liveOdds, "optionType": fbCfg.Selection, "oddsFormat": 1,
+			}},
+		}},
+	}
+	submitted, err := fbUserPost(cctx, apiBase, token, "/v1/order/bet/singlePass", betBody)
+	now := time.Now().UnixMilli()
+	out.Timing = watchgroup.LegTiming{ExchangeMS: now, KnownMS: now}
+	if err != nil {
+		return out, err
+	}
+	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(submitted.reason(), fbCfg, oc, liveOdds))
+	}
+	orderID, st, acceptedOdds, acceptedStake := submitted.firstOrder()
+	if !(acceptedOdds > 1) {
+		acceptedOdds = liveOdds
+	}
+	if acceptedStake <= 0 {
+		acceptedStake = stake
+	}
+	out.PlatformOrderID = orderID
+	if st == 0 || st == 1 {
+		st = fbUserPollStatus(cctx, apiBase, token, orderID)
+	}
+	switch st {
+	case 4, 5:
+		fill := acceptedStake * acceptedOdds
+		if fill > netQty {
+			fill = netQty
+		}
+		out.Fill = fill
+		return out, nil
+	case 2, 3:
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("order status %d", st), fbCfg, oc, acceptedOdds))
+	default:
+		if orderID != "" {
+			return out, fmt.Errorf("fb order pending confirm: %s", fbReasonWithBoard(orderID, fbCfg, oc, acceptedOdds))
+		}
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard("empty order id", fbCfg, oc, acceptedOdds))
+	}
+}
+
+func fbUserPollStatus(ctx context.Context, apiBase, token, orderID string) int {
+	if orderID == "" {
+		return -1
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return 0
+		}
+		time.Sleep(400 * time.Millisecond)
+		resp, err := fbUserPost(ctx, apiBase, token, "/v1/order/bet/list", map[string]any{
+			"isSettled": false, "current": 1, "size": 20, "languageType": "CMN",
+		})
+		if err != nil || resp.Code != 0 {
+			continue
+		}
+		if st, ok := resp.orderStatus(orderID); ok {
+			if st == 2 || st == 3 || st == 4 || st == 5 {
+				return st
+			}
+		}
+	}
+	return 0
+}
+
+type fbUserEnvelope struct {
+	Code    int             `json:"code"`
+	Success *bool           `json:"success"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+}
+
+func (e fbUserEnvelope) reason() string {
+	if msg := strings.TrimSpace(e.Message); msg != "" {
+		return msg
+	}
+	return fmt.Sprintf("code %d", e.Code)
+}
+
+func (e fbUserEnvelope) firstOdds() (odds float64, saleStatus int) {
+	var data struct {
+		BMS []struct {
+			SS *int `json:"ss"`
+			OP *struct {
+				OD float64 `json:"od"`
+			} `json:"op"`
+		} `json:"bms"`
+	}
+	if json.Unmarshal(e.Data, &data) != nil || len(data.BMS) == 0 {
+		return 0, 0
+	}
+	row := data.BMS[0]
+	if row.SS != nil {
+		saleStatus = *row.SS
+	}
+	if row.OP != nil {
+		odds = row.OP.OD
+	}
+	return odds, saleStatus
+}
+
+func (e fbUserEnvelope) firstOrder() (id string, st int, odds, stake float64) {
+	var item map[string]any
+	var list []map[string]any
+	if json.Unmarshal(e.Data, &list) == nil && len(list) > 0 {
+		item = list[0]
+	} else if json.Unmarshal(e.Data, &item) != nil {
+		return "", -1, 0, 0
+	}
+	id = stringField(item, "id", "orderId", "orderNo", "ticketId")
+	st = intField(item, "st", "orderStatus", "status")
+	odds = floatField(item, "od", "odds", "acceptedOdds")
+	stake = floatField(item, "stAmount", "stake", "betAmount")
+	if ops, ok := item["ops"].([]any); ok && len(ops) > 0 {
+		if op, ok := ops[0].(map[string]any); ok && odds <= 1 {
+			odds = floatField(op, "od")
+		}
+	}
+	return id, st, odds, stake
+}
+
+func (e fbUserEnvelope) orderStatus(orderID string) (int, bool) {
+	var data struct {
+		Records []map[string]any `json:"records"`
+	}
+	if json.Unmarshal(e.Data, &data) != nil {
+		return 0, false
+	}
+	for _, row := range data.Records {
+		if stringField(row, "id") == orderID {
+			return intField(row, "st"), true
+		}
+	}
+	return 0, false
+}
+
+func stringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		switch v := m[key].(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case float64:
+			return fmt.Sprintf("%.0f", v)
+		}
+	}
+	return ""
+}
+
+func intField(m map[string]any, keys ...string) int {
+	for _, key := range keys {
+		switch v := m[key].(type) {
+		case float64:
+			return int(v)
+		}
+	}
+	return -1
+}
+
+func floatField(m map[string]any, keys ...string) float64 {
+	for _, key := range keys {
+		if v, ok := m[key].(float64); ok {
+			return v
+		}
+	}
+	return 0
+}
+
+func fbUserBaseOK(base string) bool {
+	if strings.HasPrefix(base, "https://") && len(base) > len("https://") {
+		return true
+	}
+	return strings.HasPrefix(base, "http://127.0.0.1:") || strings.HasPrefix(base, "http://localhost:")
+}
+
+func fbUserPost(ctx context.Context, apiBase, token, path string, body any) (fbUserEnvelope, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return fbUserEnvelope{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+path, bytes.NewReader(raw))
+	if err != nil {
+		return fbUserEnvelope{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fbUserEnvelope{}, fmt.Errorf("fb user api: %s", path)
+	}
+	defer resp.Body.Close()
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fbUserEnvelope{}, fmt.Errorf("fb user api: %s", path)
+	}
+	var env fbUserEnvelope
+	if json.Unmarshal(buf, &env) != nil {
+		return fbUserEnvelope{}, fmt.Errorf("fb user api: %s http %d", path, resp.StatusCode)
+	}
+	if env.Message == "" {
+		var alt struct {
+			Msg string `json:"msg"`
+		}
+		_ = json.Unmarshal(buf, &alt)
+		env.Message = alt.Msg
+	}
+	return env, nil
+}

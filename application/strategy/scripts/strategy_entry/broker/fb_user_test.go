@@ -1,0 +1,63 @@
+package broker
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+)
+
+func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
+	var posts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts = append(posts, r.URL.Path)
+		if r.Header.Get("Authorization") != "secret-token" {
+			t.Errorf("missing authorization")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/order/batchBetMatchMarketOfJumpLine":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.5}}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":3001,"success":false,"message":"余额不足"}`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"2.50"}`
+	oc := &persistententity.MarketOutcome{Config: &cfg}
+	_, err := SendFBUser(t.Context(), srv.URL, "secret-token", oc, true, 10, 0.4, FBSendOpts{})
+	if err == nil || !strings.Contains(err.Error(), "余额不足") {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(err.Error(), "secret-token") {
+		t.Fatal("error leaked the token")
+	}
+	if len(posts) != 2 || posts[1] != "/v1/order/bet/singlePass" {
+		t.Fatalf("posts=%v", posts)
+	}
+}
+
+func TestSendFBUserConfirmsFill(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/order/batchBetMatchMarketOfJumpLine" {
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.5}}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":[{"id":"99","st":4,"ops":[{"od":2.5}]}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := `{"match_id":1,"market_id":2,"selection_type":3,"decimal_odds":"2.50"}`
+	oc := &persistententity.MarketOutcome{Config: &cfg}
+	res, err := SendFBUser(t.Context(), srv.URL, "secret-token", oc, true, 10, 0.4, FBSendOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PlatformOrderID != "99" || !(res.Fill > 0) {
+		t.Fatalf("res=%+v", res)
+	}
+}

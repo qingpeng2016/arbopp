@@ -64,21 +64,23 @@ type Entry struct {
 	// warnKalshiKey 没有 Kalshi 签名账户时只打一次日志。
 	warnKalshiKey atomic.Bool
 	// orderCount 本进程 Fire 占坑次数（与 max_order_count 共用）。
-	orderCount        atomic.Int64
-	fireCooldownMu    sync.Mutex
-	fireCooldown      map[string]time.Time // map_key → 冷却截止
-	mapKeyPinsMu      sync.Mutex
-	mapKeyPins        map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
-	globalFireMu      sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
-	fireIntervalMu    sync.Mutex
-	lastFireAt        time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
-	detectLatYesno    *DetectLatency
-	detectLatOnextwo  *DetectLatency
-	fireLatYesno      *DetectLatency
-	fireLatOnextwo    *DetectLatency
-	fbPrewarmMu  sync.Mutex
-	fbPrewarmAt  map[int64]time.Time // match_id → last prewarm
-	endedMapKeys map[string]struct{} // FB ms=0，已结束，不再纳入策略
+	orderCount       atomic.Int64
+	fireCooldownMu   sync.Mutex
+	fireCooldown     map[string]time.Time // map_key → 冷却截止
+	mapKeyPinsMu     sync.Mutex
+	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
+	globalFireMu     sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
+	fireIntervalMu   sync.Mutex
+	lastFireAt       time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
+	detectLatYesno   *DetectLatency
+	detectLatOnextwo *DetectLatency
+	fireLatYesno     *DetectLatency
+	fireLatOnextwo   *DetectLatency
+	fbPrewarmMu      sync.Mutex
+	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
+	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
+	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
+	fbUserBox atomic.Value
 }
 
 type running struct {
@@ -149,6 +151,7 @@ func NewEntry(
 	e.paramBox.Store(defaultParams())
 	e.credBox.Store(creds{})
 	e.wsStaggerBox.Store(marketmap.WsStaggerMs{MinMs: marketmap.DefaultWsStaggerMinMs, MaxMs: marketmap.DefaultWsStaggerMaxMs})
+	e.fbUserBox.Store(FBUserSession{})
 	return e
 }
 
@@ -642,6 +645,7 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 	e.paramBox.Store(params)
 	e.wsStaggerBox.Store(e.loadWsStagger(ctx))
 	e.refreshCreds(ctx)
+	e.refreshFBUserToken(ctx)
 	e.refreshOpenOrderKeys(ctx)
 
 	// 取比赛信息（同一个比赛多平台分为一组）

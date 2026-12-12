@@ -75,6 +75,30 @@ func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px,
 }
 
 func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun bool) (watchgroup.SendResult, error) {
+	if w.entry != nil {
+		if sess := w.entry.FBUserSession(); sess.Ready() {
+			w.recordPreAPI(appcommon.PlatformFB)
+			res, err := broker.SendFBUser(
+				context.Background(),
+				sess.APIBase,
+				sess.Token,
+				&w.Outcomes[outcomeIndex],
+				buyYes,
+				qty,
+				px,
+				broker.FBSendOpts{MapKey: w.MapKey, DryRun: dryRun, DeadlineMS: 5_000},
+			)
+			if res.Timing.KnownMS == 0 && err == nil {
+				now := time.Now().UnixMilli()
+				res.Timing.KnownMS = now
+				if res.Timing.ExchangeMS == 0 {
+					res.Timing.ExchangeMS = now
+				}
+			}
+			w.mergeSendTiming(appcommon.PlatformFB, res.Timing)
+			return res, err
+		}
+	}
 	if w.entry == nil || w.entry.fbExecutor == nil {
 		return watchgroup.SendResult{}, errors.New("FB browser executor is not configured")
 	}

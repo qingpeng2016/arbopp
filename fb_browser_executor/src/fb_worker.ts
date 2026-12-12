@@ -4816,6 +4816,29 @@ export class FBBrowserWorker {
     }
   }
 
+  /** 给本机命令写入数据库。调用方不得把 token 打进日志。 */
+  async exportUserSession(): Promise<{ ok: boolean; token: string; api_base: string }> {
+    const frame = await this.frameWithToken().catch(() => null);
+    if (!frame) return { ok: false, token: "", api_base: "" };
+    const out = await frame
+      .evaluate(() => {
+        const token = localStorage.getItem("user-token") || sessionStorage.getItem("user-token") || "";
+        let base = localStorage.getItem("api-src") || "";
+        if (base.startsWith('"')) {
+          try {
+            base = JSON.parse(base);
+          } catch {
+            /* keep */
+          }
+        }
+        return { token, api_base: String(base || "") };
+      })
+      .catch(() => ({ token: "", api_base: "" }));
+    const token = String(out.token || "").trim();
+    const apiBase = String(out.api_base || "").trim();
+    return { ok: token.length > 0 && apiBase.startsWith("https://"), token, api_base: apiBase };
+  }
+
   private async frameWithToken(): Promise<Frame | null> {
     const pages = this.context?.pages() || [];
     for (const page of pages) {

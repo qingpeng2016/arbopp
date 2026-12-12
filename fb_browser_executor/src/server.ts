@@ -51,6 +51,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/v1/fb/user-session") {
+      const session = await worker.exportUserSession();
+      sendJson(res, session.ok ? 200 : 409, session);
+      return;
+    }
+
     if (req.method === "GET" && pathname === "/v1/fb/sniff") {
       const limit = Number(urlObj.searchParams.get("limit") || "40");
       const cat = (urlObj.searchParams.get("category") || undefined) as SniffRecord["category"] | undefined;

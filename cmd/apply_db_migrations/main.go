@@ -39,6 +39,7 @@ func main() {
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
 		{"node_config.drop_shared_mysql", ensureNodeConfigDropSharedMysql},
 		{"bot_schedule.run_platform", ensureBotScheduleRunPlatform},
+		{"platform.user_token", ensurePlatformUserToken},
 	}
 
 	for _, s := range steps {
@@ -572,4 +573,11 @@ func ensureOrdersNotifySent(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensurePlatformUserToken(db *gorm.DB) error {
+	if !hasTable(db, "platform") || hasColumn(db, "platform", "user_token") {
+		return nil
+	}
+	return db.Exec(`ALTER TABLE platform ADD COLUMN user_token TEXT NULL COMMENT 'FB 登录 user-token 与 api_base（JSON），策略定时读入内存'`).Error
 }

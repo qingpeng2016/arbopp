@@ -1,0 +1,89 @@
+// 本机已登录后，把页面里的 user-token 写入 platform.user_token。
+//
+//	go run ./cmd/fb_push_user_token --run_conf=test
+//
+// 成功时只打印「更新成功」，不打印 token。
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
+	"gorm.io/gorm"
+)
+
+func main() {
+	executorURL := flag.String("executor", "http://127.0.0.1:18080", "local fb executor")
+	flag.Parse()
+	_ = conf.NewCfg()
+
+	token, apiBase, err := readLocalSession(strings.TrimRight(strings.TrimSpace(*executorURL), "/"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	db := mysql.GetDBClient()
+	if err := ensureColumn(db); err != nil {
+		fmt.Fprintln(os.Stderr, "加列失败")
+		os.Exit(1)
+	}
+	payload, err := json.Marshal(map[string]string{"token": token, "api_base": apiBase})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "写入失败")
+		os.Exit(1)
+	}
+	res := db.Exec(`UPDATE platform SET user_token=? WHERE slug='FB'`, string(payload))
+	if res.Error != nil || res.RowsAffected == 0 {
+		fmt.Fprintln(os.Stderr, "写入失败")
+		os.Exit(1)
+	}
+	fmt.Println("更新成功")
+}
+
+func readLocalSession(base string) (token, apiBase string, err error) {
+	req, err := http.NewRequest(http.MethodGet, base+"/v1/fb/user-session", nil)
+	if err != nil {
+		return "", "", fmt.Errorf("本机执行器没开")
+	}
+	if secret := strings.TrimSpace(os.Getenv("FB_SECRET")); secret != "" {
+		req.Header.Set("X-FB-Secret", secret)
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("本机执行器没开")
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", fmt.Errorf("未登录，没有拿到 user-token")
+	}
+	var out struct {
+		OK      bool   `json:"ok"`
+		Token   string `json:"token"`
+		APIBase string `json:"api_base"`
+	}
+	if json.Unmarshal(body, &out) != nil || !out.OK || strings.TrimSpace(out.Token) == "" || !strings.HasPrefix(strings.TrimSpace(out.APIBase), "https://") {
+		return "", "", fmt.Errorf("未登录，没有拿到 user-token")
+	}
+	return strings.TrimSpace(out.Token), strings.TrimRight(strings.TrimSpace(out.APIBase), "/"), nil
+}
+
+func ensureColumn(db *gorm.DB) error {
+	var n int64
+	if err := db.Raw(`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'platform' AND column_name = 'user_token'`).Scan(&n).Error; err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	return db.Exec(`ALTER TABLE platform ADD COLUMN user_token TEXT NULL COMMENT 'FB 登录 user-token 与 api_base（JSON），策略定时读入内存'`).Error
+}
