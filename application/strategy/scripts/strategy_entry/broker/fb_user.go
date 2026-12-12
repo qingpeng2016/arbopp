@@ -184,25 +184,27 @@ func FBUserSelectionsSaleOpen(ctx context.Context, apiBase, token string, select
 	if !fbUserBaseOK(apiBase) || token == "" {
 		return false, fmt.Errorf("fb user session is empty")
 	}
-	list := make([]map[string]any, 0, len(selections))
+	// 同一 market 多选项一次性 batch 会 code=5，与 SendFBUser 一样逐腿报价。
 	for _, s := range selections {
-		list = append(list, map[string]any{
-			"matchId": s.MatchID, "marketId": s.MarketID, "type": s.Type, "oddsType": 1,
-		})
+		body := map[string]any{
+			"betMatchMarketList": []map[string]any{{
+				"matchId": s.MatchID, "marketId": s.MarketID, "type": s.Type, "oddsType": 1,
+			}},
+			"languageType":   "CMN",
+			"isSelectSeries": false,
+		}
+		quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
+		if err != nil {
+			return false, err
+		}
+		if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
+			return false, fmt.Errorf("fb quote rejected: %s", quote.reason())
+		}
+		if !quote.allSelectionsSaleOpen(1) {
+			return false, nil
+		}
 	}
-	body := map[string]any{
-		"betMatchMarketList": list,
-		"languageType":       "CMN",
-		"isSelectSeries":     false,
-	}
-	quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
-	if err != nil {
-		return false, err
-	}
-	if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
-		return false, fmt.Errorf("fb quote rejected: %s", quote.reason())
-	}
-	return quote.allSelectionsSaleOpen(len(selections)), nil
+	return true, nil
 }
 
 func (e fbUserEnvelope) allSelectionsSaleOpen(n int) bool {

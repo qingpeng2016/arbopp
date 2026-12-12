@@ -11,9 +11,15 @@ import (
 )
 
 func TestFBUserSelectionsSaleOpen(t *testing.T) {
+	n := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.1}},{"ss":0,"op":{"od":3}}]}}`))
+		n++
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.1}}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":0,"op":{"od":3}}]}}`))
 	}))
 	defer srv.Close()
 	sels := []httpentity.FBSelection{{MatchID: 1, MarketID: 2, Type: 1}, {MatchID: 1, MarketID: 2, Type: 2}}
@@ -23,6 +29,9 @@ func TestFBUserSelectionsSaleOpen(t *testing.T) {
 	}
 	if open {
 		t.Fatal("expected closed when any selection ss!=1")
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 quote posts, got %d", n)
 	}
 }
 
