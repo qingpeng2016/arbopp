@@ -12,7 +12,7 @@ import (
 var runBot = flag.Bool("run_bot", false, "run bot")
 var runConf = flag.String("run_conf", "", "run config")
 
-// Get_RUN_CONF 获取 RUN_CONF 环境变量，优先从环境变量读取，如果没有则从命令行参数读取
+// Get_RUN_CONF 获取 RUN_CONF 环境变量，优先从环境变量读取，1如果没有则从命令行参数读取
 func Get_RUN_CONF() string {
 	// 先从环境变量读取
 	if envRunConf := os.Getenv("RUN_CONF"); envRunConf != "" {
@@ -49,7 +49,7 @@ type Mysql struct {
 	DbName      string `mapstructure:"db_name"`
 	MaxIdleConn int    `mapstructure:"max_idle_conn"`
 	MaxOpenConn int    `mapstructure:"max_open_conn"`
-	LogMode bool `mapstructure:"log_mode"`
+	LogMode     bool   `mapstructure:"log_mode"`
 }
 
 // Redis config
