@@ -115,9 +115,9 @@ func (s Syncer) SyncCategory(ctx context.Context, session httpentity.FBSession, 
 		if tune.DetailMinInterval > 0 {
 			time.Sleep(tune.DetailMinInterval)
 		}
-		detail, err := s.API.GetMatchDetail(detailCtx, session, fixture.ID)
+		detail, err := s.fetchMatchDetail(detailCtx, session, fixture.ID)
 		if err != nil {
-			if errors.Is(err, httprepo.ErrFBMatchNotAccessible) {
+			if errors.Is(err, httprepo.ErrFBMatchNotAccessible) || fbDetailUnavailable(err) {
 				skippedDetail.Add(1)
 				return
 			}
@@ -231,6 +231,30 @@ func fbListLiveUnavailable(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "API code 14010") || strings.Contains(msg, "API code 14011")
+}
+
+// fbDetailUnavailable 单场 detail 被拒（含刷新会话后仍 14010/14011），跳过不拖死整轮同步。
+func fbDetailUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "API code 14010") || strings.Contains(msg, "API code 14011")
+}
+
+func (s Syncer) fetchMatchDetail(ctx context.Context, session httpentity.FBSession, matchID int64) (httpentity.FBMatch, error) {
+	detail, err := s.API.GetMatchDetail(ctx, session, matchID)
+	if err == nil {
+		return detail, nil
+	}
+	if !errors.Is(err, httprepo.ErrFBSessionExpired) {
+		return detail, err
+	}
+	fresh, serr := s.API.GetSession(ctx)
+	if serr != nil {
+		return detail, err
+	}
+	return s.API.GetMatchDetail(ctx, fresh, matchID)
 }
 
 func (s Syncer) listFixtures(ctx context.Context, session httpentity.FBSession, cfg categoryConfig) ([]httpentity.FBMatch, error) {

@@ -166,6 +166,10 @@ func (c *Client) GetSelectionQuotes(ctx context.Context, session entity.FBSessio
 	return quotes.Selections, err
 }
 
+func fbSessionRejectCode(code int) bool {
+	return code == 14010 || code == 14011
+}
+
 func (c *Client) appRequest(ctx context.Context, session entity.FBSession, path string, args, result any) error {
 	c.sessionMu.Lock()
 	valid := session.Token != "" && session == c.session
@@ -247,6 +251,9 @@ func (c *Client) request(ctx context.Context, limits *rateLimitState, operation,
 		return fmt.Errorf("FB %s: invalid response envelope", operation)
 	}
 	if *envelope.Code != 0 || (envelope.Success != nil && !*envelope.Success) {
+		if fbSessionRejectCode(*envelope.Code) {
+			return fmt.Errorf("FB %s: API code %d: %w", operation, *envelope.Code, repository.ErrFBSessionExpired)
+		}
 		return fmt.Errorf("FB %s: API code %d", operation, *envelope.Code)
 	}
 	if len(envelope.Data) == 0 || bytes.Equal(envelope.Data, []byte("null")) || json.Unmarshal(envelope.Data, result) != nil {

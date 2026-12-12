@@ -114,6 +114,35 @@ func TestSessionFromFBLaunchURL(t *testing.T) {
 	}
 }
 
+func TestAPI14010ClearsSessionLike401(t *testing.T) {
+	var tokenCalls int
+	client, err := New("https://token.example/token", "https://app.example", &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "token.example" {
+			tokenCalls++
+			return sessionResponse(fmt.Sprintf("tok-%d", tokenCalls), "https://app.example"), nil
+		}
+		return testResponse(http.StatusOK, `{"code":14010,"data":null}`), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	first, err := client.GetSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetMatchDetail(ctx, first, 42); !errors.Is(err, repository.ErrFBSessionExpired) {
+		t.Fatalf("want session expired, got %v", err)
+	}
+	second, err := client.GetSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Token != "tok-2" || tokenCalls != 2 {
+		t.Fatalf("session not refreshed: token=%q calls=%d", second.Token, tokenCalls)
+	}
+}
+
 func TestConcurrentGetSessionUsesOneTokenCall(t *testing.T) {
 	var calls int
 	client, err := New("https://token.example/token", "", &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
