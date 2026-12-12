@@ -94,6 +94,10 @@ func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px float64, amt AmountLi
 	if cfgMinStake > 0 && stake+1e-12 < cfgMinStake {
 		return failLegGate("fb_stake_below_min", base)
 	}
+	if amt.MaxOrderAmount > 0 && stake > amt.MaxOrderAmount+1e-12 {
+		base["max_order_amount"] = amt.MaxOrderAmount
+		return failLegGate("fb_stake_above_max", base)
+	}
 	minNet := FBMinNetQtyForStake(cfgMinStake, odds)
 	if minNet > 0 && netQty+1e-12 < minNet {
 		base["min_net_qty_for_stake"] = minNet
@@ -106,9 +110,13 @@ func (s ExecSide) checkPolyOrderGate(buyYes bool, netQty, orderQty, px float64, 
 	if r := s.checkShareMinOrderGate(buyYes, netQty, orderQty, base); !r.OK {
 		return r
 	}
+	notional := polyBuyNotionalUSDC(px, orderQty)
+	base["order_amount_usdc"] = notional
+	if amt.MaxOrderAmount > 0 && notional > amt.MaxOrderAmount+1e-9 {
+		base["max_order_amount"] = amt.MaxOrderAmount
+		return failLegGate("poly_notional_above_max", base)
+	}
 	if buyYes {
-		notional := polyBuyNotionalUSDC(px, orderQty)
-		base["order_amount_usdc"] = notional
 		minN := amt.polyMinBuyUSDC()
 		if notional+1e-12 < minN {
 			base["min_notional_usdc"] = minN

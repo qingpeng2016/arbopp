@@ -219,6 +219,21 @@ func (r *Runner) grabContext() context.Context {
 	return r.w.Context()
 }
 
+// AmountLimitsFromOps 从 watch 上的配置回调组装金额规则。未注入的项保持 0。
+func AmountLimitsFromOps(ops *watchgroup.Ops) AmountLimits {
+	if ops == nil {
+		return AmountLimits{}
+	}
+	var amt AmountLimits
+	if ops.FBMinStake != nil {
+		amt.FBMinStake = ops.FBMinStake()
+	}
+	if ops.MaxOrderAmount != nil {
+		amt.MaxOrderAmount = ops.MaxOrderAmount()
+	}
+	return amt
+}
+
 func (r *Runner) limits() Limits {
 	if r.w.Ops.StrategyParams == nil {
 		return Limits{}
@@ -228,9 +243,7 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
-	if r.w.Ops.FBMinStake != nil {
-		lim.AmountLimits = AmountLimits{FBMinStake: r.w.Ops.FBMinStake()}
-	}
+	lim.AmountLimits = AmountLimitsFromOps(&r.w.Ops)
 	return lim
 }
 

@@ -86,9 +86,7 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
-	if r.w.Ops.FBMinStake != nil {
-		lim.AmountLimits = yesno.AmountLimits{FBMinStake: r.w.Ops.FBMinStake()}
-	}
+	lim.AmountLimits = yesno.AmountLimitsFromOps(&r.w.Ops)
 	return lim
 }
 

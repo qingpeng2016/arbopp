@@ -34,7 +34,9 @@ type Ops struct {
 	StrategyParams func() (maxCost, maxOrderQty float64)
 	// FBMinStake config_strategy_threshold.fb_min_stake（Poly 最小 $1 为代码常量）。
 	FBMinStake func() float64
-	OneX2Limits       func() (yesTripleMax, noTripleMax float64)
+	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
+	MaxOrderAmount func() float64
+	OneX2Limits    func() (yesTripleMax, noTripleMax float64)
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。
 	FillShareMismatchPct func() float64
 	TradeFee             func(platform, category, sub string) float64
@@ -65,7 +67,7 @@ type Ops struct {
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。
 	RecordFireLatency func(kind, mapKey string, platforms []string, elapsed time.Duration)
 	// BookAgeMs 该平台最近一次盘口活动距今毫秒（官方 WS 或 TCP 镜像 touchWS）；无数据返回 -1。
-	BookAgeMs func(platform string) int64
+	BookAgeMs              func(platform string) int64
 	ResolveFireOpportunity FireOpportunityResolver
 	// WithFireArbID 实盘 Fire 窗口内注入 arb_id + strategy_type；triggerUnixMs=本次 WS 触发毫秒时间戳。
 	WithFireArbID FireWindow
