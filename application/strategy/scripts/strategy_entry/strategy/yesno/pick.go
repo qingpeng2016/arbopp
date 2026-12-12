@@ -84,6 +84,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				BestAsks:  []float64{yesAsk, noAsk},
 				AskSizes:  []float64{yesTopSz, noTopSz},
 				MinOrderQty: lim.MinOrderQty, MaxOrderQty: lim.MaxOrderQty,
+				AmountLimits: lim.AmountLimits,
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
 				sizeInput.AskSizes = []float64{yesSize, noSize}
@@ -95,7 +96,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 			}
 			chk := CheckOrderSize(sizeInput)
 			if chk.OK {
-				chk = ApplyLegOrderGates(chk, yes, no, true, false)
+				chk = ApplyLegOrderGates(chk, yes, no, true, false, lim.AmountLimits)
 			}
 			qty := chk.Qty
 			if !chk.OK {

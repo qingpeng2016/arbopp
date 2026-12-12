@@ -1,0 +1,190 @@
+package yesno
+
+import (
+	"math"
+	"strings"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+)
+
+// AmountLimits 各平台下单金额上下限（与 min/max_order_qty 共同约束净兑付份额 qty）。
+type AmountLimits struct {
+	FBMinStake     float64
+	FBMaxStake     float64 // ≤0 表示不限制
+	PolyMinBuyUSDC float64
+	PolyMaxBuyUSDC float64 // ≤0 表示不限制
+}
+
+func (a AmountLimits) fbMinStake() float64 {
+	if a.FBMinStake > 0 {
+		return a.FBMinStake
+	}
+	return 10
+}
+
+func (a AmountLimits) polyMinBuyUSDC() float64 {
+	if a.PolyMinBuyUSDC > 0 {
+		return a.PolyMinBuyUSDC
+	}
+	return polyMinBuyNotionalUSDC
+}
+
+// LegNetQtyBounds 单腿在限价 limitPx 下，为满足金额规则所需的净兑付份额区间 [min, max]。
+// buyYes 与 OrderShares / 发单口径一致；max 可能为 +Inf。
+func LegNetQtyBounds(platform string, buyYes bool, limitPx float64, amt AmountLimits) (minNet, maxNet float64) {
+	maxNet = math.Inf(1)
+	if !book.ValidPrice(limitPx) {
+		return 0, maxNet
+	}
+	plat := strings.ToUpper(strings.TrimSpace(platform))
+	switch plat {
+	case appcommon.PlatformFB:
+		if !buyYes {
+			return 0, maxNet
+		}
+		odds := 1 / limitPx
+		if !(odds > 1) {
+			return 0, maxNet
+		}
+		minNet = FBMinNetQtyForStake(amt.fbMinStake(), odds)
+		if amt.FBMaxStake > 0 {
+			maxNet = FBMaxNetQtyForStake(amt.FBMaxStake, odds)
+		}
+	case appcommon.PlatformPolymarket:
+		if buyYes {
+			minNet = PolyMinNetQtyForBuyUSDC(amt.polyMinBuyUSDC(), limitPx)
+		}
+		if buyYes && amt.PolyMaxBuyUSDC > 0 {
+			maxNet = PolyMaxNetQtyForBuyUSDC(amt.PolyMaxBuyUSDC, limitPx)
+		}
+	default:
+	}
+	return minNet, maxNet
+}
+
+// FBMinNetQtyForStake 最小净兑付份额，使 FBStakeForShares(qty, odds) >= minStake。
+func FBMinNetQtyForStake(minStake, odds float64) float64 {
+	if !(minStake > 0) || !(odds > 1) {
+		return 0
+	}
+	start := minStake * odds
+	for step := 0; step < 5000; step++ {
+		qty := start + float64(step)*0.01
+		if broker.FBStakeForShares(qty, odds)+1e-12 >= minStake {
+			return qty
+		}
+	}
+	return start
+}
+
+// FBMaxNetQtyForStake 最大净兑付份额，使 FBStakeForShares(qty, odds) <= maxStake。
+func FBMaxNetQtyForStake(maxStake, odds float64) float64 {
+	if !(maxStake > 0) || !(odds > 1) {
+		return math.Inf(1)
+	}
+	lo, hi := 0.0, maxStake*odds*4+odds*10
+	for i := 0; i < 80; i++ {
+		mid := (lo + hi) / 2
+		if broker.FBStakeForShares(mid, odds) <= maxStake+1e-12 {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// PolyMinNetQtyForBuyUSDC 最小净兑付份额，使 polyBuyNotionalUSDC(limitPx, qty) >= minUSDC。
+func PolyMinNetQtyForBuyUSDC(minUSDC, limitPx float64) float64 {
+	if !(minUSDC > 0) || !book.ValidPrice(limitPx) {
+		return 0
+	}
+	start := minUSDC / limitPx
+	for step := 0; step < 5000; step++ {
+		qty := start + float64(step)*0.01
+		if polyBuyNotionalUSDC(limitPx, qty)+1e-12 >= minUSDC {
+			return qty
+		}
+	}
+	return start
+}
+
+// PolyMaxNetQtyForBuyUSDC 最大净兑付份额，使 polyBuyNotionalUSDC(limitPx, qty) <= maxUSDC。
+func PolyMaxNetQtyForBuyUSDC(maxUSDC, limitPx float64) float64 {
+	if !(maxUSDC > 0) || !book.ValidPrice(limitPx) {
+		return math.Inf(1)
+	}
+	lo, hi := 0.0, maxUSDC/limitPx*2+100
+	for i := 0; i < 80; i++ {
+		mid := (lo + hi) / 2
+		if polyBuyNotionalUSDC(limitPx, mid) <= maxUSDC+1e-12 {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// ResolveNetQtyBand 在份额配置、盘口深度、各腿金额规则下求可下单 qty 区间。
+func ResolveNetQtyBand(in OrderSizeCheckInput) (qtyLow, qtyHigh float64, ok bool, failReason string) {
+	n := len(in.BestAsks)
+	if n == 0 || len(in.AskSizes) != n || !(in.MinOrderQty > 0) || !(in.MaxOrderQty > 0) {
+		return 0, 0, false, "invalid_legs"
+	}
+	if in.MaxOrderQty+1e-12 < in.MinOrderQty {
+		return 0, 0, false, "max_order_qty_lt_min_order_qty"
+	}
+	amt := in.AmountLimits
+	qtyLow = in.MinOrderQty
+	qtyHigh = in.MaxOrderQty
+
+	minQtyAtAsk := math.Inf(1)
+	for i := 0; i < n; i++ {
+		ask := in.BestAsks[i]
+		if !(ask > 0) || math.IsNaN(ask) {
+			return 0, 0, false, "best_ask_invalid"
+		}
+		if i < len(in.PriceOnly) && in.PriceOnly[i] {
+			// depth not used
+		} else {
+			sz := in.AskSizes[i]
+			if !(sz > 0) || math.IsNaN(sz) {
+				return 0, 0, false, "ask_size_invalid"
+			}
+			if sz < minQtyAtAsk {
+				minQtyAtAsk = sz
+			}
+		}
+		buyYes := true
+		if i < len(in.LegBuyYes) {
+			buyYes = in.LegBuyYes[i]
+		}
+		plat := ""
+		if i < len(in.Platforms) {
+			plat = in.Platforms[i]
+		}
+		lo, hi := LegNetQtyBounds(plat, buyYes, ask, amt)
+		if lo > qtyLow {
+			qtyLow = lo
+		}
+		if hi < qtyHigh {
+			qtyHigh = hi
+		}
+		if i < len(in.LegMinQty) && in.LegMinQty[i] > qtyLow {
+			qtyLow = in.LegMinQty[i]
+		}
+	}
+	if qtyLow > qtyHigh+1e-9 {
+		return qtyLow, qtyHigh, false, "no_qty_satisfies_share_and_amount_limits"
+	}
+	if math.IsInf(minQtyAtAsk, 1) {
+		return qtyLow, qtyHigh, true, ""
+	}
+	if minQtyAtAsk+1e-12 < qtyLow {
+		return qtyLow, qtyHigh, false, "platform_depth_below_min_qty"
+	}
+	return qtyLow, qtyHigh, true, ""
+}

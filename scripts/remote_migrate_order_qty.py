@@ -42,8 +42,19 @@ ON DUPLICATE KEY UPDATE
   status = VALUES(status),
   updated_at = NOW();
 
+INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
+VALUES
+  ('fb_max_stake', 0, 'DECIMAL', 'FB 最大投注本金（0=不限制）', 1),
+  ('poly_min_buy_usdc', 1, 'DECIMAL', 'Poly 买单最小名义 USDC', 1),
+  ('poly_max_buy_usdc', 0, 'DECIMAL', 'Poly 买单最大名义 USDC（0=不限制）', 1)
+ON DUPLICATE KEY UPDATE
+  config_value = VALUES(config_value),
+  description = VALUES(description),
+  status = VALUES(status),
+  updated_at = NOW();
+
 SELECT config_key, config_value FROM config_strategy_threshold
-WHERE config_key IN ('min_order_qty', 'max_order_qty', 'fb_min_stake')
+WHERE config_key IN ('min_order_qty', 'max_order_qty', 'fb_min_stake', 'fb_max_stake', 'poly_min_buy_usdc', 'poly_max_buy_usdc')
 ORDER BY config_key;
 """
 

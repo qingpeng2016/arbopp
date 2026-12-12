@@ -32,7 +32,7 @@ func TestCheckOrderSizeRejectBelowMinQty(t *testing.T) {
 		AskSizes:  []float64{3, 50},
 		MinOrderQty: 10, MaxOrderQty: 20,
 	})
-	if r.OK || r.FailReason != "platform_min_qty_lt_min_qty" {
+	if r.OK || (r.FailReason != "platform_min_qty_lt_min_qty" && r.FailReason != "platform_depth_below_min_qty") {
 		t.Fatalf("got %+v", r)
 	}
 	if r.Snapshot["platform_min_qty"] == nil || r.Snapshot["min_qty"] == nil {

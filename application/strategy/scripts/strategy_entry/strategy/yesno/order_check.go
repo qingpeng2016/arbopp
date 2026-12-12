@@ -19,6 +19,8 @@ type OrderSizeCheckInput struct {
 	PriceOnly   []bool // FB simulated legs with no upstream capacity data
 	MinOrderQty float64
 	MaxOrderQty float64
+	AmountLimits AmountLimits
+	LegBuyYes    []bool // 缺省为 true
 }
 
 // OrderSizeCheckResult 下单前份额检查结果；FailReason/Snapshot 写入 arb_binary_opportunity.ext_data。
@@ -103,7 +105,7 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	minPrice := math.Inf(1)
 	minQtyAtAsk := math.Inf(1)
 	for i := 0; i < n; i++ {
-		ask, sz := in.BestAsks[i], in.AskSizes[i]
+		ask := in.BestAsks[i]
 		if !(ask > 0) || math.IsNaN(ask) || math.IsInf(ask, 0) {
 			return fail("best_ask_invalid", map[string]any{"leg_index": i, "best_ask": ask})
 		}
@@ -113,6 +115,7 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		if i < len(in.PriceOnly) && in.PriceOnly[i] {
 			continue
 		}
+		sz := in.AskSizes[i]
 		if !(sz > 0) || math.IsNaN(sz) || math.IsInf(sz, 0) {
 			return fail("ask_size_invalid", map[string]any{"leg_index": i, "ask_size": sz})
 		}
@@ -124,33 +127,33 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	if math.IsInf(minQtyAtAsk, 1) {
 		return fail("missing_counterparty_depth", nil)
 	}
-	minQty := in.MinOrderQty
-	maxQty := in.MaxOrderQty
+
+	qtyLow, qtyHigh, bandOK, bandReason := ResolveNetQtyBand(in)
 	extra := map[string]any{
 		"platform_min_price": minPrice,
-		"min_qty":            minQty,
-		"max_qty":            maxQty,
+		"min_qty":            in.MinOrderQty,
+		"max_qty":            in.MaxOrderQty,
 		"platform_min_qty":   minQtyAtAsk,
+		"qty_low":            qtyLow,
+		"qty_high":           qtyHigh,
+		"amount_limits":      in.AmountLimits,
 	}
-
-	if minQtyAtAsk+1e-12 < minQty {
-		return fail("platform_min_qty_lt_min_qty", extra)
+	if !bandOK {
+		extra["fail_reason"] = bandReason
+		return fail(bandReason, extra)
 	}
 
 	qty := minQtyAtAsk
 	rule := "use_platform_min_qty"
-	if minQtyAtAsk > maxQty+1e-12 {
-		qty = maxQty
-		rule = "cap_at_max_qty"
+	if qty+1e-12 < qtyLow {
+		qty = qtyLow
+		rule = "raise_to_qty_low"
+	}
+	if qty > qtyHigh+1e-12 {
+		qty = qtyHigh
+		rule = "cap_at_qty_high"
 	}
 	extra["order_qty"] = qty
-	for i, lower := range in.LegMinQty {
-		if qty+1e-12 < lower {
-			extra["leg_index"] = i
-			extra["leg_min_payout_qty"] = lower
-			return fail("below_platform_min_payout_qty", extra)
-		}
-	}
 	extra["qty_rule"] = rule
 	extra["ok"] = true
 
@@ -162,8 +165,8 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		OK:               true,
 		Qty:              qty,
 		PlatformMinPrice: minPrice,
-		MinQty:           minQty,
-		MaxQty:           maxQty,
+		MinQty:           in.MinOrderQty,
+		MaxQty:           in.MaxOrderQty,
 		PlatformMinQty:   minQtyAtAsk,
 		Snapshot:         snap,
 	}

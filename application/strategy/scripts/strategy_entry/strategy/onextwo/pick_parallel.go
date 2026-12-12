@@ -54,6 +54,7 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		BestAsks:  []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
 		AskSizes:  []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
 		MinOrderQty: lim.MinOrderQty, MaxOrderQty: lim.MaxOrderQty,
+		AmountLimits: lim.AmountLimits,
 	}
 	if watchgroup.HasFB(a.Platform, b.Platform, c.Platform) {
 		sizeInput.AskSizes = []float64{legs[0].size, legs[1].size, legs[2].size}
@@ -66,7 +67,7 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 	}
 	chk := yesno.CheckOrderSize(sizeInput)
 	if chk.OK {
-		chk = yesno.ApplyTripleLegOrderGates(chk, [3]yesno.ExecSide{a, b, c}, buyYes)
+		chk = yesno.ApplyTripleLegOrderGates(chk, [3]yesno.ExecSide{a, b, c}, buyYes, lim.AmountLimits)
 	}
 	qty := chk.Qty
 	if !chk.OK {

@@ -13,6 +13,7 @@ type Limits struct {
 	MinOrderQty          float64 // config min_order_qty（净兑付份额）
 	MaxOrderQty          float64 // config max_order_qty
 	FillShareMismatchPct float64 // 下单结果：成交份额 (max-min)/max 上限
+	AmountLimits         AmountLimits
 }
 
 // Quote 单所深度摊薄 YES+NO 的成本（Cover 返回值；线上 5.2 只做跨所卖一 TopHit，不用本结构做发现）。

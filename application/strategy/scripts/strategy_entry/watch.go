@@ -148,6 +148,13 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			p := w.entry.Params()
 			return p.MaxCost, p.MinOrderQty, p.MaxOrderQty
 		},
+		OrderAmountLimits: func() (float64, float64, float64, float64) {
+			if w.entry == nil {
+				return 0, 0, 0, 0
+			}
+			p := w.entry.Params()
+			return p.FBMinStake, p.FBMaxStake, p.PolyMinBuyUSDC, p.PolyMaxBuyUSDC
+		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {
 				return 0, 0

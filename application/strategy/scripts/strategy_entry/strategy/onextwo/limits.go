@@ -1,5 +1,7 @@
 package onextwo
 
+import "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
+
 const (
 	ThresholdKeyYesTriple = "1x2_yes_triple_max_cost"
 	ThresholdKeyNoTriple  = "1x2_no_triple_max_cost"
@@ -16,4 +18,5 @@ type Limits struct {
 	MinOrderQty          float64
 	MaxOrderQty          float64
 	FillShareMismatchPct float64
+	AmountLimits         yesno.AmountLimits
 }

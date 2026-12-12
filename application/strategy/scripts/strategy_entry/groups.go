@@ -39,6 +39,10 @@ const (
 	thresholdMaxCost   = "binary_yes_no_max_cost"
 	thresholdMinOrderQty = "min_order_qty"
 	thresholdMaxOrderQty = "max_order_qty"
+	thresholdFBMinStake      = "fb_min_stake"
+	thresholdFBMaxStake      = "fb_max_stake"
+	thresholdPolyMinBuyUSDC  = "poly_min_buy_usdc"
+	thresholdPolyMaxBuyUSDC  = "poly_max_buy_usdc"
 	threshold1X2YesMax = "1x2_yes_triple_max_cost"
 	threshold1X2NoMax  = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
@@ -77,6 +81,10 @@ type Params struct {
 	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
 	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
+	FBMinStake           float64 // FB 单笔最小本金（0=运行时默认 10）
+	FBMaxStake           float64 // FB 单笔最大本金（0=不限制）
+	PolyMinBuyUSDC       float64 // Poly 买单最小名义 USDC（0=默认 1）
+	PolyMaxBuyUSDC       float64 // Poly 买单最大名义 USDC（0=不限制）
 	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
 	GlobalFireLockEnabled bool   // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
 	FireMinIntervalSec float64 // 两次 Fire 最小间隔（秒）；0=不限制
@@ -145,6 +153,10 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p.MaxCost = e.threshold(ctx, thresholdMaxCost)
 	p.MinOrderQty = e.threshold(ctx, thresholdMinOrderQty)
 	p.MaxOrderQty = e.threshold(ctx, thresholdMaxOrderQty)
+	p.FBMinStake = e.threshold(ctx, thresholdFBMinStake)
+	p.FBMaxStake = e.threshold(ctx, thresholdFBMaxStake)
+	p.PolyMinBuyUSDC = e.threshold(ctx, thresholdPolyMinBuyUSDC)
+	p.PolyMaxBuyUSDC = e.threshold(ctx, thresholdPolyMaxBuyUSDC)
 	p.OneX2YesMax = e.threshold(ctx, threshold1X2YesMax)
 	p.OneX2NoMax = e.threshold(ctx, threshold1X2NoMax)
 	if v := e.threshold(ctx, thresholdPredictSlippage); v > 0 {

@@ -25,11 +25,12 @@ func TestCheckOrderSizeRejectsUserStake2Scenario(t *testing.T) {
 		PriceOnly: []bool{true, false},
 		MinOrderQty: 1, MaxOrderQty: 20,
 		LegMinQty: []float64{minPayout, 0},
+		AmountLimits: AmountLimits{FBMinStake: 10},
 	})
 	if r.OK {
 		t.Fatalf("expected below_platform_min_payout_qty, got qty=%v ok", r.Qty)
 	}
-	if r.FailReason != "below_platform_min_payout_qty" {
+	if r.FailReason != "below_platform_min_payout_qty" && r.FailReason != "no_qty_satisfies_share_and_amount_limits" {
 		t.Fatalf("reason=%q", r.FailReason)
 	}
 }
@@ -43,6 +44,7 @@ func TestCheckOrderSizePassesWhenMaxOrderQtyAllowsFBMin(t *testing.T) {
 		PriceOnly: []bool{true, false},
 		MinOrderQty: 40, MaxOrderQty: 200,
 		LegMinQty: []float64{minPayout, 0},
+		AmountLimits: AmountLimits{FBMinStake: 10},
 	})
 	if !r.OK {
 		t.Fatalf("expected ok, %+v", r)

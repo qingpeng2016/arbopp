@@ -160,6 +160,10 @@ func main() {
 	sizeIn := yesno.OrderSizeCheckInput{
 		Platforms: platforms, BestAsks: asks, AskSizes: sizes,
 		MinOrderQty: params.MinOrderQty, MaxOrderQty: params.MaxOrderQty,
+		AmountLimits: yesno.AmountLimits{
+			FBMinStake: params.FBMinStake, FBMaxStake: params.FBMaxStake,
+			PolyMinBuyUSDC: params.PolyMinBuyUSDC, PolyMaxBuyUSDC: params.PolyMaxBuyUSDC,
+		},
 	}
 	if len(sides) == 2 {
 		sizeIn.LegMinQty = []float64{
@@ -169,7 +173,7 @@ func main() {
 	}
 	chk := yesno.CheckOrderSize(sizeIn)
 	if chk.OK && len(sides) >= 2 {
-		chk = yesno.ApplyLegOrderGates(chk, sides[0], sides[1], true, false)
+		chk = yesno.ApplyLegOrderGates(chk, sides[0], sides[1], true, false, sizeIn.AmountLimits)
 	}
 	snap, _ := json.MarshalIndent(chk.Snapshot, "  ", "  ")
 	fmt.Printf("\nCheckOrderSize ok=%v qty=%.6f reason=%s\n  %s\n", chk.OK, chk.Qty, chk.FailReason, snap)

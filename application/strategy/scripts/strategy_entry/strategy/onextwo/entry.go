@@ -82,6 +82,12 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
+	if r.w.Ops.OrderAmountLimits != nil {
+		a, b, c, d := r.w.Ops.OrderAmountLimits()
+		lim.AmountLimits = yesno.AmountLimits{
+			FBMinStake: a, FBMaxStake: b, PolyMinBuyUSDC: c, PolyMaxBuyUSDC: d,
+		}
+	}
 	return lim
 }
 
