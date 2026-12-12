@@ -624,26 +624,35 @@ func (e *Entry) loop(ctx context.Context) {
 	defer wallet.stop()
 	e.reconcile(ctx, &wallet)
 	tick := time.NewTicker(20 * time.Second)
-	sale := time.NewTicker(fbSaleGateInterval)
 	hb := time.NewTicker(2 * time.Minute)
 	defer tick.Stop()
-	defer sale.Stop()
 	defer hb.Stop()
-	var saleBusy atomic.Bool
+	saleDone := make(chan struct{})
+	go func() {
+		defer close(saleDone)
+		for ctx.Err() == nil {
+			start := time.Now()
+			e.sweepFBSaleGate(ctx)
+			wait := fbSaleGateInterval - time.Since(start)
+			if wait <= 0 {
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	defer func() { <-saleDone }()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 			e.reconcile(ctx, &wallet)
-		case <-sale.C:
-			if !saleBusy.CompareAndSwap(false, true) {
-				continue
-			}
-			go func() {
-				defer saleBusy.Store(false)
-				e.sweepFBSaleGate(ctx)
-			}()
 		case <-hb.C:
 			e.notifyWSHeartbeat(ctx)
 		}

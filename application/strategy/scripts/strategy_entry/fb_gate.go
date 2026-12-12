@@ -16,8 +16,11 @@ import (
 
 const fbSaleGateTimeout = 8 * time.Second
 
-// fbSaleGateInterval 正在盯的场复检 FB 是否封盘。各场并行。整轮 reconcile 仍是 20s。
-const fbSaleGateInterval = 1 * time.Second
+// fbSaleProbeTimeout 单场报价超时。卡住的一场不能把下一轮拖到整段 8s。
+const fbSaleProbeTimeout = 2 * time.Second
+
+// fbSaleGateInterval 各场并行复检封盘。一轮回来后至少再隔这么久。整轮 reconcile 仍是 20s。
+const fbSaleGateInterval = 200 * time.Millisecond
 
 type fbSaleGate struct {
 	mu        sync.Mutex
@@ -169,7 +172,7 @@ func (e *Entry) probeFBSale(ctx context.Context, g group) (closed bool, quotes [
 	if len(sels) == 0 {
 		return false, nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, fbSaleGateTimeout)
+	cctx, cancel := context.WithTimeout(ctx, fbSaleProbeTimeout)
 	defer cancel()
 	sess := e.FBUserSession()
 	if !sess.Ready() {
