@@ -40,7 +40,10 @@ const (
 	polymarketOperatorAddress = "0x0000000000000000000000000000000000000000"
 	ctfExchangeAddress        = "0xE111180000d2663C0091e4f400237545B87B996B"
 	negRiskCTFExchangeAddress = "0xe2222d279d744050d28e00520010520000310F59"
-	zeroBytes32               = "0x0000000000000000000000000000000000000000000000000000000000000000"
+	// Protocol V2 市场（CLOB /markets version=v2）结算走 Exchange V3，EIP-712 domain version 为 "3"。
+	ctfExchangeV3Address     = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+	eip712ExchangeDomainV3   = "3"
+	zeroBytes32              = "0x0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 type OrderConditionType string
@@ -151,11 +154,12 @@ func (p *Polymarket) PlaceOrder(ctx context.Context, req entity.PlaceOrderReq, p
 
 	// sig_type=3（POLY_1271 / V2 Deposit Wallet）走独立的 POST /order 单对象报文；
 	// 老账号路径保持不变，避免新逻辑影响存量账号。
+	clobProtocolVer := p.resolveClobProtocolVersion(ctx, req)
 	if polymarketAccount.SignatureType == sigType1271 {
-		return p.placeOrderV2(ctx, req, polymarketAccount, orderData, startTime, reqJSON)
+		return p.placeOrderV2(ctx, req, polymarketAccount, orderData, clobProtocolVer, startTime, reqJSON)
 	}
 
-	signedOrder, feeRateBps, err := p.signOrder(ctx, orderData, polymarketAccount, req.NegRisk)
+	signedOrder, feeRateBps, err := p.signOrder(ctx, orderData, polymarketAccount, req.NegRisk, clobProtocolVer)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign order: %w", err)
 	}
@@ -250,10 +254,11 @@ func (p *Polymarket) placeOrderV2(
 	req entity.PlaceOrderReq,
 	polymarketAccount entity.PolymarketAccount,
 	orderData map[string]interface{},
+	clobProtocolVer string,
 	startTime time.Time,
 	reqJSON []byte,
 ) (*entity.PlaceOrderResp, error) {
-	signedOrder, feeRateBps, err := p.signOrderPoly1271(ctx, orderData, polymarketAccount, req.NegRisk)
+	signedOrder, feeRateBps, err := p.signOrderPoly1271(ctx, orderData, polymarketAccount, req.NegRisk, clobProtocolVer)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign V2 order: %w", err)
 	}
@@ -1547,9 +1552,9 @@ func (p *Polymarket) cancelOrders(ctx context.Context, orderIDs []string, polyma
 }
 
 // signOrder 签名订单（EIP-712）。返回签名后的订单与本次下单的费率（bps，V2 恒为 "0"）。
-func (p *Polymarket) signOrder(ctx context.Context, orderData map[string]interface{}, polymarketAccount entity.PolymarketAccount, negRisk bool) (map[string]interface{}, string, error) {
+func (p *Polymarket) signOrder(ctx context.Context, orderData map[string]interface{}, polymarketAccount entity.PolymarketAccount, negRisk bool, clobProtocolVer string) (map[string]interface{}, string, error) {
 	if polymarketAccount.SignatureType == sigType1271 {
-		return p.signOrderPoly1271(ctx, orderData, polymarketAccount, negRisk)
+		return p.signOrderPoly1271(ctx, orderData, polymarketAccount, negRisk, clobProtocolVer)
 	}
 	salt, err := p.generateSalt()
 	if err != nil {
@@ -1693,7 +1698,7 @@ func (p *Polymarket) signOrder(ctx context.Context, orderData map[string]interfa
 		"side": sideNum, "signatureType": polymarketAccount.SignatureType,
 		"timestamp": big.NewInt(timestamp), "metadata": zeroBytes32, "builder": builder,
 	}
-	signature, err := p.signOrderWithEIP712(ctx, orderForSigning, negRisk, polymarketAccount.PrivateKey)
+	signature, err := p.signOrderWithEIP712(ctx, orderForSigning, negRisk, clobProtocolVer, polymarketAccount.PrivateKey)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to sign order with EIP-712: %w", err)
 	}
@@ -1716,9 +1721,8 @@ func (p *Polymarket) signOrder(ctx context.Context, orderData map[string]interfa
 	}, feeRateBps, nil
 }
 
-// orderEIP712Domain 返回下单签名的 EIP-712 domain。
-// CLOB V2 要求 version="2"；写成 "1" 会签出被交易所判为 invalid signature 的订单，
-// 所以这里集中一处、由 orderEIP712DomainVersionIsV2 单测守着。
+// orderEIP712Domain 返回 legacy Protocol V1 市场的 Exchange V2 下单 domain（version="2"）。
+// CLOB /markets 返回 version=v2 的 Protocol V2 市场需用 orderEIP712DomainForClobMarket（Exchange V3, version="3"）。
 func orderEIP712Domain(negRisk bool) map[string]interface{} {
 	verifyingContract := ctfExchangeAddress
 	if negRisk {
@@ -1728,6 +1732,48 @@ func orderEIP712Domain(negRisk bool) map[string]interface{} {
 		"name": eip712DomainName, "version": eip712DomainVersion, "chainId": eip712ChainID,
 		"verifyingContract": verifyingContract,
 	}
+}
+
+// orderEIP712DomainForClobMarket 按 CLOB 市场 protocol 选择 Exchange 合约与 EIP-712 domain version。
+// clobProtocolVersion 取自 GET /markets/{conditionId} 的 "version" 字段（如 "v2"）。
+func orderEIP712DomainForClobMarket(negRisk bool, clobProtocolVersion string) map[string]interface{} {
+	if strings.EqualFold(strings.TrimSpace(clobProtocolVersion), "v2") {
+		return map[string]interface{}{
+			"name": eip712DomainName, "version": eip712ExchangeDomainV3, "chainId": eip712ChainID,
+			"verifyingContract": ctfExchangeV3Address,
+		}
+	}
+	return orderEIP712Domain(negRisk)
+}
+
+// resolveClobProtocolVersion 解析 Protocol 版本：优先 PlaceOrderReq，否则用订单簿里的 conditionId 查 CLOB /markets。
+func (p *Polymarket) resolveClobProtocolVersion(ctx context.Context, req entity.PlaceOrderReq) string {
+	if v := strings.TrimSpace(req.ClobProtocolVersion); v != "" {
+		return v
+	}
+	book, err := p.GetOrderBook(ctx, entity.GetOrderBookRequest{TokenID: req.TokenID})
+	if err != nil || book == nil {
+		return ""
+	}
+	return p.clobMarketProtocolVersion(ctx, strings.TrimSpace(book.Market))
+}
+
+func (p *Polymarket) clobMarketProtocolVersion(ctx context.Context, conditionID string) string {
+	if conditionID == "" {
+		return ""
+	}
+	api := clobBaseURL + "/markets/" + conditionID
+	resp, err := p.client.Get(ctx, api, nil, nil)
+	if err != nil || resp == nil {
+		return ""
+	}
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(resp.Body(), &meta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Version)
 }
 
 // orderEIP712DomainTypes 是 domain 的 EIP-712 字段定义，单测也用它算 domain separator。
@@ -1740,8 +1786,8 @@ func orderEIP712DomainTypes() map[string][]map[string]string {
 	}
 }
 
-func (p *Polymarket) signOrderWithEIP712(ctx context.Context, orderData map[string]interface{}, negRisk bool, privateKey string) (string, error) {
-	domain := orderEIP712Domain(negRisk)
+func (p *Polymarket) signOrderWithEIP712(ctx context.Context, orderData map[string]interface{}, negRisk bool, clobProtocolVer, privateKey string) (string, error) {
+	domain := orderEIP712DomainForClobMarket(negRisk, clobProtocolVer)
 	types := orderEIP712DomainTypes()
 	types["Order"] = []map[string]string{
 		{"name": "salt", "type": "uint256"}, {"name": "maker", "type": "address"},

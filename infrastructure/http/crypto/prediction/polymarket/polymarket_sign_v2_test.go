@@ -2,13 +2,16 @@ package polymarket
 
 import (
 	"context"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	"encoding/json"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 )
 
 func TestPolymarketExchangeDomainMatchesSourceContract(t *testing.T) {
@@ -90,7 +93,7 @@ func TestPoly1271Digest_Derivation(t *testing.T) {
 	for _, negRisk := range []bool{false, true} {
 		t.Run(map[bool]string{false: "exchange_v2", true: "neg_risk_exchange_v2"}[negRisk], func(t *testing.T) {
 			order := poly1271TestOrder()
-			digest, appDomainSep, contentsHash, err := p.poly1271Digest(order, negRisk)
+			digest, appDomainSep, contentsHash, err := p.poly1271Digest(order, negRisk, "")
 			if err != nil {
 				t.Fatalf("poly1271Digest: %v", err)
 			}
@@ -143,7 +146,7 @@ func TestPoly1271_RejectsMissingProxy(t *testing.T) {
 		SignatureType: sigType1271,
 		// ProxyAddress 留空
 	}
-	_, _, err := p.signOrderPoly1271(context.Background(), limitBuyOrderData(), account, false)
+	_, _, err := p.signOrderPoly1271(context.Background(), limitBuyOrderData(), account, false, "")
 	if err == nil {
 		t.Fatal("expected error for missing ProxyAddress, got nil")
 	}
@@ -228,6 +231,168 @@ func TestBuildPoly1271ClobAuthSignature_PacksTrailer(t *testing.T) {
 	typeEnd := typeStart + len(clobAuthTypeString)
 	if string(raw[typeStart:typeEnd]) != clobAuthTypeString {
 		t.Errorf("contents type string mismatch in trailer")
+	}
+}
+
+// TestPoly1271_ContentsHashMatchesABI eth_abi 方式编码 contentsHash，与手写 encodeValue 路径字节级一致。
+func TestPoly1271_ContentsHashMatchesABI(t *testing.T) {
+	p := newTestPolymarket()
+	order := poly1271TestOrder()
+	_, _, contentsHash, err := p.poly1271Digest(order, true, "")
+	if err != nil {
+		t.Fatalf("poly1271Digest: %v", err)
+	}
+	want := poly1271ContentsHashABI(t, order)
+	if !bytesEqual(contentsHash, want) {
+		t.Fatalf("contentsHash mismatch\n  got:  %x\n  want: %x", contentsHash, want)
+	}
+}
+
+func poly1271ContentsHashABI(t *testing.T, order map[string]interface{}) []byte {
+	t.Helper()
+	var orderTypeHash [32]byte
+	copy(orderTypeHash[:], crypto.Keccak256([]byte(orderTypeStringV2)))
+	salt, _ := order["salt"].(*big.Int)
+	maker := common.HexToAddress(order["maker"].(string))
+	signer := common.HexToAddress(order["signer"].(string))
+	tokenID := order["tokenId"].(*big.Int)
+	makerAmount := order["makerAmount"].(*big.Int)
+	takerAmount := order["takerAmount"].(*big.Int)
+	side := uint8(order["side"].(int))
+	sigType := uint8(order["signatureType"].(int))
+	timestamp := order["timestamp"].(*big.Int)
+	meta := common.HexToHash(order["metadata"].(string))
+	builder := common.HexToHash(order["builder"].(string))
+
+	uint8Ty, _ := abi.NewType("uint8", "", nil)
+	bytes32Ty, _ := abi.NewType("bytes32", "", nil)
+	u256Ty, _ := abi.NewType("uint256", "", nil)
+	addrTy, _ := abi.NewType("address", "", nil)
+	args := abi.Arguments{
+		{Type: bytes32Ty}, {Type: u256Ty}, {Type: addrTy}, {Type: addrTy},
+		{Type: u256Ty}, {Type: u256Ty}, {Type: u256Ty},
+		{Type: uint8Ty}, {Type: uint8Ty}, {Type: u256Ty},
+		{Type: bytes32Ty}, {Type: bytes32Ty},
+	}
+	packed, err := args.Pack(
+		orderTypeHash, salt, maker, signer, tokenID, makerAmount, takerAmount,
+		side, sigType, timestamp, meta, builder,
+	)
+	if err != nil {
+		t.Fatalf("abi.Pack: %v", err)
+	}
+	return crypto.Keccak256(packed)
+}
+
+// TestPoly1271_EcrecoverFromEnv 在 116 上：POLY_PRIVATE_KEY=... POLY_PROXY=... go test -run EcrecoverFromEnv
+func TestPoly1271_EcrecoverFromEnv(t *testing.T) {
+	pk := strings.TrimSpace(os.Getenv("POLY_PRIVATE_KEY"))
+	proxy := strings.TrimSpace(os.Getenv("POLY_PROXY"))
+	if pk == "" || proxy == "" {
+		t.Skip("set POLY_PRIVATE_KEY and POLY_PROXY to run")
+	}
+	key, err := crypto.HexToECDSA(strings.TrimPrefix(pk, "0x"))
+	if err != nil {
+		t.Fatalf("pk: %v", err)
+	}
+	eoa := crypto.PubkeyToAddress(key.PublicKey)
+	p := newTestPolymarket()
+	account := entity.PolymarketAccount{
+		SignatureType: sigType1271,
+		ProxyAddress:  proxy,
+		EOAAddress:    eoa.Hex(),
+		PrivateKey:    pk,
+	}
+	signed, _, err := p.signOrderPoly1271(context.Background(), limitBuyOrderData(), account, true, "v2")
+	if err != nil {
+		t.Fatalf("signOrderPoly1271: %v", err)
+	}
+	raw := common.FromHex(signed["signature"].(string))
+	if len(raw) < 65 {
+		t.Fatalf("sig len %d", len(raw))
+	}
+	order := poly1271TestOrderFromSigned(t, signed)
+	digest, _, _, err := p.poly1271Digest(order, true, "v2")
+	if err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	inner := append([]byte(nil), raw[:65]...)
+	if inner[64] >= 27 {
+		inner[64] -= 27
+	}
+	pub, err := crypto.SigToPub(digest, inner)
+	if err != nil {
+		t.Fatalf("ecrecover: %v", err)
+	}
+	got := crypto.PubkeyToAddress(*pub)
+	if !strings.EqualFold(got.Hex(), eoa.Hex()) {
+		t.Fatalf("recovered %s want eoa %s", got.Hex(), eoa.Hex())
+	}
+
+	// 若 CLOB 用标准 V2 Order EIP-712（非 POLY_1271 包装 digest）验内层 ECDSA，ecrecover 也会对不上包装 digest。
+	stdHash, err := p.hashEIP712(orderEIP712DomainForClobMarket(true, "v2"), orderEIP712DomainTypesWithOrder(), "Order", order)
+	if err != nil {
+		t.Fatalf("hashEIP712: %v", err)
+	}
+	pub2, err := crypto.SigToPub(stdHash.Bytes(), inner)
+	if err == nil {
+		got2 := crypto.PubkeyToAddress(*pub2)
+		t.Logf("ecrecover_standard_EIP712_order=%s (match_eoa=%v)", got2.Hex(), strings.EqualFold(got2.Hex(), eoa.Hex()))
+	}
+}
+
+func orderEIP712DomainTypesWithOrder() map[string][]map[string]string {
+	types := orderEIP712DomainTypes()
+	types["Order"] = []map[string]string{
+		{"name": "salt", "type": "uint256"}, {"name": "maker", "type": "address"},
+		{"name": "signer", "type": "address"},
+		{"name": "tokenId", "type": "uint256"}, {"name": "makerAmount", "type": "uint256"},
+		{"name": "takerAmount", "type": "uint256"}, {"name": "side", "type": "uint8"},
+		{"name": "signatureType", "type": "uint8"}, {"name": "timestamp", "type": "uint256"},
+		{"name": "metadata", "type": "bytes32"}, {"name": "builder", "type": "bytes32"},
+	}
+	return types
+}
+
+func poly1271TestOrderFromSigned(t *testing.T, signed map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	tokenID, ok := new(big.Int).SetString(signed["tokenId"].(string), 10)
+	if !ok {
+		t.Fatalf("tokenId")
+	}
+	ts, ok := new(big.Int).SetString(signed["timestamp"].(string), 10)
+	if !ok {
+		t.Fatalf("timestamp")
+	}
+	makerAmt, ok := new(big.Int).SetString(signed["makerAmount"].(string), 10)
+	if !ok {
+		t.Fatalf("makerAmount")
+	}
+	takerAmt, ok := new(big.Int).SetString(signed["takerAmount"].(string), 10)
+	if !ok {
+		t.Fatalf("takerAmount")
+	}
+	side := 0
+	if strings.ToUpper(signed["side"].(string)) == "SELL" {
+		side = 1
+	}
+	var salt *big.Int
+	switch v := signed["salt"].(type) {
+	case int64:
+		salt = big.NewInt(v)
+	case float64:
+		salt = big.NewInt(int64(v))
+	case json.Number:
+		i, _ := v.Int64()
+		salt = big.NewInt(i)
+	default:
+		t.Fatalf("salt type %T", signed["salt"])
+	}
+	return map[string]interface{}{
+		"salt": salt, "maker": signed["maker"], "signer": signed["signer"],
+		"tokenId": tokenID, "makerAmount": makerAmt, "takerAmount": takerAmt,
+		"side": side, "signatureType": sigType1271, "timestamp": ts,
+		"metadata": signed["metadata"], "builder": signed["builder"],
 	}
 }
 

@@ -65,6 +65,7 @@ func (p *Polymarket) signOrderPoly1271(
 	orderData map[string]interface{},
 	account entity.PolymarketAccount,
 	negRisk bool,
+	clobProtocolVer string,
 ) (map[string]interface{}, string, error) {
 	funder := strings.TrimSpace(account.ProxyAddress)
 	if funder == "" {
@@ -87,6 +88,7 @@ func (p *Polymarket) signOrderPoly1271(
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to generate salt: %w", err)
 	}
+	saltInt64, wireSalt := poly1271WireSalt(salt)
 	timestamp := time.Now().UnixMilli()
 	builder := zeroBytes32
 	if v, ok := orderData["builder"].(string); ok && strings.TrimSpace(v) != "" {
@@ -100,8 +102,9 @@ func (p *Polymarket) signOrderPoly1271(
 	}
 
 	// 4) 用于签名的 Order 结构（11 字段，与 V2 EIP-712 Order struct 对齐）
+	// salt 必须与 POST /order JSON 中的 salt（int64）完全一致，否则 CLOB 验签 hash 对不上。
 	orderForSigning := map[string]interface{}{
-		"salt":          salt,
+		"salt":          wireSalt,
 		"maker":         makerLower,
 		"signer":        signerLower,
 		"tokenId":       tokenID,
@@ -115,21 +118,12 @@ func (p *Polymarket) signOrderPoly1271(
 	}
 
 	// 5) Solady TypedDataSign + EIP-1271 包装签名
-	signature, err := p.buildPoly1271Signature(ctx, orderForSigning, negRisk, account.PrivateKey)
+	signature, err := p.buildPoly1271Signature(ctx, orderForSigning, negRisk, clobProtocolVer, account.PrivateKey)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to build POLY_1271 signature: %w", err)
 	}
 
-	// 6) 输出 wire body：和老 signOrder 返回完全相同的形状
-	saltAbs := new(big.Int).Abs(salt)
-	maxInt64 := big.NewInt(9223372036854775807)
-	if saltAbs.Cmp(maxInt64) > 0 {
-		saltAbs.Mod(saltAbs, maxInt64)
-	}
-	saltInt64 := saltAbs.Int64()
-	if saltInt64 == 0 {
-		saltInt64 = 1
-	}
+	// 6) POST /order 单对象报文（v2）；side 用 BUY/SELL 字符串，与 py-clob SignedOrderV2 一致。
 	return map[string]interface{}{
 		"salt":          saltInt64,
 		"maker":         makerLower,
@@ -147,16 +141,31 @@ func (p *Polymarket) signOrderPoly1271(
 	}, feeRateBps, nil
 }
 
+// poly1271WireSalt 把 generateSalt 结果规范为 POST /order 里的 int64 salt，并返回用于 EIP-712 的同一 uint256。
+func poly1271WireSalt(salt *big.Int) (int64, *big.Int) {
+	saltAbs := new(big.Int).Abs(salt)
+	maxInt64 := big.NewInt(9223372036854775807)
+	if saltAbs.Cmp(maxInt64) > 0 {
+		saltAbs.Mod(saltAbs, maxInt64)
+	}
+	saltInt64 := saltAbs.Int64()
+	if saltInt64 == 0 {
+		saltInt64 = 1
+	}
+	return saltInt64, big.NewInt(saltInt64)
+}
+
 // buildPoly1271Signature 构造 Solady TypedDataSign + EIP-1271 包装签名。
 // 算法与 py-clob-client-v2 ExchangeOrderBuilderV2._build_poly_1271_order_signature 严格对齐。
 func (p *Polymarket) buildPoly1271Signature(
 	ctx context.Context,
 	order map[string]interface{},
 	negRisk bool,
+	clobProtocolVer string,
 	privateKey string,
 ) (string, error) {
 	// (1)-(4) 纯计算：推导待签 digest 及包装所需的 appDomainSep / contentsHash。
-	digest, appDomainSep, contentsHash, err := p.poly1271Digest(order, negRisk)
+	digest, appDomainSep, contentsHash, err := p.poly1271Digest(order, negRisk, clobProtocolVer)
 	if err != nil {
 		return "", err
 	}
@@ -193,11 +202,11 @@ func (p *Polymarket) buildPoly1271Signature(
 // poly1271Digest 推导 POLY_1271 内层 ECDSA 待签的 32 字节 digest，并一并返回签名包装所需的
 // appDomainSep / contentsHash。纯计算，便于单测验证 digest。
 // 算法与 py-clob-client-v2 ExchangeOrderBuilderV2._build_poly_1271_order_signature 严格对齐。
-func (p *Polymarket) poly1271Digest(order map[string]interface{}, negRisk bool) (digest, appDomainSep, contentsHash []byte, err error) {
-	// domain 各字段统一取自 orderEIP712Domain，与 signOrderWithEIP712 共用同一份定义，
+func (p *Polymarket) poly1271Digest(order map[string]interface{}, negRisk bool, clobProtocolVer string) (digest, appDomainSep, contentsHash []byte, err error) {
+	// domain 各字段统一取自 orderEIP712DomainForClobMarket，与 signOrderWithEIP712 共用同一份定义，
 	// 避免两处各写一份导致 version/合约地址不一致（历史上就是因为 version 写成 1 导致下单被拒）。
 	// domainTypeStringV2 的字段顺序必须与 orderEIP712DomainTypes 一致。
-	domain := orderEIP712Domain(negRisk)
+	domain := orderEIP712DomainForClobMarket(negRisk, clobProtocolVer)
 	domainName, _ := domain["name"].(string)
 	domainVersion, _ := domain["version"].(string)
 	domainChainID, _ := domain["chainId"].(int)

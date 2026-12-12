@@ -52,6 +52,8 @@ func TestPolyPublicAndAccountHTTPContracts(t *testing.T) {
 			_, _ = io.WriteString(w, `{"base_fee":0}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/book":
 			_, _ = io.WriteString(w, `{"market":"condition","asset_id":"token","bids":[{"price":"0.4","size":"2"}],"asks":[{"price":"0.5","size":"3"}],"tick_size":"0.01"}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/markets/"):
+			_, _ = io.WriteString(w, `{"condition_id":"condition","version":"v1","neg_risk":false}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/books":
 			var payload []map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload) != 2 {
@@ -114,7 +116,10 @@ func TestPolyPublicAndAccountHTTPContracts(t *testing.T) {
 		PrivateKey: hex.EncodeToString(crypto.FromECDSA(key)),
 	}
 
-	placed, err := p.PlaceOrder(ctx, entity.PlaceOrderReq{TokenID: testTokenID, LimitPrice: "0.5", LimitSize: "2", Side: "BUY", OrderType: "GTC"}, account)
+	placed, err := p.PlaceOrder(ctx, entity.PlaceOrderReq{
+		TokenID: testTokenID, LimitPrice: "0.5", LimitSize: "2", Side: "BUY", OrderType: "GTC",
+		ClobProtocolVersion: "v1",
+	}, account)
 	if err != nil || placed.OrderID != "order-1" {
 		t.Fatalf("PlaceOrder: %#v err=%v", placed, err)
 	}

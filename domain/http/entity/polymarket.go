@@ -278,7 +278,9 @@ type PlaceOrderReq struct {
 	OrderType    prediction.PolymarketOrderType `json:"order_type"`    // 订单类型: GTC/GTD/FOK/FAK
 	PostOnly     bool                           `json:"post_only"`     // 是否只挂单不立即成交
 	NegRisk      bool                           `json:"neg_risk"`      // 是否为 Neg Risk 市场
-	IsMarket     bool                           `json:"is_market"`     // 是否为市价单
+	// ClobProtocolVersion CLOB GET /markets/{conditionId} 的 version（如 "v2"=Protocol V2，签名走 Exchange V3）。空则下单前自动解析。
+	ClobProtocolVersion string `json:"clob_protocol_version,omitempty"`
+	IsMarket            bool   `json:"is_market"` // 是否为市价单
 	// FeeAmount/FeeRateBps 仅兼容旧调用方，V2 起不再进入订单签名
 	FeeAmount  string `json:"fee_amount,omitempty"`
 	FeeRateBps string `json:"fee_rate_bps,omitempty"`
