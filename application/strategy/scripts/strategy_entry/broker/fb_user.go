@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
@@ -171,6 +172,66 @@ func (e fbUserEnvelope) reason() string {
 		return msg
 	}
 	return fmt.Sprintf("code %d", e.Code)
+}
+
+// FBUserSelectionsSaleOpen 批量报价：策略里每个 FB 选项都 ss==1 且赔率有效才算开盘。
+func FBUserSelectionsSaleOpen(ctx context.Context, apiBase, token string, selections []httpentity.FBSelection) (bool, error) {
+	if len(selections) == 0 {
+		return true, nil
+	}
+	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	token = strings.TrimSpace(token)
+	if !fbUserBaseOK(apiBase) || token == "" {
+		return false, fmt.Errorf("fb user session is empty")
+	}
+	list := make([]map[string]any, 0, len(selections))
+	for _, s := range selections {
+		list = append(list, map[string]any{
+			"matchId": s.MatchID, "marketId": s.MarketID, "type": s.Type, "oddsType": 1,
+		})
+	}
+	body := map[string]any{
+		"betMatchMarketList": list,
+		"languageType":       "CMN",
+		"isSelectSeries":     false,
+	}
+	quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
+	if err != nil {
+		return false, err
+	}
+	if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
+		return false, fmt.Errorf("fb quote rejected: %s", quote.reason())
+	}
+	return quote.allSelectionsSaleOpen(len(selections)), nil
+}
+
+func (e fbUserEnvelope) allSelectionsSaleOpen(n int) bool {
+	var data struct {
+		BMS []struct {
+			SS *int `json:"ss"`
+			OP *struct {
+				OD float64 `json:"od"`
+			} `json:"op"`
+		} `json:"bms"`
+	}
+	if json.Unmarshal(e.Data, &data) != nil || len(data.BMS) < n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		row := data.BMS[i]
+		ss := 0
+		if row.SS != nil {
+			ss = *row.SS
+		}
+		od := 0.0
+		if row.OP != nil {
+			od = row.OP.OD
+		}
+		if ss != 1 || !(od > 1) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e fbUserEnvelope) firstOdds() (odds float64, saleStatus int) {

@@ -6,8 +6,25 @@ import (
 	"strings"
 	"testing"
 
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
+
+func TestFBUserSelectionsSaleOpen(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.1}},{"ss":0,"op":{"od":3}}]}}`))
+	}))
+	defer srv.Close()
+	sels := []httpentity.FBSelection{{MatchID: 1, MarketID: 2, Type: 1}, {MatchID: 1, MarketID: 2, Type: 2}}
+	open, err := FBUserSelectionsSaleOpen(t.Context(), srv.URL, "tok", sels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if open {
+		t.Fatal("expected closed when any selection ss!=1")
+	}
+}
 
 func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	var posts []string

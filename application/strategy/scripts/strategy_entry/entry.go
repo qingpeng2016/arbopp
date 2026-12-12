@@ -81,6 +81,8 @@ type Entry struct {
 	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
+	// fbSaleGate reconcile 每 20s 判定 FB 封盘，控制是否启动 Poly/FB 监控。
+	fbSaleGate *fbSaleGate
 }
 
 type running struct {
@@ -676,6 +678,14 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		// 如果比赛全局watches（也就是比赛没结束），且签名OK，就不管继续它跑。
 		// 否则就delete(e.watches, k)
 		if ok && signature(g) == rw.sig && rw.httpFeed == httpFeed {
+			if e.fbGroupMarketClosed(ctx, g) {
+				e.noteFBSaleGate(ctx, k, true)
+				rw.cancel()
+				delete(e.watches, k)
+				removed++
+			} else {
+				e.noteFBSaleGate(ctx, k, false)
+			}
 			continue
 		}
 		// 关闭ws
@@ -691,6 +701,11 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		if _, ok := e.watches[k]; ok {
 			continue
 		}
+		if e.fbGroupMarketClosed(ctx, g) {
+			e.noteFBSaleGate(ctx, k, true)
+			continue
+		}
+		e.noteFBSaleGate(ctx, k, false)
 		// 新增不在全局watches中的比赛，进行开启监控
 		wctx, cancel := context.WithCancel(ctx)
 		rw := &running{cancel: cancel, done: make(chan struct{}), sig: signature(g), mapKey: k, httpFeed: httpFeed}
@@ -1037,6 +1052,9 @@ func (e *Entry) runWatch(ctx context.Context, rw *running, g group) {
 	}
 	e.mu.Unlock()
 	if e.fbWatchEnded(ctx, w) {
+		return
+	}
+	if e.fbGroupMarketClosed(ctx, g) {
 		return
 	}
 
