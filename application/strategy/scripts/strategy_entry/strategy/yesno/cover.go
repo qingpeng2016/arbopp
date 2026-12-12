@@ -10,7 +10,6 @@ import (
 // Limits 门槛（与 strategy_entry.Params 同源）。
 type Limits struct {
 	MaxCost              float64
-	MinOrderQty          float64 // config min_order_qty（净兑付份额）
 	MaxOrderQty          float64 // config max_order_qty
 	FillShareMismatchPct float64 // 下单结果：成交份额 (max-min)/max 上限
 	AmountLimits         AmountLimits
@@ -89,7 +88,7 @@ func Cover(yesAsks, noAsks []book.Level, yesFee, noFee, minQty, maxQty, maxCost 
 }
 
 // TopHit 卖一套利：跨所两两组合时各买一边的 YES/NO 卖一（份额走 CheckOrderSize）。
-func TopHit(yesPx, yesSz, noPx, noSz, yesFee, noFee, minOrderQty, maxOrderQty, maxCost float64) (qty, per float64, ok bool) {
+func TopHit(yesPx, yesSz, noPx, noSz, yesFee, noFee, maxOrderQty, maxCost float64) (qty, per float64, ok bool) {
 	if !book.ValidPrice(yesPx) || !book.ValidPrice(noPx) {
 		return 0, 0, false
 	}
@@ -99,7 +98,7 @@ func TopHit(yesPx, yesSz, noPx, noSz, yesFee, noFee, minOrderQty, maxOrderQty, m
 	}
 	chk := CheckOrderSize(OrderSizeCheckInput{
 		BestAsks: []float64{yesPx, noPx}, AskSizes: []float64{yesSz, noSz},
-		MinOrderQty: minOrderQty, MaxOrderQty: maxOrderQty,
+		MaxOrderQty: maxOrderQty,
 	})
 	return chk.Qty, per, chk.OK
 }

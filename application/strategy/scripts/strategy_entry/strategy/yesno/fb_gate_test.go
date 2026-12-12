@@ -23,7 +23,7 @@ func TestCheckOrderSizeRejectsUserStake2Scenario(t *testing.T) {
 		BestAsks:  []float64{0.27548209, 0.78},
 		AskSizes:  []float64{100, 7.26},
 		PriceOnly: []bool{true, false},
-		MinOrderQty: 1, MaxOrderQty: 20,
+		MaxOrderQty: 20,
 		LegMinQty: []float64{minPayout, 0},
 		AmountLimits: AmountLimits{FBMinStake: 10},
 	})
@@ -42,7 +42,7 @@ func TestCheckOrderSizePassesWhenMaxOrderQtyAllowsFBMin(t *testing.T) {
 		BestAsks:  []float64{0.27548209, 0.78},
 		AskSizes:  []float64{200, 200},
 		PriceOnly: []bool{true, false},
-		MinOrderQty: 40, MaxOrderQty: 200,
+		MaxOrderQty: 200,
 		LegMinQty: []float64{minPayout, 0},
 		AmountLimits: AmountLimits{FBMinStake: 10},
 	})

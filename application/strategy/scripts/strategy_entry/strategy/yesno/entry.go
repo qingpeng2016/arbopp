@@ -223,16 +223,13 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.StrategyParams == nil {
 		return Limits{}
 	}
-	maxCost, minOrderQty, maxOrderQty := r.w.Ops.StrategyParams()
-	lim := Limits{MaxCost: maxCost, MinOrderQty: minOrderQty, MaxOrderQty: maxOrderQty}
+	maxCost, maxOrderQty := r.w.Ops.StrategyParams()
+	lim := Limits{MaxCost: maxCost, MaxOrderQty: maxOrderQty}
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
-	if r.w.Ops.OrderAmountLimits != nil {
-		a, b, c, d := r.w.Ops.OrderAmountLimits()
-		lim.AmountLimits = AmountLimits{
-			FBMinStake: a, FBMaxStake: b, PolyMinBuyUSDC: c, PolyMaxBuyUSDC: d,
-		}
+	if r.w.Ops.FBMinStake != nil {
+		lim.AmountLimits = AmountLimits{FBMinStake: r.w.Ops.FBMinStake()}
 	}
 	return lim
 }

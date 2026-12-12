@@ -111,8 +111,8 @@ func main() {
 	wgWatch := &watchgroup.Watch{
 		Ctx: mkCtx(ctx), MapKey: mk, Outcomes: picked.outcomes(), Books: store,
 		Ops: watchgroup.Ops{
-			StrategyParams: func() (float64, float64, float64) {
-				return params.MaxCost, params.MinOrderQty, params.MaxOrderQty
+			StrategyParams: func() (float64, float64) {
+				return params.MaxCost, params.MaxOrderQty
 			},
 			TradeFee: func(platform, category, sub string) float64 {
 				return params.Fee(platform, category, sub)
@@ -159,11 +159,8 @@ func main() {
 
 	sizeIn := yesno.OrderSizeCheckInput{
 		Platforms: platforms, BestAsks: asks, AskSizes: sizes,
-		MinOrderQty: params.MinOrderQty, MaxOrderQty: params.MaxOrderQty,
-		AmountLimits: yesno.AmountLimits{
-			FBMinStake: params.FBMinStake, FBMaxStake: params.FBMaxStake,
-			PolyMinBuyUSDC: params.PolyMinBuyUSDC, PolyMaxBuyUSDC: params.PolyMaxBuyUSDC,
-		},
+		MaxOrderQty: params.MaxOrderQty,
+		AmountLimits: yesno.AmountLimits{FBMinStake: params.FBMinStake},
 	}
 	if len(sides) == 2 {
 		sizeIn.LegMinQty = []float64{
@@ -180,12 +177,12 @@ func main() {
 	if !chk.OK {
 		os.Exit(1)
 	}
-	if params.MinOrderQty <= 0 || params.MaxOrderQty <= 0 {
-		fmt.Fprintln(os.Stderr, "min_order_qty/max_order_qty 未配置，拒绝发单")
+	if params.MaxOrderQty <= 0 {
+		fmt.Fprintln(os.Stderr, "max_order_qty 未配置，拒绝发单")
 		os.Exit(1)
 	}
 
-	fmt.Printf("\ndry_run=%v live=%v net_qty=%.6f min_order_qty=%.4f max_order_qty=%.4f\n", !*live, *live, chk.Qty, params.MinOrderQty, params.MaxOrderQty)
+	fmt.Printf("\ndry_run=%v live=%v net_qty=%.6f max_order_qty=%.4f fb_min_stake=%.4f\n", !*live, *live, chk.Qty, params.MaxOrderQty, params.FBMinStake)
 	if !*live {
 		fmt.Println("未发单（加 -live 才会调用 broker.SendOnOutcome）")
 		return

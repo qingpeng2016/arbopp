@@ -9,27 +9,24 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 )
 
-// AmountLimits 各平台下单金额上下限（与 min/max_order_qty 共同约束净兑付份额 qty）。
+// AmountLimits 平台金额规则（Poly 最小名义为代码常量；仅 FB 最小本金可配置）。
 type AmountLimits struct {
-	FBMinStake     float64
-	FBMaxStake     float64 // ≤0 表示不限制
-	PolyMinBuyUSDC float64
-	PolyMaxBuyUSDC float64 // ≤0 表示不限制
+	FBMinStake float64
 }
 
 func (a AmountLimits) fbMinStake() float64 {
 	if a.FBMinStake > 0 {
 		return a.FBMinStake
 	}
-	return 10
+	return defaultFBMinStake
 }
 
 func (a AmountLimits) polyMinBuyUSDC() float64 {
-	if a.PolyMinBuyUSDC > 0 {
-		return a.PolyMinBuyUSDC
-	}
 	return polyMinBuyNotionalUSDC
 }
+
+// defaultFBMinStake 配置缺失时的 FB 最小本金兜底（与库内 fb_min_stake 应保持一致）。
+const defaultFBMinStake = 10
 
 // LegNetQtyBounds 单腿在限价 limitPx 下，为满足金额规则所需的净兑付份额区间 [min, max]。
 // buyYes 与 OrderShares / 发单口径一致；max 可能为 +Inf。
@@ -49,15 +46,9 @@ func LegNetQtyBounds(platform string, buyYes bool, limitPx float64, amt AmountLi
 			return 0, maxNet
 		}
 		minNet = FBMinNetQtyForStake(amt.fbMinStake(), odds)
-		if amt.FBMaxStake > 0 {
-			maxNet = FBMaxNetQtyForStake(amt.FBMaxStake, odds)
-		}
 	case appcommon.PlatformPolymarket:
 		if buyYes {
 			minNet = PolyMinNetQtyForBuyUSDC(amt.polyMinBuyUSDC(), limitPx)
-		}
-		if buyYes && amt.PolyMaxBuyUSDC > 0 {
-			maxNet = PolyMaxNetQtyForBuyUSDC(amt.PolyMaxBuyUSDC, limitPx)
 		}
 	default:
 	}
@@ -128,17 +119,15 @@ func PolyMaxNetQtyForBuyUSDC(maxUSDC, limitPx float64) float64 {
 	return lo
 }
 
-// ResolveNetQtyBand 在份额配置、盘口深度、各腿金额规则下求可下单 qty 区间。
+// ResolveNetQtyBand 在 max_order_qty、盘口深度、各腿平台金额规则下求可下单 qty 区间。
+// 下限仅来自各腿平台规则（无配置 min_order_qty）；上限为 max_order_qty 与深度。
 func ResolveNetQtyBand(in OrderSizeCheckInput) (qtyLow, qtyHigh float64, ok bool, failReason string) {
 	n := len(in.BestAsks)
-	if n == 0 || len(in.AskSizes) != n || !(in.MinOrderQty > 0) || !(in.MaxOrderQty > 0) {
+	if n == 0 || len(in.AskSizes) != n || !(in.MaxOrderQty > 0) {
 		return 0, 0, false, "invalid_legs"
 	}
-	if in.MaxOrderQty+1e-12 < in.MinOrderQty {
-		return 0, 0, false, "max_order_qty_lt_min_order_qty"
-	}
 	amt := in.AmountLimits
-	qtyLow = in.MinOrderQty
+	qtyLow = 0
 	qtyHigh = in.MaxOrderQty
 
 	minQtyAtAsk := math.Inf(1)

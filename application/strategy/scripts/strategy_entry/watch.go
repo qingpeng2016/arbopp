@@ -141,19 +141,18 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		w.negRisk[i] = broker.ReadNegRisk(oc.Config)
 	}
 	w.Ops = watchgroup.Ops{
-		StrategyParams: func() (float64, float64, float64) {
+		StrategyParams: func() (float64, float64) {
 			if w.entry == nil {
-				return 0, 0, 0
+				return 0, 0
 			}
 			p := w.entry.Params()
-			return p.MaxCost, p.MinOrderQty, p.MaxOrderQty
+			return p.MaxCost, p.MaxOrderQty
 		},
-		OrderAmountLimits: func() (float64, float64, float64, float64) {
+		FBMinStake: func() float64 {
 			if w.entry == nil {
-				return 0, 0, 0, 0
+				return 0
 			}
-			p := w.entry.Params()
-			return p.FBMinStake, p.FBMaxStake, p.PolyMinBuyUSDC, p.PolyMaxBuyUSDC
+			return w.entry.Params().FBMinStake
 		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {

@@ -23,14 +23,14 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 	tests := []struct {
 		name      string
 		reason    string
-		minOrderQty float64
-		canTrade  bool
-		lock      bool
+		maxOrderQty float64
+		canTrade    bool
+		lock        bool
 	}{
-		{name: "fires both legs", minOrderQty: 3, canTrade: true, lock: true},
-		{name: "lock busy", reason: "map_key_lock_unavailable", minOrderQty: 3, canTrade: true},
-		{name: "account unavailable", reason: "account_unavailable", minOrderQty: 3, lock: true},
-		{name: "size check failed", reason: "size_check_failed", minOrderQty: 1000, canTrade: true, lock: true},
+		{name: "fires both legs", maxOrderQty: 80, canTrade: true, lock: true},
+		{name: "lock busy", reason: "map_key_lock_unavailable", maxOrderQty: 80, canTrade: true},
+		{name: "account unavailable", reason: "account_unavailable", maxOrderQty: 80, lock: true},
+		{name: "size check failed", reason: "size_check_failed", maxOrderQty: 0.01, canTrade: true, lock: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -59,7 +59,7 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 							MapKey: &fixture, OutcomeName: &sxName, Competition: &comp, Slug: &slug},
 					},
 					Ops: watchgroup.Ops{
-						StrategyParams:       func() (float64, float64, float64) { return .94, tt.minOrderQty, tt.minOrderQty },
+						StrategyParams:       func() (float64, float64) { return .94, tt.maxOrderQty },
 						CanTrade:             func(string) bool { return tt.canTrade },
 						TryAcquireMapKeyFire: func(string) bool { return tt.lock },
 						OppRepo:              func() repository.ArbBinaryOpportunityRepo { return opps },
@@ -91,13 +91,12 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 					Node       string  `json:"node"`
 					Ordered    bool    `json:"ordered"`
 					SkipReason string  `json:"skip_order_reason"`
-					MinOrderQty float64 `json:"min_order_qty"`
 				}
 				if err := json.Unmarshal([]byte(*row.ExtData), &data); err != nil {
 					t.Fatal(err)
 				}
 				fired := tt.reason == ""
-				if data.Node != "ALL" || data.Ordered != fired || data.SkipReason != tt.reason || data.MinOrderQty != tt.minOrderQty {
+				if data.Node != "ALL" || data.Ordered != fired || data.SkipReason != tt.reason {
 					t.Fatalf("unexpected ext_data: %s", *row.ExtData)
 				}
 				if fired {

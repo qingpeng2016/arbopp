@@ -170,7 +170,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				}}
 				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
 				params := defaultParams()
-				params.MaxCost, params.MinOrderQty, params.MaxOrderQty = .9, 1, 20
+				params.MaxCost, params.MaxOrderQty = .9, 20
 				params.FBMinStake = 1
 				params.SimOrdersEnabled = true
 				if tc.triple {

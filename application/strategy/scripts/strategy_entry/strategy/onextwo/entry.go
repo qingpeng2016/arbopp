@@ -77,16 +77,13 @@ func (r *Runner) limits() Limits {
 		lim.YesTripleMax, lim.NoTripleMax = r.w.Ops.OneX2Limits()
 	}
 	if r.w.Ops.StrategyParams != nil {
-		_, lim.MinOrderQty, lim.MaxOrderQty = r.w.Ops.StrategyParams()
+		_, lim.MaxOrderQty = r.w.Ops.StrategyParams()
 	}
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
-	if r.w.Ops.OrderAmountLimits != nil {
-		a, b, c, d := r.w.Ops.OrderAmountLimits()
-		lim.AmountLimits = yesno.AmountLimits{
-			FBMinStake: a, FBMaxStake: b, PolyMinBuyUSDC: c, PolyMaxBuyUSDC: d,
-		}
+	if r.w.Ops.FBMinStake != nil {
+		lim.AmountLimits = yesno.AmountLimits{FBMinStake: r.w.Ops.FBMinStake()}
 	}
 	return lim
 }

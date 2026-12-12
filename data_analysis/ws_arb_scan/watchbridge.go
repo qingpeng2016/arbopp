@@ -61,8 +61,8 @@ func buildScanWatch(mapKey string, outcomes []outcomeRec, params strategyentry.P
 		}
 	}
 	w.Ops = watchgroup.Ops{
-		StrategyParams: func() (float64, float64, float64) {
-			return params.MaxCost, params.MinOrderQty, params.MaxOrderQty
+		StrategyParams: func() (float64, float64) {
+			return params.MaxCost, params.MaxOrderQty
 		},
 		OneX2Limits: func() (float64, float64) {
 			return params.OneX2YesMax, params.OneX2NoMax

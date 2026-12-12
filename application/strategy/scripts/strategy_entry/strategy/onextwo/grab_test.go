@@ -37,7 +37,7 @@ func TestGrabTripleSxbetPersistsWhenMapKeyLocked(t *testing.T) {
 				{ID: 3, MarketRowID: 2, Platform: poly, OutcomeType: "moneyline", YesTokenID: "b"},
 			},
 			Ops: watchgroup.Ops{
-				StrategyParams:       func() (float64, float64, float64) { return .94, 4, 4 },
+				StrategyParams:       func() (float64, float64) { return .94, 80 },
 				OneX2Limits:          func() (float64, float64) { return .94, 1.9 },
 				CanTrade:             func(string) bool { return true },
 				TryAcquireMapKeyFire: func(string) bool { return false },

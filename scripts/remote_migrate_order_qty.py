@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Apply migration_min_max_order_qty on remote host (reads DB creds from conf)."""
+"""Apply two-key order config on remote host (reads DB creds from conf)."""
 import re
 import subprocess
 import sys
 
 CONF = sys.argv[1] if len(sys.argv) > 1 else "/www/wwwroot/arbopp/conf/test.conf.yaml"
-MIN_QTY = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
-MAX_QTY = float(sys.argv[3]) if len(sys.argv) > 3 else MIN_QTY
-FB_MIN_STAKE = float(sys.argv[4]) if len(sys.argv) > 4 else 10.0
+MAX_QTY = float(sys.argv[2]) if len(sys.argv) > 2 else 200.0
+FB_MIN_STAKE = float(sys.argv[3]) if len(sys.argv) > 3 else 10.0
 
 text = open(CONF).read()
 
@@ -22,39 +21,27 @@ if not all([user, pw, host, db]):
     sys.exit("db config incomplete")
 
 sql = f"""
-INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
-VALUES
-  ('min_order_qty', {MIN_QTY:.8f}, 'DECIMAL', '最小下单份额（净兑付，两腿对齐）', 1),
-  ('max_order_qty', {MAX_QTY:.8f}, 'DECIMAL', '最大下单份额（卖一不足时截断）', 1)
-ON DUPLICATE KEY UPDATE
-  config_value = VALUES(config_value),
-  description = VALUES(description),
-  status = VALUES(status),
-  updated_at = NOW();
-
-DELETE FROM config_strategy_threshold WHERE config_key IN ('min_amount', 'max_amount');
-
-INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
-VALUES ('fb_min_stake', {FB_MIN_STAKE:.8f}, 'DECIMAL', 'FB 最小投注本金', 1)
-ON DUPLICATE KEY UPDATE
-  config_value = VALUES(config_value),
-  description = VALUES(description),
-  status = VALUES(status),
-  updated_at = NOW();
+DELETE FROM config_strategy_threshold
+WHERE config_key IN (
+  'min_order_qty', 'fb_max_stake', 'poly_min_buy_usdc', 'poly_max_buy_usdc'
+);
 
 INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
 VALUES
-  ('fb_max_stake', 0, 'DECIMAL', 'FB 最大投注本金（0=不限制）', 1),
-  ('poly_min_buy_usdc', 1, 'DECIMAL', 'Poly 买单最小名义 USDC', 1),
-  ('poly_max_buy_usdc', 0, 'DECIMAL', 'Poly 买单最大名义 USDC（0=不限制）', 1)
+  ('max_order_qty', {MAX_QTY:.8f}, 'DECIMAL', '最大下单净兑付份额（各腿相同）', 1),
+  ('fb_min_stake', {FB_MIN_STAKE:.8f}, 'DECIMAL', 'FB 最小投注本金', 1)
 ON DUPLICATE KEY UPDATE
   config_value = VALUES(config_value),
   description = VALUES(description),
   status = VALUES(status),
   updated_at = NOW();
 
-SELECT config_key, config_value FROM config_strategy_threshold
-WHERE config_key IN ('min_order_qty', 'max_order_qty', 'fb_min_stake', 'fb_max_stake', 'poly_min_buy_usdc', 'poly_max_buy_usdc')
+UPDATE config_strategy_threshold
+SET status = 1, updated_at = NOW()
+WHERE config_key = '1x2_no_triple_max_cost';
+
+SELECT config_key, config_value, status FROM config_strategy_threshold
+WHERE config_key IN ('max_order_qty', 'fb_min_stake', '1x2_no_triple_max_cost')
 ORDER BY config_key;
 """
 
