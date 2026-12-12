@@ -182,6 +182,9 @@ func (e *Entry) sxbetAPIKey() string {
 }
 
 func (e *Entry) canTradeLocalCreds(platform string) bool {
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		return e.FBUserSession().Ready()
+	}
 	if e.Params().SimOrdersEnabled {
 		return true
 	}
@@ -194,9 +197,6 @@ func (e *Entry) canTradeLocalCreds(platform string) bool {
 	}
 	if strings.EqualFold(platform, appcommon.PlatformSxbet) {
 		return c.sxbetOK && e.sxbet != nil
-	}
-	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return e.fbExecutor != nil
 	}
 	return c.polyOK && e.poly != nil
 }

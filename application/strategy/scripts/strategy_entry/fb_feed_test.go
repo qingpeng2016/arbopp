@@ -176,6 +176,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					params.OneX2YesMax = .9
 				}
 				e.paramBox.Store(params)
+				e.fbUserBox.Store(FBUserSession{Token: "test-token", APIBase: "https://api.example"})
 				w := newWatch(t.Context(), e, g)
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())

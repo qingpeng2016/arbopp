@@ -140,11 +140,6 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		}
 		w.negRisk[i] = broker.ReadNegRisk(oc.Config)
 	}
-	if len(w.fbSelections) > 0 && e != nil && e.fbExecutor != nil {
-		go func() {
-			e.maybePrewarmFBWatch(w)
-		}()
-	}
 	w.Ops = watchgroup.Ops{
 		StrategyParams: func() (float64, float64, float64) {
 			if w.entry == nil {
