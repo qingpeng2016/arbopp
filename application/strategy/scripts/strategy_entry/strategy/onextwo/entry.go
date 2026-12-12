@@ -68,6 +68,10 @@ func (r *Runner) OnBookUpdate(outcomeID uint, platform string, start time.Time) 
 	if r.w.Ops.BacktestMode {
 		return
 	}
+	lim := r.limits()
+	if lim.YesTripleMax <= 0 && lim.NoTripleMax <= 0 {
+		return
+	}
 	r.grabOne(outcomeID, platform, start)
 }
 
