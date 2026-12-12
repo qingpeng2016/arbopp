@@ -35,6 +35,21 @@ func TestFBUserSelectionsSaleOpen(t *testing.T) {
 	}
 }
 
+func TestFBUserSelectionQuotesReadsSMin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"mid":321,"ss":1,"op":{"ty":1,"od":1.8},"smin":"10","smax":500}]}}`))
+	}))
+	defer srv.Close()
+	rows, err := FBUserSelectionQuotes(t.Context(), srv.URL, "tok", []httpentity.FBSelection{{MatchID: 9, MarketID: 321, Type: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SaleStatus != 1 || rows[0].Odds != 1.8 || rows[0].MinStake != 10 || rows[0].MaxStake != 500 {
+		t.Fatalf("rows=%+v", rows)
+	}
+}
+
 func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	var posts []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

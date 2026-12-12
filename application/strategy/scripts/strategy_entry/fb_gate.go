@@ -2,12 +2,14 @@ package strategyentry
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	"go.uber.org/zap"
 )
@@ -18,8 +20,9 @@ const fbSaleGateTimeout = 8 * time.Second
 const fbSaleGateInterval = 2 * time.Second
 
 type fbSaleGate struct {
-	mu     sync.Mutex
-	closed map[string]bool // map_key → 上次 reconcile 判定为封盘
+	mu        sync.Mutex
+	closed    map[string]bool    // map_key → 上次判定为封盘
+	sminAlert map[string]float64 // map|market|type → 已报警的 smin
 }
 
 func (g *fbSaleGate) setClosed(mapKey string, closed bool) (logOpen, logClosed bool) {
@@ -132,7 +135,12 @@ func (e *Entry) sweepFBSaleGate(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !e.fbGroupMarketClosed(ctx, it.g) {
+		closed, quotes := e.probeFBSale(ctx, it.g)
+		if it.rw.ws != nil && len(quotes) > 0 {
+			it.rw.ws.applyFBLiveQuotes(quotes)
+		}
+		e.alertFBMinStake(ctx, it.key, quotes)
+		if !closed {
 			continue
 		}
 		e.mu.Lock()
@@ -144,6 +152,91 @@ func (e *Entry) sweepFBSaleGate(ctx context.Context) {
 		}
 		e.mu.Unlock()
 	}
+}
+
+// probeFBSale 用和封盘检查同一条实时报价判断是否开售，并带回 smin/smax。
+func (e *Entry) probeFBSale(ctx context.Context, g group) (closed bool, quotes []broker.FBLiveQuote) {
+	sels := fbSelectionsForGroup(g)
+	if len(sels) == 0 {
+		return false, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, fbSaleGateTimeout)
+	defer cancel()
+	sess := e.FBUserSession()
+	if !sess.Ready() {
+		return e.fbGroupMarketClosed(ctx, g), nil
+	}
+	rows, err := broker.FBUserSelectionQuotes(cctx, sess.APIBase, sess.Token, sels)
+	if err != nil {
+		return false, nil
+	}
+	for _, row := range rows {
+		if row.SaleStatus != 1 || !(row.Odds > 1) {
+			closed = true
+		}
+	}
+	return closed, rows
+}
+
+func (e *Entry) alertFBMinStake(ctx context.Context, mapKey string, quotes []broker.FBLiveQuote) {
+	if e == nil || len(quotes) == 0 {
+		return
+	}
+	cfg := e.Params().FBMinStake
+	if !(cfg > 0) {
+		cfg = 10
+	}
+	if e.fbSaleGate == nil {
+		e.fbSaleGate = &fbSaleGate{}
+	}
+	for _, row := range quotes {
+		if !(row.MinStake > 0) || row.MinStake <= cfg+1e-9 {
+			e.fbSaleGate.clearSMinAlert(mapKey, row.MarketID, row.Type)
+			continue
+		}
+		if !e.fbSaleGate.noteSMin(mapKey, row.MarketID, row.Type, row.MinStake) {
+			continue
+		}
+		logger.InfoZ(ctx, "strategy_entry-fb-smin-above-config",
+			zap.String("map_key", mapKey),
+			zap.Int64("market_id", row.MarketID),
+			zap.Int("selection", row.Type),
+			zap.Float64("smin", row.MinStake),
+			zap.Float64("fb_min_stake", cfg))
+		_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "FB smin 高于配置", []notification.FieldPair{
+			{Key: "map_key", Value: mapKey},
+			{Key: "market", Value: fmt.Sprintf("%d", row.MarketID)},
+			{Key: "selection", Value: fmt.Sprintf("%d", row.Type)},
+			{Key: "smin", Value: fmt.Sprintf("%g", row.MinStake)},
+			{Key: "fb_min_stake", Value: fmt.Sprintf("%g", cfg)},
+		})
+	}
+}
+
+func (g *fbSaleGate) noteSMin(mapKey string, market int64, typ int, smin float64) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sminAlert == nil {
+		g.sminAlert = map[string]float64{}
+	}
+	key := fmt.Sprintf("%s|%d|%d", mapKey, market, typ)
+	if prev, ok := g.sminAlert[key]; ok && prev == smin {
+		return false
+	}
+	g.sminAlert[key] = smin
+	return true
+}
+
+func (g *fbSaleGate) clearSMinAlert(mapKey string, market int64, typ int) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.sminAlert, fmt.Sprintf("%s|%d|%d", mapKey, market, typ))
 }
 
 func (e *Entry) noteFBSaleGate(ctx context.Context, mapKey string, closed bool) {

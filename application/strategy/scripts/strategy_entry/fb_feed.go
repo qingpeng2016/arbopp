@@ -2,15 +2,18 @@ package strategyentry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
@@ -155,6 +158,37 @@ func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSessi
 		}
 	}
 	return nil
+}
+
+func (w *watch) applyFBLiveQuotes(rows []broker.FBLiveQuote) {
+	if w == nil || w.Books == nil || len(rows) == 0 {
+		return
+	}
+	quotes := make([]httpentity.FBSelectionQuote, 0, len(rows))
+	for _, row := range rows {
+		ss := row.SaleStatus
+		q := httpentity.FBSelectionQuote{MarketID: row.MarketID, SaleStatus: &ss}
+		if row.Odds > 1 {
+			q.Option = &httpentity.FBOption{
+				Type: row.Type,
+				Odds: json.Number(strconv.FormatFloat(row.Odds, 'f', -1, 64)),
+			}
+		}
+		if row.MinStake > 0 {
+			q.MinStake = json.Number(strconv.FormatFloat(row.MinStake, 'f', -1, 64))
+		}
+		if row.MaxStake > 0 {
+			q.MaxStake = json.Number(strconv.FormatFloat(row.MaxStake, 'f', -1, 64))
+		}
+		if ss == 1 && (q.Option == nil || !(row.MinStake > 0) || !(row.MaxStake > 0)) {
+			continue
+		}
+		quotes = append(quotes, q)
+	}
+	if len(quotes) == 0 {
+		return
+	}
+	w.applyFBUpdates(fbUpdates(w.fbSelections, quotes), time.Now())
 }
 
 func (w *watch) applyFBUpdates(updates []fbQuoteUpdate, observed time.Time) {

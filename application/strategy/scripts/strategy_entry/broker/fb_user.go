@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -174,16 +175,27 @@ func (e fbUserEnvelope) reason() string {
 	return fmt.Sprintf("code %d", e.Code)
 }
 
-// FBUserSelectionsSaleOpen 批量报价：策略里每个 FB 选项都 ss==1 且赔率有效才算开盘。
-func FBUserSelectionsSaleOpen(ctx context.Context, apiBase, token string, selections []httpentity.FBSelection) (bool, error) {
+// FBLiveQuote 下单前实时报价里的销售状态和本金限额。
+type FBLiveQuote struct {
+	MarketID   int64
+	Type       int
+	SaleStatus int
+	Odds       float64
+	MinStake   float64
+	MaxStake   float64
+}
+
+// FBUserSelectionQuotes 逐腿打实时报价，带回 ss / 赔率 / smin / smax。
+func FBUserSelectionQuotes(ctx context.Context, apiBase, token string, selections []httpentity.FBSelection) ([]FBLiveQuote, error) {
 	if len(selections) == 0 {
-		return true, nil
+		return nil, nil
 	}
 	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
 	token = strings.TrimSpace(token)
 	if !fbUserBaseOK(apiBase) || token == "" {
-		return false, fmt.Errorf("fb user session is empty")
+		return nil, fmt.Errorf("fb user session is empty")
 	}
+	out := make([]FBLiveQuote, 0, len(selections))
 	// 同一 market 多选项一次性 batch 会 code=5，与 SendFBUser 一样逐腿报价。
 	for _, s := range selections {
 		body := map[string]any{
@@ -195,45 +207,83 @@ func FBUserSelectionsSaleOpen(ctx context.Context, apiBase, token string, select
 		}
 		quote, err := fbUserPost(ctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", body)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
-			return false, fmt.Errorf("fb quote rejected: %s", quote.reason())
+			return nil, fmt.Errorf("fb quote rejected: %s", quote.reason())
 		}
-		if !quote.allSelectionsSaleOpen(1) {
+		out = append(out, quote.liveQuote(s))
+	}
+	return out, nil
+}
+
+// FBUserSelectionsSaleOpen 批量报价：策略里每个 FB 选项都 ss==1 且赔率有效才算开盘。
+func FBUserSelectionsSaleOpen(ctx context.Context, apiBase, token string, selections []httpentity.FBSelection) (bool, error) {
+	rows, err := FBUserSelectionQuotes(ctx, apiBase, token, selections)
+	if err != nil || len(selections) == 0 {
+		return err == nil, err
+	}
+	for _, row := range rows {
+		if row.SaleStatus != 1 || !(row.Odds > 1) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-func (e fbUserEnvelope) allSelectionsSaleOpen(n int) bool {
+func (e fbUserEnvelope) liveQuote(s httpentity.FBSelection) FBLiveQuote {
+	row := FBLiveQuote{MarketID: s.MarketID, Type: s.Type}
 	var data struct {
 		BMS []struct {
-			SS *int `json:"ss"`
-			OP *struct {
+			MID  int64           `json:"mid"`
+			SS   *int            `json:"ss"`
+			SMin json.RawMessage `json:"smin"`
+			SMax json.RawMessage `json:"smax"`
+			OP   *struct {
+				TY int     `json:"ty"`
 				OD float64 `json:"od"`
 			} `json:"op"`
 		} `json:"bms"`
 	}
-	if json.Unmarshal(e.Data, &data) != nil || len(data.BMS) < n {
-		return false
+	if json.Unmarshal(e.Data, &data) != nil || len(data.BMS) == 0 {
+		return row
 	}
-	for i := 0; i < n; i++ {
-		row := data.BMS[i]
-		ss := 0
-		if row.SS != nil {
-			ss = *row.SS
-		}
-		od := 0.0
-		if row.OP != nil {
-			od = row.OP.OD
-		}
-		if ss != 1 || !(od > 1) {
-			return false
+	item := data.BMS[0]
+	if item.MID > 0 {
+		row.MarketID = item.MID
+	}
+	if item.SS != nil {
+		row.SaleStatus = *item.SS
+	}
+	if item.OP != nil {
+		row.Odds = item.OP.OD
+		if item.OP.TY > 0 {
+			row.Type = item.OP.TY
 		}
 	}
-	return true
+	row.MinStake = rawJSONFloat(item.SMin)
+	row.MaxStake = rawJSONFloat(item.SMax)
+	return row
+}
+
+func rawJSONFloat(raw json.RawMessage) float64 {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return 0
+	}
+	if text[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return 0
+		}
+		f, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return f
+	}
+	var f float64
+	if json.Unmarshal(raw, &f) != nil {
+		return 0
+	}
+	return f
 }
 
 func (e fbUserEnvelope) firstOdds() (odds float64, saleStatus int) {
