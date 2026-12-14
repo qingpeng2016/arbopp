@@ -3,6 +3,7 @@ package strategyentry
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"go.uber.org/zap"
 )
 
@@ -27,8 +29,9 @@ const fbPreFireSaleTimeout = 500 * time.Millisecond
 
 type fbSaleGate struct {
 	mu        sync.Mutex
-	closed    map[string]bool    // map_key → 上次判定为封盘
-	sminAlert map[string]float64 // map|market|type → 已报警的 smin
+	closed    map[string]bool     // map_key → 上次判定为封盘
+	sminAlert map[string]float64  // map|market|type → 已报警的 smin
+	prefire   map[string]struct{} // map|market|type → 下单前封盘已通知
 }
 
 func (g *fbSaleGate) setClosed(mapKey string, closed bool) (logOpen, logClosed bool) {
@@ -189,16 +192,82 @@ func (w *watch) fbSaleOpenForFire(outcomeIndex int) (bool, error) {
 	cctx, cancel := context.WithTimeout(parent, fbPreFireSaleTimeout)
 	defer cancel()
 	start := time.Now()
-	open, err := broker.FBUserSelectionsSaleOpen(cctx, sess.APIBase, sess.Token, []httpentity.FBSelection{sel})
+	rows, err := broker.FBUserSelectionQuotes(cctx, sess.APIBase, sess.Token, []httpentity.FBSelection{sel})
+	open := err == nil
+	var closed broker.FBLiveQuote
+	if err == nil {
+		for _, row := range rows {
+			if row.SaleStatus != 1 || !(row.Odds > 1) {
+				open = false
+				closed = row
+			}
+		}
+	}
 	logger.InfoZ(parent, "strategy_entry-fb-prefire-sale",
 		zap.String("map_key", w.MapKey),
 		zap.Int("outcome_index", outcomeIndex),
 		zap.Int64("market_id", sel.MarketID),
 		zap.Int("selection", sel.Type),
-		zap.Bool("open", open && err == nil),
+		zap.Bool("open", open),
+		zap.Int("sale_status", closed.SaleStatus),
 		zap.Duration("elapsed", time.Since(start)),
 		zap.Error(err))
+	if err == nil && !open {
+		w.notifyPrefireClosed(parent, outcomeIndex, sel, closed)
+	} else if open {
+		w.clearPrefireClosed(sel)
+	}
 	return open, err
+}
+
+func (w *watch) notifyPrefireClosed(ctx context.Context, outcomeIndex int, sel httpentity.FBSelection, row broker.FBLiveQuote) {
+	if w == nil || w.entry == nil {
+		return
+	}
+	if w.entry.fbSaleGate == nil {
+		w.entry.fbSaleGate = &fbSaleGate{}
+	}
+	if !w.entry.fbSaleGate.notePrefireClosed(w.MapKey, sel.MarketID, sel.Type) {
+		return
+	}
+	match := ""
+	if outcomeIndex >= 0 && outcomeIndex < len(w.Outcomes) {
+		match = marketOutcomeLabel(&w.Outcomes[outcomeIndex])
+	}
+	logger.InfoZ(ctx, "strategy_entry-fb-prefire-closed",
+		zap.String("map_key", w.MapKey),
+		zap.String("match", match),
+		zap.Int64("market_id", sel.MarketID),
+		zap.Int("selection", sel.Type),
+		zap.Int("sale_status", row.SaleStatus))
+	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "FB 下单前已封盘", []notification.FieldPair{
+		{Key: "map_key", Value: w.MapKey},
+		{Key: "match", Value: match},
+		{Key: "market", Value: fmt.Sprintf("%d", sel.MarketID)},
+		{Key: "selection", Value: fmt.Sprintf("%d", sel.Type)},
+		{Key: "ss", Value: fmt.Sprintf("%d", row.SaleStatus)},
+		{Key: "结果", Value: "未下单"},
+	})
+}
+
+func (w *watch) clearPrefireClosed(sel httpentity.FBSelection) {
+	if w == nil || w.entry == nil || w.entry.fbSaleGate == nil {
+		return
+	}
+	w.entry.fbSaleGate.clearPrefireClosed(w.MapKey, sel.MarketID, sel.Type)
+}
+
+func marketOutcomeLabel(oc *persistententity.MarketOutcome) string {
+	if oc == nil {
+		return ""
+	}
+	if oc.MarketName != nil && strings.TrimSpace(*oc.MarketName) != "" {
+		return strings.TrimSpace(*oc.MarketName)
+	}
+	if oc.OutcomeName != nil {
+		return strings.TrimSpace(*oc.OutcomeName)
+	}
+	return ""
 }
 
 // probeFBSale 用和封盘检查同一条实时报价判断是否开售，并带回 smin/smax。
@@ -278,6 +347,32 @@ func (g *fbSaleGate) noteSMin(mapKey string, market int64, typ int, smin float64
 	}
 	g.sminAlert[key] = smin
 	return true
+}
+
+func (g *fbSaleGate) notePrefireClosed(mapKey string, market int64, typ int) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.prefire == nil {
+		g.prefire = map[string]struct{}{}
+	}
+	key := fmt.Sprintf("%s|%d|%d", mapKey, market, typ)
+	if _, ok := g.prefire[key]; ok {
+		return false
+	}
+	g.prefire[key] = struct{}{}
+	return true
+}
+
+func (g *fbSaleGate) clearPrefireClosed(mapKey string, market int64, typ int) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.prefire, fmt.Sprintf("%s|%d|%d", mapKey, market, typ))
 }
 
 func (g *fbSaleGate) clearSMinAlert(mapKey string, market int64, typ int) {
