@@ -2,12 +2,14 @@ package yesno
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
@@ -271,7 +273,50 @@ func (s outcomeSender) Send(side Side, buyYes bool, px, qty float64) (watchgroup
 	if s.send == nil {
 		return watchgroup.SendResult{}, nil
 	}
-	return s.send(side.Index, buyYes, px, qty, 0)
+	res, err := s.send(side.Index, buyYes, px, qty, 0)
+	s.notifyLegDone(side, buyYes, px, qty, res, err)
+	return res, err
+}
+
+func (s outcomeSender) notifyLegDone(side Side, buyYes bool, px, qty float64, res watchgroup.SendResult, err error) {
+	if s.r == nil || s.r.w == nil {
+		return
+	}
+	oc := s.r.w.OutcomeAt(side.Index)
+	platform := ""
+	match := ""
+	if oc != nil {
+		platform = strings.ToUpper(strings.TrimSpace(oc.Platform))
+		match = strings.TrimSpace(deref(oc.MarketName))
+	}
+	dir := "NO"
+	if buyYes {
+		dir = "YES"
+	}
+	state := "未成交"
+	if err != nil {
+		state = "失败"
+	} else if res.Fill > 0 {
+		state = "已成交"
+	}
+	fields := []notification.FieldPair{
+		{Key: "map_key", Value: s.r.w.MapKey},
+		{Key: "platform", Value: platform},
+		{Key: "side", Value: dir},
+		{Key: "state", Value: state},
+		{Key: "price", Value: strconv.FormatFloat(px, 'f', -1, 64)},
+		{Key: "qty", Value: strconv.FormatFloat(qty, 'f', -1, 64)},
+		{Key: "fill", Value: strconv.FormatFloat(res.Fill, 'f', -1, 64)},
+		{Key: "order_id", Value: res.PlatformOrderID},
+	}
+	if match != "" {
+		fields = append(fields, notification.FieldPair{Key: "match", Value: match})
+	}
+	if err != nil {
+		fields = append(fields, notification.FieldPair{Key: "err", Value: err.Error()})
+	}
+	_ = notification.GetGlobalNotificationManager().SendOrderAlert(context.Background(),
+		"strategy_entry "+platform+" 下单完成："+state, fields)
 }
 
 func (s outcomeSender) Flatten(side Side, boughtYes bool, mine, other float64) {

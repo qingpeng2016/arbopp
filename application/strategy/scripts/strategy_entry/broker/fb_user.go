@@ -116,8 +116,16 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		acceptedStake = stake
 	}
 	out.PlatformOrderID = orderID
-	if st == 0 || st == 1 {
-		st = fbUserPollStatus(cctx, apiBase, token, orderID)
+	if orderID != "" && !fbOrderTerminal(st) {
+		if hit, ok := fbUserPollOrder(ctx, apiBase, token, orderID); ok {
+			st = hit.Status
+			if hit.Odds > 1 {
+				acceptedOdds = hit.Odds
+			}
+			if hit.Stake > 0 {
+				acceptedStake = hit.Stake
+			}
+		}
 	}
 	switch st {
 	case 4, 5:
@@ -137,29 +145,51 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 }
 
-func fbUserPollStatus(ctx context.Context, apiBase, token, orderID string) int {
+// fbConfirmWait 下单已受理后，查未结算列表直到拒单、确认或结算。
+// 接口一直不给终态时到点返回，避免这一轮把后面的比赛一直占住。
+const fbConfirmWait = 60 * time.Second
+
+func fbOrderTerminal(st int) bool {
+	return st == 2 || st == 3 || st == 4 || st == 5
+}
+
+type fbOrderHit struct {
+	Status int
+	Odds   float64
+	Stake  float64
+}
+
+func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (fbOrderHit, bool) {
 	if orderID == "" {
-		return -1
+		return fbOrderHit{}, false
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return 0
-		}
-		time.Sleep(400 * time.Millisecond)
-		resp, err := fbUserPost(ctx, apiBase, token, "/v1/order/bet/list", map[string]any{
-			"isSettled": false, "current": 1, "size": 20, "languageType": "CMN",
+	cctx, cancel := context.WithTimeout(ctx, fbConfirmWait)
+	defer cancel()
+	var tick *time.Timer
+	for {
+		resp, err := fbUserPost(cctx, apiBase, token, "/v1/order/bet/list", map[string]any{
+			"isSettled": false, "current": 1, "size": 50, "languageType": "CMN",
 		})
-		if err != nil || resp.Code != 0 {
-			continue
-		}
-		if st, ok := resp.orderStatus(orderID); ok {
-			if st == 2 || st == 3 || st == 4 || st == 5 {
-				return st
+		if err == nil && resp.Code == 0 {
+			if hit, ok := resp.orderByID(orderID); ok && fbOrderTerminal(hit.Status) {
+				return hit, true
 			}
 		}
+		if cctx.Err() != nil {
+			return fbOrderHit{}, false
+		}
+		if tick == nil {
+			tick = time.NewTimer(400 * time.Millisecond)
+		} else {
+			tick.Reset(400 * time.Millisecond)
+		}
+		select {
+		case <-cctx.Done():
+			tick.Stop()
+			return fbOrderHit{}, false
+		case <-tick.C:
+		}
 	}
-	return 0
 }
 
 type fbUserEnvelope struct {
@@ -333,9 +363,9 @@ func (e fbUserEnvelope) firstOdds() (odds float64, saleStatus int) {
 func (e fbUserEnvelope) firstOrder() (id string, st int, odds, stake float64) {
 	var item map[string]any
 	var list []map[string]any
-	if json.Unmarshal(e.Data, &list) == nil && len(list) > 0 {
+	if unmarshalFB(e.Data, &list) == nil && len(list) > 0 {
 		item = list[0]
-	} else if json.Unmarshal(e.Data, &item) != nil {
+	} else if unmarshalFB(e.Data, &item) != nil {
 		return "", -1, 0, 0
 	}
 	id = stringField(item, "id", "orderId", "orderNo", "ticketId")
@@ -350,19 +380,30 @@ func (e fbUserEnvelope) firstOrder() (id string, st int, odds, stake float64) {
 	return id, st, odds, stake
 }
 
-func (e fbUserEnvelope) orderStatus(orderID string) (int, bool) {
+func (e fbUserEnvelope) orderByID(orderID string) (fbOrderHit, bool) {
 	var data struct {
 		Records []map[string]any `json:"records"`
 	}
-	if json.Unmarshal(e.Data, &data) != nil {
-		return 0, false
+	if unmarshalFB(e.Data, &data) != nil {
+		return fbOrderHit{}, false
 	}
 	for _, row := range data.Records {
-		if stringField(row, "id") == orderID {
-			return intField(row, "st"), true
+		if stringField(row, "id") != orderID {
+			continue
 		}
+		return fbOrderHit{
+			Status: intField(row, "st"),
+			Odds:   floatField(row, "od", "odds"),
+			Stake:  floatField(row, "stAmount", "stake", "betAmount", "sat"),
+		}, true
 	}
-	return 0, false
+	return fbOrderHit{}, false
+}
+
+func unmarshalFB(raw []byte, dest any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dest)
 }
 
 func stringField(m map[string]any, keys ...string) string {
@@ -372,8 +413,10 @@ func stringField(m map[string]any, keys ...string) string {
 			if s := strings.TrimSpace(v); s != "" {
 				return s
 			}
+		case json.Number:
+			return v.String()
 		case float64:
-			return fmt.Sprintf("%.0f", v)
+			return strconv.FormatFloat(v, 'f', 0, 64)
 		}
 	}
 	return ""
@@ -382,6 +425,11 @@ func stringField(m map[string]any, keys ...string) string {
 func intField(m map[string]any, keys ...string) int {
 	for _, key := range keys {
 		switch v := m[key].(type) {
+		case json.Number:
+			n, err := v.Int64()
+			if err == nil {
+				return int(n)
+			}
 		case float64:
 			return int(v)
 		}
@@ -391,7 +439,13 @@ func intField(m map[string]any, keys ...string) int {
 
 func floatField(m map[string]any, keys ...string) float64 {
 	for _, key := range keys {
-		if v, ok := m[key].(float64); ok {
+		switch v := m[key].(type) {
+		case json.Number:
+			n, err := v.Float64()
+			if err == nil {
+				return n
+			}
+		case float64:
 			return v
 		}
 	}

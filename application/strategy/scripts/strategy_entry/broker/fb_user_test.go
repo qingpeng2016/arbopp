@@ -106,3 +106,34 @@ func TestSendFBUserConfirmsFill(t *testing.T) {
 		t.Fatalf("res=%+v", res)
 	}
 }
+
+func TestSendFBUserPollsLargeOrderIDUntilConfirmed(t *testing.T) {
+	const id = "1884897262207762448"
+	var lists atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/order/batchBetMatchMarketOfJumpLine":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":1.34}}]}}`))
+		case "/v1/order/bet/singlePass":
+			fmt.Fprintf(w, `{"code":0,"success":true,"data":[{"id":"%s","st":0}]}`, id)
+		default:
+			st := 1
+			if lists.Add(1) >= 2 {
+				st = 4
+			}
+			fmt.Fprintf(w, `{"code":0,"success":true,"data":{"records":[{"id":%s,"st":%d,"sat":19.8,"od":1.34}]}}`, id, st)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"1.34"}`
+	oc := &persistententity.MarketOutcome{Config: &cfg}
+	res, err := SendFBUser(t.Context(), srv.URL, "secret-token", oc, true, 4.02, 1/1.34, FBSendOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PlatformOrderID != id || res.Fill < 4.01 || res.Fill > 4.03 {
+		t.Fatalf("res=%+v", res)
+	}
+}
