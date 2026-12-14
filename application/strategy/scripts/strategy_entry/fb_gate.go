@@ -201,13 +201,13 @@ func (e *Entry) alertFBMinStake(ctx context.Context, mapKey string, quotes []bro
 	if e.fbSaleGate == nil {
 		e.fbSaleGate = &fbSaleGate{}
 	}
+	cfgCNY := broker.FBStakeCNY(cfg)
 	for _, row := range quotes {
-		smin := fbSMinUSD(row.MinStake)
-		if !(smin > 0) || smin <= cfg+1e-9 {
+		if !(row.MinStake > 0) || row.MinStake <= cfgCNY+1e-9 {
 			e.fbSaleGate.clearSMinAlert(mapKey, row.MarketID, row.Type)
 			continue
 		}
-		if !e.fbSaleGate.noteSMin(mapKey, row.MarketID, row.Type, smin) {
+		if !e.fbSaleGate.noteSMin(mapKey, row.MarketID, row.Type, row.MinStake) {
 			continue
 		}
 		logger.InfoZ(ctx, "strategy_entry-fb-smin-above-config",
@@ -215,15 +215,15 @@ func (e *Entry) alertFBMinStake(ctx context.Context, mapKey string, quotes []bro
 			zap.Int64("market_id", row.MarketID),
 			zap.Int("selection", row.Type),
 			zap.Float64("smin_cny", row.MinStake),
-			zap.Float64("smin", smin),
-			zap.Float64("fb_min_stake", cfg))
+			zap.Float64("fb_min_stake", cfg),
+			zap.Float64("fb_min_stake_cny", cfgCNY))
 		_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "FB smin 高于配置", []notification.FieldPair{
 			{Key: "map_key", Value: mapKey},
 			{Key: "market", Value: fmt.Sprintf("%d", row.MarketID)},
 			{Key: "selection", Value: fmt.Sprintf("%d", row.Type)},
 			{Key: "smin_cny", Value: fmt.Sprintf("%g", row.MinStake)},
-			{Key: "smin", Value: fmt.Sprintf("%g", smin)},
 			{Key: "fb_min_stake", Value: fmt.Sprintf("%g", cfg)},
+			{Key: "fb_min_stake_cny", Value: fmt.Sprintf("%g", cfgCNY)},
 		})
 	}
 }

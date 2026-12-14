@@ -302,20 +302,9 @@ func fbPrice(row *httpentity.FBSelectionQuote) (float64, float64, bool) {
 	return price, odds, err == nil && book.ValidPrice(price)
 }
 
-// fbSMinCNYPerUSD 报价 smin 是人民币。策略里无脑按 6 折成和 Poly 同一套金额。
-const fbSMinCNYPerUSD = 6
-
-func fbSMinUSD(cny float64) float64 {
-	if !(cny > 0) {
-		return 0
-	}
-	return cny / fbSMinCNYPerUSD
-}
-
 func fbAsk(row *httpentity.FBSelectionQuote) ([]book.Level, float64) {
 	price, odds, ok := fbPrice(row)
 	minStake, minErr := row.MinStake.Float64()
-	minStake = fbSMinUSD(minStake)
 	maxStake, maxErr := row.MaxStake.Float64()
 	maxQty, minQty := maxStake*odds, minStake*odds
 	if !ok || minErr != nil || maxErr != nil ||

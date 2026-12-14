@@ -19,12 +19,12 @@ func TestFBMinPayoutQtyFromBookOnly(t *testing.T) {
 func TestCheckOrderSizeRejectsUserStake2Scenario(t *testing.T) {
 	minPayout := 10 / 0.27548209
 	r := CheckOrderSize(OrderSizeCheckInput{
-		Platforms: []string{"FB", "POLYMARKET"},
-		BestAsks:  []float64{0.27548209, 0.78},
-		AskSizes:  []float64{100, 7.26},
-		PriceOnly: []bool{true, false},
-		MaxOrderQty: 20,
-		LegMinQty: []float64{minPayout, 0},
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.27548209, 0.78},
+		AskSizes:     []float64{100, 7.26},
+		PriceOnly:    []bool{true, false},
+		MaxOrderQty:  20,
+		LegMinQty:    []float64{minPayout, 0},
 		AmountLimits: AmountLimits{FBMinStake: 10},
 	})
 	if r.OK {
@@ -38,12 +38,12 @@ func TestCheckOrderSizeRejectsUserStake2Scenario(t *testing.T) {
 func TestCheckOrderSizePassesWhenMaxOrderQtyAllowsFBMin(t *testing.T) {
 	minPayout := 10 / 0.27548209
 	r := CheckOrderSize(OrderSizeCheckInput{
-		Platforms: []string{"FB", "POLYMARKET"},
-		BestAsks:  []float64{0.27548209, 0.78},
-		AskSizes:  []float64{200, 200},
-		PriceOnly: []bool{true, false},
-		MaxOrderQty: 200,
-		LegMinQty: []float64{minPayout, 0},
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.27548209, 0.78},
+		AskSizes:     []float64{400, 400},
+		PriceOnly:    []bool{true, false},
+		MaxOrderQty:  400,
+		LegMinQty:    []float64{minPayout, 0},
 		AmountLimits: AmountLimits{FBMinStake: 10},
 	})
 	if !r.OK {

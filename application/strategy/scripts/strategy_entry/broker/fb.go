@@ -215,6 +215,17 @@ func FBBoardLabel(cfg FBOutcomeConfig, matchName, outcomeName string, odds float
 }
 
 // FBStakeForShares 用两位小数本金买够 netQty 份额。赔率 3.09、份额 6 时本金是 1.95，不是 floor 出来的 1。
+// FBCNYPerUSD 配置里的 fb_min_stake、max_order_amount 按美元。FB 下单本金是人民币。
+const FBCNYPerUSD = 6.6
+
+// FBStakeCNY 把美元配置换成 FB 下单用的人民币本金。
+func FBStakeCNY(usd float64) float64 {
+	if !(usd > 0) {
+		return 0
+	}
+	return usd * FBCNYPerUSD
+}
+
 func FBStakeForShares(shares, odds float64) float64 {
 	if !(shares > 0) || !(odds > 1) {
 		return 0

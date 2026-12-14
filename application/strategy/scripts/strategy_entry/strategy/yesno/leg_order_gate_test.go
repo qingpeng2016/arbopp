@@ -13,7 +13,7 @@ func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
 		Side:     Side{YesPx: px},
 	}
 	amt := AmountLimits{FBMinStake: 2}
-	r := fb.CheckLegOrderGate(true, 10, amt)
+	r := fb.CheckLegOrderGate(true, 60, amt)
 	if !r.OK {
 		t.Fatalf("qty=10 with fb_min_stake=2 should pass, %+v", r)
 	}
@@ -21,8 +21,8 @@ func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
 	if rReject.OK || rReject.FailReason != "fb_stake_below_min" {
 		t.Fatalf("want fb_stake_below_min at odds=4 qty=10, got %+v", rReject)
 	}
-	if st, _ := r.Snapshot["stake"].(float64); st != 2.5 {
-		t.Fatalf("stake=%v want 2.5", r.Snapshot["stake"])
+	if st, _ := r.Snapshot["stake"].(float64); st != 15 {
+		t.Fatalf("stake=%v want 15", r.Snapshot["stake"])
 	}
 }
 

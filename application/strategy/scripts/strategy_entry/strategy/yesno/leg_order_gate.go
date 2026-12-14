@@ -83,8 +83,9 @@ func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px float64, amt AmountLi
 		return failLegGate("below_platform_min_payout_qty", base)
 	}
 
-	cfgMinStake := amt.fbMinStake()
-	base["cfg_min_stake"] = cfgMinStake
+	cfgMinStake := amt.fbMinStakeCNY()
+	base["cfg_min_stake"] = amt.fbMinStake()
+	base["cfg_min_stake_cny"] = cfgMinStake
 
 	stake := broker.FBStakeForShares(netQty, odds)
 	base["stake"] = stake
@@ -94,8 +95,9 @@ func (s ExecSide) checkFBOrderGate(buyYes bool, netQty, px float64, amt AmountLi
 	if cfgMinStake > 0 && stake+1e-12 < cfgMinStake {
 		return failLegGate("fb_stake_below_min", base)
 	}
-	if amt.MaxOrderAmount > 0 && stake > amt.MaxOrderAmount+1e-12 {
+	if maxCNY := amt.fbMaxStakeCNY(); maxCNY > 0 && stake > maxCNY+1e-12 {
 		base["max_order_amount"] = amt.MaxOrderAmount
+		base["max_order_amount_cny"] = maxCNY
 		return failLegGate("fb_stake_above_max", base)
 	}
 	minNet := FBMinNetQtyForStake(cfgMinStake, odds)

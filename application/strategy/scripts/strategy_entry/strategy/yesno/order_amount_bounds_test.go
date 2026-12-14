@@ -50,7 +50,7 @@ func TestMaxOrderAmount14CapsBothLegs(t *testing.T) {
 		PriceOnly:    []bool{true, false},
 		LegBuyYes:    []bool{true, false},
 		MaxOrderQty:  50,
-		AmountLimits: AmountLimits{FBMinStake: 10, MaxOrderAmount: 14},
+		AmountLimits: AmountLimits{FBMinStake: 1, MaxOrderAmount: 14},
 	}
 	chk := CheckOrderSize(in)
 	if !chk.OK {
@@ -59,7 +59,7 @@ func TestMaxOrderAmount14CapsBothLegs(t *testing.T) {
 	if polyBuyNotionalUSDC(0.4, chk.Qty) > 14+1e-9 {
 		t.Fatalf("poly notional %.4f qty %.4f", polyBuyNotionalUSDC(0.4, chk.Qty), chk.Qty)
 	}
-	if broker.FBStakeForShares(chk.Qty, 2) > 14+1e-9 {
+	if broker.FBStakeForShares(chk.Qty, 2) > 14*broker.FBCNYPerUSD+1e-6 {
 		t.Fatalf("fb stake %.4f qty %.4f", broker.FBStakeForShares(chk.Qty, 2), chk.Qty)
 	}
 }
@@ -85,7 +85,7 @@ func TestCheckOrderSizePassesHighMaxWithFBMin(t *testing.T) {
 		Platforms:    []string{"FB", "POLYMARKET"},
 		BestAsks:     []float64{0.2, 0.5},
 		AskSizes:     []float64{500, 500},
-		MaxOrderQty:  200,
+		MaxOrderQty:  400,
 		AmountLimits: AmountLimits{FBMinStake: 10},
 	}
 	chk := CheckOrderSize(in)

@@ -76,8 +76,8 @@ type Params struct {
 	PredictSlippage       float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
 	FillShareMismatchPct  float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount         int64   // 进程实盘下单次数上限；≤0 不限制
-	FBMinStake            float64 // FB 单笔最小本金（0=代码默认 10；Poly 最小 $1 为常量）
-	MaxOrderAmount        float64 // 单笔最大投入。0=不限制。Poly 花费和 FB 本金都不超过它
+	FBMinStake            float64 // FB 最小本金，美元。下单时 ×6.6 换成人民币。0=代码默认 10 美元
+	MaxOrderAmount        float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
 	SimOrdersEnabled      bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
 	GlobalFireLockEnabled bool    // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
 	FireMinIntervalSec    float64 // 两次 Fire 最小间隔（秒）；0=不限制

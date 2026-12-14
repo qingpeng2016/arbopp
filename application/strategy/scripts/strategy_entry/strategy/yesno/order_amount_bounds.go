@@ -12,7 +12,15 @@ import (
 // AmountLimits 平台金额规则（Poly 最小名义为代码常量；FB 最小本金和单笔最大投入可配置）。
 type AmountLimits struct {
 	FBMinStake     float64
-	MaxOrderAmount float64 // 单笔最大投入。0=不限制。Poly 为美元花费，FB 为本金。
+	MaxOrderAmount float64 // 单笔最大投入，美元。0=不限制。FB 下单前乘 6.6 换成人民币本金。
+}
+
+func (a AmountLimits) fbMinStakeCNY() float64 {
+	return broker.FBStakeCNY(a.fbMinStake())
+}
+
+func (a AmountLimits) fbMaxStakeCNY() float64 {
+	return broker.FBStakeCNY(a.MaxOrderAmount)
 }
 
 func (a AmountLimits) fbMinStake() float64 {
@@ -46,9 +54,9 @@ func LegNetQtyBounds(platform string, buyYes bool, limitPx float64, amt AmountLi
 		if !(odds > 1) {
 			return 0, maxNet
 		}
-		minNet = FBMinNetQtyForStake(amt.fbMinStake(), odds)
+		minNet = FBMinNetQtyForStake(amt.fbMinStakeCNY(), odds)
 		if amt.MaxOrderAmount > 0 {
-			maxNet = FBMaxNetQtyForStake(amt.MaxOrderAmount, odds)
+			maxNet = FBMaxNetQtyForStake(amt.fbMaxStakeCNY(), odds)
 		}
 	case appcommon.PlatformPolymarket:
 		if amt.MaxOrderAmount > 0 {
