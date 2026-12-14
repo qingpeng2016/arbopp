@@ -160,6 +160,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().MaxOrderAmount
 		},
+		FBSaleOpen: w.fbSaleOpenForFire,
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {
 				return 0, 0

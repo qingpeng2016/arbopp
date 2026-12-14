@@ -22,6 +22,9 @@ const fbSaleProbeTimeout = 2 * time.Second
 // fbSaleGateInterval 各场并行复检封盘。一轮回来后至少再隔这么久。整轮 reconcile 仍是 20s。
 const fbSaleGateInterval = 200 * time.Millisecond
 
+// fbPreFireSaleTimeout 下单前再确认一次开盘。超时按未确认，两边都不发。
+const fbPreFireSaleTimeout = 500 * time.Millisecond
+
 type fbSaleGate struct {
 	mu        sync.Mutex
 	closed    map[string]bool    // map_key → 上次判定为封盘
@@ -164,6 +167,38 @@ func (e *Entry) sweepFBSaleGate(ctx context.Context) {
 		}(it)
 	}
 	wg.Wait()
+}
+
+// fbSaleOpenForFire 下单前打一次报价。只有 ss==1 才允许随后并发发两腿。
+func (w *watch) fbSaleOpenForFire(outcomeIndex int) (bool, error) {
+	if w == nil || w.entry == nil || outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
+		return false, fmt.Errorf("fb sale check unavailable")
+	}
+	sel, ok := fbSelection(&w.Outcomes[outcomeIndex])
+	if !ok {
+		return false, fmt.Errorf("fb selection missing")
+	}
+	sess := w.entry.FBUserSession()
+	if !sess.Ready() {
+		return false, fmt.Errorf("fb user token is not ready")
+	}
+	parent := w.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	cctx, cancel := context.WithTimeout(parent, fbPreFireSaleTimeout)
+	defer cancel()
+	start := time.Now()
+	open, err := broker.FBUserSelectionsSaleOpen(cctx, sess.APIBase, sess.Token, []httpentity.FBSelection{sel})
+	logger.InfoZ(parent, "strategy_entry-fb-prefire-sale",
+		zap.String("map_key", w.MapKey),
+		zap.Int("outcome_index", outcomeIndex),
+		zap.Int64("market_id", sel.MarketID),
+		zap.Int("selection", sel.Type),
+		zap.Bool("open", open && err == nil),
+		zap.Duration("elapsed", time.Since(start)),
+		zap.Error(err))
+	return open, err
 }
 
 // probeFBSale 用和封盘检查同一条实时报价判断是否开售，并带回 smin/smax。

@@ -117,6 +117,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
+	fbSaleSkip := ""
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -130,7 +131,14 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
+				if skip := yesno.FBSaleSkipReason(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); skip != "" {
+					fbSaleSkip = skip
+					if tradeMock {
+						r.w.ReleaseMockFire()
+					} else {
+						yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
+					}
+				} else if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 					yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
 					orderCapHit = true
 				} else if !yesno.TryReserveFireInterval(&r.w.Ops) {
@@ -239,6 +247,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
+		case fbSaleSkip != "" && sameTriple(p, tradePick):
+			reason = fbSaleSkip
 		default:
 			reason = "not_selected_for_order"
 		}

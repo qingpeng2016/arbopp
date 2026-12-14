@@ -3,6 +3,7 @@ package yesno
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,8 +22,8 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 	t.Setenv("RUN_NODE", "ALL")
 	logger.NewLogger("strategy-test", t.TempDir(), zap.ErrorLevel)
 	tests := []struct {
-		name      string
-		reason    string
+		name        string
+		reason      string
 		maxOrderQty float64
 		canTrade    bool
 		lock        bool
@@ -88,9 +89,9 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 					t.Fatalf("unexpected opportunity: %+v", row)
 				}
 				var data struct {
-					Node       string  `json:"node"`
-					Ordered    bool    `json:"ordered"`
-					SkipReason string  `json:"skip_order_reason"`
+					Node       string `json:"node"`
+					Ordered    bool   `json:"ordered"`
+					SkipReason string `json:"skip_order_reason"`
 				}
 				if err := json.Unmarshal([]byte(*row.ExtData), &data); err != nil {
 					t.Fatal(err)
@@ -113,6 +114,29 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestFBSaleSkipReason(t *testing.T) {
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 3}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 1}}
+	if got := FBSaleSkipReason(&watchgroup.Ops{}, fb, poly); got != "" {
+		t.Fatalf("missing check should not block, got %s", got)
+	}
+	ops := &watchgroup.Ops{FBSaleOpen: func(int) (bool, error) { return true, nil }}
+	if got := FBSaleSkipReason(ops, fb, poly); got != "" {
+		t.Fatalf("open market should pass, got %s", got)
+	}
+	ops.FBSaleOpen = func(int) (bool, error) { return false, nil }
+	if got := FBSaleSkipReason(ops, poly, fb); got != "fb_sale_closed" {
+		t.Fatalf("closed=%s", got)
+	}
+	ops.FBSaleOpen = func(int) (bool, error) { return false, errors.New("down") }
+	if got := FBSaleSkipReason(ops, fb); got != "fb_sale_check_failed" {
+		t.Fatalf("error=%s", got)
+	}
+	if got := FBSaleSkipReason(ops, poly); got != "" {
+		t.Fatalf("non-fb=%s", got)
 	}
 }
 

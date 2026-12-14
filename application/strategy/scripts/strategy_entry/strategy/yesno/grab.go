@@ -1,6 +1,7 @@
 package yesno
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -197,6 +198,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
+	fbSaleSkip := ""
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -210,7 +212,14 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
+				if skip := FBSaleSkipReason(&r.w.Ops, tradePick.Yes, tradePick.No); skip != "" {
+					fbSaleSkip = skip
+					if tradeMock {
+						r.w.ReleaseMockFire()
+					} else {
+						ReleaseMapKeyFire(&r.w.Ops, mapKey)
+					}
+				} else if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 					ReleaseMapKeyFire(&r.w.Ops, mapKey)
 					orderCapHit = true
 				} else if !TryReserveFireInterval(&r.w.Ops) {
@@ -327,6 +336,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
+		case fbSaleSkip != "" && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
+			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes:
+			reason = fbSaleSkip
 		default:
 			reason = "not_selected_for_order"
 		}
@@ -351,6 +363,26 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 }
 
 type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }
+
+// FBSaleSkipReason 有 FB 腿且注入了下单前检测时，未确认开盘就返回跳过原因。
+func FBSaleSkipReason(ops *watchgroup.Ops, legs ...ExecSide) string {
+	if ops == nil || ops.FBSaleOpen == nil {
+		return ""
+	}
+	for _, leg := range legs {
+		if !strings.EqualFold(leg.Platform, appcommon.PlatformFB) {
+			continue
+		}
+		open, err := ops.FBSaleOpen(leg.Index)
+		if err != nil {
+			return "fb_sale_check_failed"
+		}
+		if !open {
+			return "fb_sale_closed"
+		}
+	}
+	return ""
+}
 
 func fbMockPairKey(p FilledPick) watchgroup.HitKey {
 	return watchgroup.HitKey{Kind: "fb_mock_" + strategyTypeYesNo, Indices: [3]int{p.Yes.Index, p.No.Index}}

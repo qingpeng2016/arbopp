@@ -61,7 +61,9 @@ type Ops struct {
 	OrderCountSnapshot func() (placed, max int64)
 	SendOnOutcome      LegSender
 	SendMockOnOutcome  LegSender
-	FlattenOnOutcome   func(outcomeIndex int, boughtYes bool, mine, other float64)
+	// FBSaleOpen 下单前确认这个 FB outcome 仍开盘。false 或 error 时两边都不发。
+	FBSaleOpen       func(outcomeIndex int) (open bool, err error)
+	FlattenOnOutcome func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。
