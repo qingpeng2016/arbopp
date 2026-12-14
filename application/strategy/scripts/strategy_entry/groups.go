@@ -474,12 +474,16 @@ func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) (
 	if err != nil {
 		return nil, 0, err
 	}
+	names, err := loadWatchCategoryNames(ctx, d.ConfigStrategyRepo)
+	if err != nil {
+		return nil, 0, err
+	}
 	fixtures, err := marketmap.LoadVerifiedFixturesForStrategy(ctx, d.MarketRepo, d.PlatformRepo, d.IncludeFB)
 	if err != nil {
 		return nil, 0, err
 	}
 	for id, fixture := range fixtures {
-		if !filter.allows(fixture) {
+		if !filter.allows(fixture) || !watchCategoryNamesAllow(names, fixture) {
 			delete(fixtures, id)
 		}
 	}

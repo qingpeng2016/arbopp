@@ -142,6 +142,72 @@ func TestLoadWatchGroupsCategoryReadError(t *testing.T) {
 	}
 }
 
+type categoryConfigRepo struct {
+	repository.ConfigStrategyRepo
+	value string
+	found bool
+	err   error
+}
+
+func (r categoryConfigRepo) FindOne(_ context.Context, _ *gorm.DB, where map[string]interface{}, _ string) (entity.ConfigStrategy, error) {
+	if r.err != nil {
+		return entity.ConfigStrategy{}, r.err
+	}
+	if !r.found || where["item_key = ?"] != configKeyWatchCategories {
+		return entity.ConfigStrategy{}, gorm.ErrRecordNotFound
+	}
+	return entity.ConfigStrategy{GroupName: "strategy_entry", ItemKey: configKeyWatchCategories, ItemValue: r.value, IsEnabled: 1}, nil
+}
+
+func TestParseWatchCategoryNames(t *testing.T) {
+	for _, raw := range []string{"", "  ", "[]", "{}"} {
+		names, err := parseWatchCategoryNames(raw)
+		if err != nil || len(names) != 0 {
+			t.Fatalf("%q => %#v %v", raw, names, err)
+		}
+	}
+	names, err := parseWatchCategoryNames(" Football, basketball ，Tennis ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"football", "basketball", "tennis"} {
+		if _, ok := names[want]; !ok {
+			t.Fatalf("missing %s in %#v", want, names)
+		}
+	}
+	names, err = parseWatchCategoryNames(`["Football"]`)
+	if err != nil || len(names) != 1 {
+		t.Fatalf("json array %#v %v", names, err)
+	}
+	if _, err = parseWatchCategoryNames(`{"Sports":`); err == nil {
+		t.Fatal("bad JSON must fail")
+	}
+}
+
+func TestLoadWatchGroupsConfiguredCategories(t *testing.T) {
+	sports, crypto := "Sports", "Crypto"
+	football, tennis := "Football", "Tennis"
+	a, b := "a", "b"
+	now := time.Now().UTC().Format(time.RFC3339)
+	fixtures := []entity.Market{
+		{ID: 1, Platform: "POLYMARKET", Category: &sports, SubCategory: &football, MapKey: &a, MapVerified: 1, EventStartTime: &now},
+		{ID: 2, Platform: "SXBET", Category: &sports, SubCategory: &football, MapKey: &a, MapVerified: 1, EventStartTime: &now},
+		{ID: 3, Platform: "POLYMARKET", Category: &sports, SubCategory: &tennis, MapKey: &b, MapVerified: 1, EventStartTime: &now},
+		{ID: 4, Platform: "SXBET", Category: &crypto, SubCategory: &tennis, MapKey: &b, MapVerified: 1, EventStartTime: &now},
+	}
+	groups, _, err := loadWatchGroups(t.Context(), WatchGroupDeps{
+		MarketRepo:         categoryMarketRepo{rows: fixtures},
+		OutcomeRepo:        &categoryOutcomeRepo{},
+		ConfigStrategyRepo: categoryConfigRepo{found: true, value: "Football"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].MapKey != a {
+		t.Fatalf("groups=%v", groups)
+	}
+}
+
 func TestLoadWatchGroupsRejectsMalformedCategoryJSON(t *testing.T) {
 	text := `{"Sports":"Football"}`
 	_, _, err := loadWatchGroups(t.Context(), WatchGroupDeps{

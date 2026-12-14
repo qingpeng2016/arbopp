@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"gorm.io/gorm"
@@ -16,6 +17,8 @@ import (
 const (
 	thresholdWatchCategories = "strategy_watch_categories"
 	legacyWatchSubCategories = "strategy_watch_sub_categories"
+	// config_strategy.strategy_entry.watch_categories。空=全部；逗号分隔 category 或 sub_category。
+	configKeyWatchCategories = "watch_categories"
 )
 
 type watchCategoryFilter struct {
@@ -93,6 +96,77 @@ func legacyWatchCategoryValues(row persistententity.ConfigStrategyThreshold) []s
 		}
 	}
 	return values
+}
+
+// loadWatchCategoryNames 读 config_strategy.strategy_entry.watch_categories。
+// 没有这行、未启用、或值为空，都表示不限制分类。
+func loadWatchCategoryNames(ctx context.Context, repo persistentrepo.ConfigStrategyRepo) (map[string]struct{}, error) {
+	if repo == nil {
+		return nil, nil
+	}
+	row, err := repo.FindOne(ctx, nil, map[string]interface{}{
+		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
+		"item_key = ?":   configKeyWatchCategories,
+		"is_enabled = ?": 1,
+	}, "")
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", configKeyWatchCategories, err)
+	}
+	return parseWatchCategoryNames(row.ItemValue)
+}
+
+func parseWatchCategoryNames(raw string) (map[string]struct{}, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var items []string
+	switch raw[0] {
+	case '[':
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			return nil, fmt.Errorf("read %s: %w", configKeyWatchCategories, err)
+		}
+	case '{':
+		var rules map[string][]string
+		if err := json.Unmarshal([]byte(raw), &rules); err != nil {
+			return nil, fmt.Errorf("read %s: %w", configKeyWatchCategories, err)
+		}
+		for category, subs := range rules {
+			items = append(items, category)
+			items = append(items, subs...)
+		}
+	default:
+		items = strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '，' || r == ';' || r == '；' || r == '\n'
+		})
+	}
+	names := make(map[string]struct{})
+	for _, item := range items {
+		item = strings.ToLower(strings.TrimSpace(item))
+		if item != "" {
+			names[item] = struct{}{}
+		}
+	}
+	return names, nil
+}
+
+func watchCategoryNamesAllow(names map[string]struct{}, fixture persistententity.Market) bool {
+	if len(names) == 0 {
+		return true
+	}
+	for _, value := range []string{deref(fixture.Category), deref(fixture.SubCategory)} {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" {
+			continue
+		}
+		if _, ok := names[value]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func readWatchCategoryConfig(ctx context.Context, repo persistentrepo.ConfigStrategyThresholdRepo, key string) (persistententity.ConfigStrategyThreshold, error) {
