@@ -299,8 +299,9 @@ func TestFBQuoteSelectionLimits(t *testing.T) {
 	open := 1
 	q := httpentity.FBSelectionQuote{MarketID: 321, SaleStatus: &open, MinStake: json.Number("2.5"), MaxStake: json.Number("7.5"), Option: &httpentity.FBOption{Type: 1, Odds: "2.5"}}
 	asks, minQty := fbAsk(&q)
-	if len(asks) != 1 || math.Abs(asks[0].Price-.4) > 1e-10 || asks[0].Size != 18.75 || minQty != 6.25 {
-		t.Fatalf("asks=%v min=%f", asks, minQty)
+	wantMin := 2.5 / fbSMinCNYPerUSD * 2.5
+	if len(asks) != 1 || math.Abs(asks[0].Price-.4) > 1e-10 || asks[0].Size != 18.75 || math.Abs(minQty-wantMin) > 1e-9 {
+		t.Fatalf("asks=%v min=%f want %f", asks, minQty, wantMin)
 	}
 	q.Option.Odds = "-999"
 	if asks, _ := fbAsk(&q); len(asks) > 0 {
