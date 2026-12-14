@@ -10,7 +10,7 @@ import (
 // 口径：
 //   - BestAsks[i]：平台 i 下单限价（= 该腿 best_ask）
 //   - AskSizes[i]：该限价档挂单份额（平台原始份额）
-//   - MaxOrderQty：config max_order_qty（净兑付份额上限）
+//   - MaxOrderQty：config max_order_qty（净兑付份额上限）。0=不限制，只按金额和深度。
 //   - 下限由各腿平台金额规则在 ResolveNetQtyBand 中推导
 type OrderSizeCheckInput struct {
 	Platforms    []string
@@ -84,10 +84,6 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			"ask_sizes_len": len(in.AskSizes),
 		})
 	}
-	if !(in.MaxOrderQty > 0) {
-		return fail("order_qty_config_invalid", nil)
-	}
-
 	minPrice := math.Inf(1)
 	minQtyAtAsk := math.Inf(1)
 	for i := 0; i < n; i++ {

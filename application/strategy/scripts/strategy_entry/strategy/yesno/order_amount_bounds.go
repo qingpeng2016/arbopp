@@ -134,16 +134,19 @@ func PolyMaxNetQtyForBuyUSDC(maxUSDC, limitPx float64) float64 {
 	return lo
 }
 
-// ResolveNetQtyBand 在 max_order_qty、盘口深度、各腿平台金额规则下求可下单 qty 区间。
-// 下限仅来自各腿平台规则（无配置 min_order_qty）；上限为 max_order_qty 与深度。
+// ResolveNetQtyBand 在盘口深度和各腿金额规则下求可下单 qty 区间。
+// max_order_qty>0 时再加一道份额上限；0 表示不限制份额，只按金额和深度。
 func ResolveNetQtyBand(in OrderSizeCheckInput) (qtyLow, qtyHigh float64, ok bool, failReason string) {
 	n := len(in.BestAsks)
-	if n == 0 || len(in.AskSizes) != n || !(in.MaxOrderQty > 0) {
+	if n == 0 || len(in.AskSizes) != n {
 		return 0, 0, false, "invalid_legs"
 	}
 	amt := in.AmountLimits
 	qtyLow = 0
-	qtyHigh = in.MaxOrderQty
+	qtyHigh = math.Inf(1)
+	if in.MaxOrderQty > 0 {
+		qtyHigh = in.MaxOrderQty
+	}
 
 	minQtyAtAsk := math.Inf(1)
 	for i := 0; i < n; i++ {

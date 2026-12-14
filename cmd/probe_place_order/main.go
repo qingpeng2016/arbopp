@@ -159,7 +159,7 @@ func main() {
 
 	sizeIn := yesno.OrderSizeCheckInput{
 		Platforms: platforms, BestAsks: asks, AskSizes: sizes,
-		MaxOrderQty: params.MaxOrderQty,
+		MaxOrderQty:  params.MaxOrderQty,
 		AmountLimits: yesno.AmountLimits{FBMinStake: params.FBMinStake},
 	}
 	if len(sides) == 2 {
@@ -177,11 +177,6 @@ func main() {
 	if !chk.OK {
 		os.Exit(1)
 	}
-	if params.MaxOrderQty <= 0 {
-		fmt.Fprintln(os.Stderr, "max_order_qty 未配置，拒绝发单")
-		os.Exit(1)
-	}
-
 	fmt.Printf("\ndry_run=%v live=%v net_qty=%.6f max_order_qty=%.4f fb_min_stake=%.4f\n", !*live, *live, chk.Qty, params.MaxOrderQty, params.FBMinStake)
 	if !*live {
 		fmt.Println("未发单（加 -live 才会调用 broker.SendOnOutcome）")

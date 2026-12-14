@@ -70,7 +70,7 @@ const (
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
 	MaxCost               float64
-	MaxOrderQty           float64
+	MaxOrderQty           float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
 	OneX2YesMax           float64
 	OneX2NoMax            float64
 	PredictSlippage       float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps

@@ -64,6 +64,27 @@ func TestMaxOrderAmount14CapsBothLegs(t *testing.T) {
 	}
 }
 
+func TestMaxOrderAmountCapsWhenShareLimitUnset(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.5, 0.4},
+		AskSizes:     []float64{500, 500},
+		PriceOnly:    []bool{true, false},
+		LegBuyYes:    []bool{true, false},
+		AmountLimits: AmountLimits{FBMinStake: 1, MaxOrderAmount: 14},
+	}
+	chk := CheckOrderSize(in)
+	if !chk.OK {
+		t.Fatalf("expected amount cap, %+v", chk)
+	}
+	if polyBuyNotionalUSDC(0.4, chk.Qty) > 14+1e-9 {
+		t.Fatalf("poly notional %.4f qty %.4f", polyBuyNotionalUSDC(0.4, chk.Qty), chk.Qty)
+	}
+	if chk.Qty > 40 {
+		t.Fatalf("qty %.4f should follow the $14 poly cap", chk.Qty)
+	}
+}
+
 func TestMaxOrderAmountSkipsWhenPolyWouldExceed(t *testing.T) {
 	in := OrderSizeCheckInput{
 		Platforms:    []string{"FB", "POLYMARKET"},
