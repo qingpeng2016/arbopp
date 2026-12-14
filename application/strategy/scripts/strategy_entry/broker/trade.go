@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -48,15 +49,18 @@ func newClientOrderID() string {
 	return "se" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
-// SendPoly 向 Polymarket 发 LIMIT + FAK；下单后尽量 GetOrder 取 size_matched。
+// polyConfirmWait 下单已受理后，查到成交、撤余或拒单再返回。
+// 和 FB 一样在本腿的协程里轮询，不占用另一条腿。
+const polyConfirmWait = 60 * time.Second
+
+// SendPoly 向 Polymarket 发 LIMIT + FAK，然后轮询到终态再返回成交量。
 func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price, qty float64, buy, neg bool) (watchgroup.SendResult, error) {
 	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
 	if poly == nil || token == "" || qty <= 0 || !cred.OK {
 		return out, nil
 	}
 	preAPI := time.Now().UnixMilli()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
+	placeCtx, placeCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	req := httpentity.PlaceOrderReq{
 		TokenID:    token,
 		Side:       cryptoPredictionEnum.OrderSideBuy,
@@ -70,37 +74,120 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 		req.Side = cryptoPredictionEnum.OrderSideSell
 		req.LimitPrice = "0.01"
 	}
-	resp, err := poly.PlaceOrder(ctx, req, cred.Account)
+	resp, err := poly.PlaceOrder(placeCtx, req, cred.Account)
+	placeCancel()
+	var placeErr error
 	if err != nil || resp == nil {
 		if err == nil {
 			err = errEmptyOrder
 		}
-		// FAK 400 常仍带 orderID，留给 order_fill_sync 回查 size_matched。
+		placeErr = err
+		// FAK 400 常仍带 orderID，订单可能已经吃到，不能把这次错误当成终态。
 		if oid := orderIDFromErrMsg(err.Error()); oid != "" {
 			out.PlatformOrderID = oid
 		}
+	} else {
+		out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
+	}
+	if out.PlatformOrderID == "" {
 		known := time.Now().UnixMilli()
 		out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
-		return out, err
+		return out, placeErr
 	}
-	out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
-	fill := 0.0
-	switch strings.ToLower(string(resp.Status)) {
-	case "filled", "matched":
-		fill = qty
-	}
-	// 下单响应无成交量：立刻查单拿 size_matched（部分成交也能拿到）。
-	if out.PlatformOrderID != "" {
-		if detail, err2 := poly.GetOrderById(ctx, httpentity.GetOrderReq{OrderID: out.PlatformOrderID}, cred.Account); err2 == nil && detail != nil {
-			if m := book.ParseNum(detail.Order.SizeMatched); m > 0 {
-				fill = m
-			}
-		}
-	}
+	fill, terminal := polyPollFill(context.Background(), poly, cred, token, out.PlatformOrderID)
 	out.Fill = fill
 	known := time.Now().UnixMilli()
 	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
-	return out, nil
+	if fill > 0 || terminal {
+		return out, nil
+	}
+	if placeErr != nil {
+		return out, fmt.Errorf("poly order pending confirm: %s: %w", out.PlatformOrderID, placeErr)
+	}
+	return out, fmt.Errorf("poly order pending confirm: %s", out.PlatformOrderID)
+}
+
+// polyPollFill 立刻查一次，之后每 400ms 再查，直到成交、撤余或超时。
+// 滚球 FAK 经常先回 delayed，马上 GetOrder 是空的，这时还不能当未成交。
+func polyPollFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyCreds, token, orderID string) (fill float64, terminal bool) {
+	if poly == nil || strings.TrimSpace(orderID) == "" {
+		return 0, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, polyConfirmWait)
+	defer cancel()
+	var tick *time.Timer
+	var seen float64
+	for {
+		got, status := polyReadFill(cctx, poly, cred, token, orderID)
+		if got > seen {
+			seen = got
+		}
+		matched, dead := polyOrderTerminal(status)
+		if dead || (matched && seen > 0) {
+			return seen, true
+		}
+		if cctx.Err() != nil {
+			return seen, false
+		}
+		if tick == nil {
+			tick = time.NewTimer(400 * time.Millisecond)
+		} else {
+			tick.Reset(400 * time.Millisecond)
+		}
+		select {
+		case <-cctx.Done():
+			tick.Stop()
+			return seen, false
+		case <-tick.C:
+		}
+	}
+}
+
+func polyOrderTerminal(status string) (matched, dead bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "filled", "matched":
+		return true, false
+	case "unmatched", "canceled", "cancelled", "expired", "failed":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func polyReadFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyCreds, token, orderID string) (fill float64, status string) {
+	detail, err := poly.GetOrderById(ctx, httpentity.GetOrderReq{OrderID: orderID}, cred.Account)
+	if err == nil && detail != nil {
+		fill = book.ParseNum(detail.Order.SizeMatched)
+		status = strings.TrimSpace(string(detail.Order.Status))
+	}
+	if fill > 0 {
+		return fill, status
+	}
+	traded := polyTradeFill(ctx, poly, cred, token, orderID)
+	if traded > fill {
+		fill = traded
+	}
+	return fill, status
+}
+
+func polyTradeFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyCreds, token, orderID string) float64 {
+	resp, err := poly.GetTrades(ctx, httpentity.GetTradesReq{TokenID: token, Limit: 100}, cred.Account)
+	if err != nil || resp == nil {
+		return 0
+	}
+	var sum float64
+	for _, tr := range resp.Trades {
+		if !strings.EqualFold(strings.TrimSpace(tr.TakerOrderID), orderID) {
+			continue
+		}
+		if sz := book.ParseNum(tr.Size); sz > 0 {
+			sum += sz
+		}
+	}
+	if math.IsNaN(sum) || math.IsInf(sum, 0) || sum < 0 {
+		return 0
+	}
+	return sum
 }
 
 // SendKalshi 向 Kalshi 发 IOC。
