@@ -6,6 +6,7 @@ import (
 )
 
 type PolymarketRepo interface {
+	MarketProtocol(ctx context.Context, conditionID string) (string, error)
 	// GetMarketByMarketId 通过市场ID，获取市场信息
 	GetMarketByMarketId(ctx context.Context, req entity.GetMarketRequest) (*entity.Market, error)
 

@@ -69,6 +69,7 @@ const (
 
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
+	repair                repairLimits
 	MaxCost               float64
 	MaxOrderQty           float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
 	OneX2YesMax           float64
@@ -146,6 +147,16 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p.MaxOrderQty = e.threshold(ctx, thresholdMaxOrderQty)
 	p.FBMinStake = e.threshold(ctx, thresholdFBMinStake)
 	p.MaxOrderAmount = e.threshold(ctx, thresholdMaxOrderAmount)
+	if e.threshold(ctx, "fb_poly_repair_enabled") == 1 {
+		p.repair = repairLimits{
+			lossUSD:     e.threshold(ctx, "fb_poly_repair_max_loss_usd"),
+			slip:        e.threshold(ctx, "fb_poly_repair_max_slip"),
+			notionalUSD: e.threshold(ctx, "fb_poly_repair_max_notional_usd"),
+		}
+		if p.MaxOrderAmount > 0 {
+			p.repair.notionalUSD = min(p.repair.notionalUSD, p.MaxOrderAmount)
+		}
+	}
 	p.OneX2YesMax = e.threshold(ctx, threshold1X2YesMax)
 	p.OneX2NoMax = e.threshold(ctx, threshold1X2NoMax)
 	if v := e.threshold(ctx, thresholdPredictSlippage); v > 0 {

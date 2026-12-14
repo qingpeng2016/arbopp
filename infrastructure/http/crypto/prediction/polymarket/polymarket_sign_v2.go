@@ -290,7 +290,12 @@ func (p *Polymarket) computeOrderAmountsV2(orderData map[string]interface{}) (
 	isMarket := priceStr == ""
 
 	var size, usdcAmountDecimal *big.Int
-	if isMarket {
+	if orderData["protected"] == true {
+		size, usdcAmountDecimal, err = entity.ProtectedAmounts(sizeStr, priceStr, sideStr == "BUY")
+		if err != nil {
+			return "", 0, nil, nil, nil, err
+		}
+	} else if isMarket {
 		if sideStr == "BUY" {
 			if amountStr == "" {
 				return "", 0, nil, nil, nil, fmt.Errorf("市价买单必须提供 amount")

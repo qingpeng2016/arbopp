@@ -10,14 +10,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	apphttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
 )
 
 // TestPolyPublicAndAccountHTTPContracts exercises the public HTTP surface against local servers only.
 // Private CLOB requests sign with a throwaway private key; no exchange account is contacted.
 func TestPolyPublicAndAccountHTTPContracts(t *testing.T) {
+	if logger.GetLogger() == nil {
+		logger.NewLogger("poly-contract", t.TempDir(), 2)
+	}
 	seen := map[string]int{}
 	clob := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen[r.Method+" "+r.URL.Path]++
@@ -122,6 +127,14 @@ func TestPolyPublicAndAccountHTTPContracts(t *testing.T) {
 	}, account)
 	if err != nil || placed.OrderID != "order-1" {
 		t.Fatalf("PlaceOrder: %#v err=%v", placed, err)
+	}
+	protected := entity.PlaceOrderReq{TokenID: testTokenID, LimitPrice: "0.41", LimitSize: "15.92", Side: "BUY", OrderType: "FAK", ClobProtocolVersion: "v2", ProtectedUntil: time.Now().Add(-time.Second)}
+	if _, err := p.PlaceOrder(ctx, protected, account); err == nil || seen["POST /orders"] != 1 {
+		t.Fatal("expired order reached POST")
+	}
+	protected.ProtectedUntil = time.Now().Add(time.Second)
+	if _, err := p.PlaceOrder(ctx, protected, account); err != nil || seen["POST /orders"] != 2 || seen["GET /book"] != 0 {
+		t.Fatal("unexpected protected order requests", err, seen)
 	}
 	if _, err := p.GetOrderById(ctx, entity.GetOrderReq{OrderID: "order-1"}, account); err != nil {
 		t.Fatal(err)

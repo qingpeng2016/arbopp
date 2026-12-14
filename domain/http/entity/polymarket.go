@@ -269,15 +269,17 @@ type PlaceOrderRequest struct {
 
 // PlaceOrderReq 下单请求（CLOB 单笔/限价市价）
 type PlaceOrderReq struct {
-	TokenID      string                         `json:"token_id"`      // 代币ID
-	LimitPrice   string                         `json:"limit_price"`   // 限价单价格
-	LimitSize    string                         `json:"limit_size"`    // 限价单数量
-	MarketAmount string                         `json:"market_amount"` // 市价单金额（买入时使用）
-	MarketSize   string                         `json:"market_size"`   // 市价单数量（卖出时使用）
-	Side         prediction.OrderSide           `json:"side"`          // 买卖方向: BUY/SELL
-	OrderType    prediction.PolymarketOrderType `json:"order_type"`    // 订单类型: GTC/GTD/FOK/FAK
-	PostOnly     bool                           `json:"post_only"`     // 是否只挂单不立即成交
-	NegRisk      bool                           `json:"neg_risk"`      // 是否为 Neg Risk 市场
+	// ProtectedUntil 非零仅用于补救 FAK；签名使用与风控一致的整数金额，过期禁止 POST。
+	ProtectedUntil time.Time                      `json:"-"`
+	TokenID        string                         `json:"token_id"`      // 代币ID
+	LimitPrice     string                         `json:"limit_price"`   // 限价单价格
+	LimitSize      string                         `json:"limit_size"`    // 限价单数量
+	MarketAmount   string                         `json:"market_amount"` // 市价单金额（买入时使用）
+	MarketSize     string                         `json:"market_size"`   // 市价单数量（卖出时使用）
+	Side           prediction.OrderSide           `json:"side"`          // 买卖方向: BUY/SELL
+	OrderType      prediction.PolymarketOrderType `json:"order_type"`    // 订单类型: GTC/GTD/FOK/FAK
+	PostOnly       bool                           `json:"post_only"`     // 是否只挂单不立即成交
+	NegRisk        bool                           `json:"neg_risk"`      // 是否为 Neg Risk 市场
 	// ClobProtocolVersion CLOB GET /markets/{conditionId} 的 version（如 "v2"=Protocol V2，签名走 Exchange V3）。空则下单前自动解析。
 	ClobProtocolVersion string `json:"clob_protocol_version,omitempty"`
 	IsMarket            bool   `json:"is_market"` // 是否为市价单

@@ -41,9 +41,9 @@ const (
 	ctfExchangeAddress        = "0xE111180000d2663C0091e4f400237545B87B996B"
 	negRiskCTFExchangeAddress = "0xe2222d279d744050d28e00520010520000310F59"
 	// Protocol V2 市场（CLOB /markets version=v2）结算走 Exchange V3，EIP-712 domain version 为 "3"。
-	ctfExchangeV3Address     = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
-	eip712ExchangeDomainV3   = "3"
-	zeroBytes32              = "0x0000000000000000000000000000000000000000000000000000000000000000"
+	ctfExchangeV3Address   = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+	eip712ExchangeDomainV3 = "3"
+	zeroBytes32            = "0x0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 type OrderConditionType string
@@ -151,6 +151,12 @@ func (p *Polymarket) PlaceOrder(ctx context.Context, req entity.PlaceOrderReq, p
 	if builderCode := strings.TrimSpace(req.BuilderCode); builderCode != "" {
 		orderData["builder"] = builderCode
 	}
+	if !req.ProtectedUntil.IsZero() {
+		if req.IsMarket || req.OrderType != polyenum.PolymarketOrderTypeFAK || strings.TrimSpace(req.ClobProtocolVersion) == "" || !time.Now().Before(req.ProtectedUntil) {
+			return nil, fmt.Errorf("invalid or stale protected FAK")
+		}
+		orderData["protected"] = true
+	}
 
 	// sig_type=3（POLY_1271 / V2 Deposit Wallet）走独立的 POST /order 单对象报文；
 	// 老账号路径保持不变，避免新逻辑影响存量账号。
@@ -183,6 +189,9 @@ func (p *Polymarket) PlaceOrder(ctx context.Context, req entity.PlaceOrderReq, p
 	headers, err := p.buildAuthHeaders(ctx, "POST", "/orders", polymarketAccount, bodyJSONStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build auth headers: %w", err)
+	}
+	if !req.ProtectedUntil.IsZero() && !time.Now().Before(req.ProtectedUntil) {
+		return nil, fmt.Errorf("protected FAK expired before POST")
 	}
 	resp, err := p.client.Post(ctx, api, nil, headers, string(bodyJSON))
 	p.checkTimeoutAndAlert(ctx, startTime, "PlaceOrder")
@@ -288,6 +297,9 @@ func (p *Polymarket) placeOrderV2(
 	headers, err := p.buildAuthHeaders(ctx, "POST", v2Path, polymarketAccount, bodyJSONStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build V2 auth headers: %w", err)
+	}
+	if !req.ProtectedUntil.IsZero() && !time.Now().Before(req.ProtectedUntil) {
+		return nil, fmt.Errorf("protected FAK expired before POST")
 	}
 	resp, err := p.client.Post(ctx, api, nil, headers, bodyJSONStr)
 	p.checkTimeoutAndAlert(ctx, startTime, "PlaceOrderV2")
@@ -1569,7 +1581,12 @@ func (p *Polymarket) signOrder(ctx context.Context, orderData map[string]interfa
 	amountStr, _ := orderData["amount"].(string)
 	isMarket := priceStr == ""
 	var size, usdcAmountDecimal *big.Int
-	if isMarket {
+	if orderData["protected"] == true {
+		size, usdcAmountDecimal, err = entity.ProtectedAmounts(sizeStr, priceStr, sideStr == "BUY")
+		if err != nil {
+			return nil, "", err
+		}
+	} else if isMarket {
 		if sideStr == "BUY" {
 			if amountStr == "" {
 				return nil, "", fmt.Errorf("市价买单必须提供 amount")
@@ -1759,21 +1776,26 @@ func (p *Polymarket) resolveClobProtocolVersion(ctx context.Context, req entity.
 }
 
 func (p *Polymarket) clobMarketProtocolVersion(ctx context.Context, conditionID string) string {
+	version, _ := p.MarketProtocol(ctx, conditionID)
+	return version
+}
+
+func (p *Polymarket) MarketProtocol(ctx context.Context, conditionID string) (string, error) {
 	if conditionID == "" {
-		return ""
+		return "", fmt.Errorf("missing condition ID")
 	}
 	api := clobBaseURL + "/markets/" + conditionID
 	resp, err := p.client.Get(ctx, api, nil, nil)
 	if err != nil || resp == nil {
-		return ""
+		return "", fmt.Errorf("market protocol lookup failed: %v", err)
 	}
 	var meta struct {
 		Version string `json:"version"`
 	}
-	if json.Unmarshal(resp.Body(), &meta) != nil {
-		return ""
+	if json.Unmarshal(resp.Body(), &meta) != nil || strings.TrimSpace(meta.Version) == "" {
+		return "", fmt.Errorf("missing market protocol")
 	}
-	return strings.TrimSpace(meta.Version)
+	return strings.TrimSpace(meta.Version), nil
 }
 
 // orderEIP712DomainTypes 是 domain 的 EIP-712 字段定义，单测也用它算 domain separator。
@@ -1939,12 +1961,15 @@ func (p *Polymarket) getFeeRate(ctx context.Context, tokenID string, polymarketA
 	// CLOB /fee-rate 返回 {"base_fee": <bps>}，不是 fee_rate_bps；解析失败或非 200 必须上抛，
 	// 否则调用方会把「查询失败」误当成 0 费率。
 	var feeRateResp struct {
-		BaseFee int64 `json:"base_fee"`
+		BaseFee *int64 `json:"base_fee"`
 	}
 	if err := json.Unmarshal(resp.Body(), &feeRateResp); err != nil {
 		return "", fmt.Errorf("fee-rate parse: %w", err)
 	}
-	return strconv.FormatInt(feeRateResp.BaseFee, 10), nil
+	if feeRateResp.BaseFee == nil || *feeRateResp.BaseFee < 0 {
+		return "", fmt.Errorf("invalid base_fee")
+	}
+	return strconv.FormatInt(*feeRateResp.BaseFee, 10), nil
 }
 
 // GetPolymarketFeeRate exposes the CLOB base fee rate through the repository contract.

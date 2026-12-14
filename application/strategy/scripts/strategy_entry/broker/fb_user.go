@@ -101,7 +101,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 	submitted, err := fbUserPost(cctx, apiBase, token, "/v1/order/bet/singlePass", betBody)
 	now := time.Now().UnixMilli()
-	out.Timing.KnownMS = now
+	out.Timing = watchgroup.LegTiming{ExchangeMS: now, KnownMS: now}
 	if err != nil {
 		out.Pending = true
 		return out, err
@@ -151,7 +151,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 }
 
 // 前台只等短窗口，超时由 order_fill_sync 接手，不重新投注。
-const fbConfirmWait = 5 * time.Second
+const fbConfirmWait = 8 * time.Second
 
 func fbOrderTerminal(st int) bool {
 	return st == 2 || st == 3 || st == 4 || st == 5
@@ -164,7 +164,7 @@ type FBOrderHit struct {
 	Reason string
 }
 
-// LookupFBOrder 只查单。未结算仍在确认时不重复拉历史；拒单可能直接移入已结算。
+// LookupFBOrder 只查单。未结算快照可能仍在确认，已结算列表却已出现拒单。
 func LookupFBOrder(ctx context.Context, apiBase, token, orderID string, history bool) (FBOrderHit, bool) {
 	if orderID == "" || !fbUserBaseOK(apiBase) || token == "" {
 		return FBOrderHit{}, false
@@ -180,9 +180,6 @@ func LookupFBOrder(ctx context.Context, apiBase, token, orderID string, history 
 			if hit, ok := resp.orderByID(orderID); ok {
 				if fbOrderTerminal(hit.Status) {
 					return hit, true
-				}
-				if hit.Status == 0 || hit.Status == 1 {
-					return FBOrderHit{}, false
 				}
 				break
 			}

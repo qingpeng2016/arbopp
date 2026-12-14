@@ -157,7 +157,8 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				open := 1
 				api := &fbStrategyAPI{quotes: []httpentity.FBSelectionQuote{
 					{MarketID: 321, SaleStatus: &open, MinStake: "1", MaxStake: "10", Option: &httpentity.FBOption{Type: 1, Odds: "4"}},
-					{MarketID: 321, SaleStatus: &open, MinStake: "1", MaxStake: "10", Option: &httpentity.FBOption{Type: 2, Odds: "3"}},
+					// 三腿用例 Poly 0.20 最少 5 份，FB 赔率 3 需至少 11 CNY。
+					{MarketID: 321, SaleStatus: &open, MinStake: "1", MaxStake: "12", Option: &httpentity.FBOption{Type: 2, Odds: "3"}},
 				}}
 				api.detailOnly = tc.detailOnly
 				api.details = httpentity.FBMatch{ID: 42, Groups: []httpentity.FBMarketGroup{
@@ -179,6 +180,8 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				e.paramBox.Store(params)
 				e.fbUserBox.Store(FBUserSession{Token: "test-token", APIBase: "https://api.example"})
 				w := newWatch(t.Context(), e, g)
+				// synctest 内不能访问真实网络；模拟报价与发单之间的开盘检查也要隔离。
+				w.Ops.FBSaleOpen = func(int) (bool, error) { return true, nil }
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())
 				} else {
@@ -216,6 +219,11 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					t.Fatalf("incorrect quote requests: %v %v", api.request, api.matchRequests)
 				}
 				if len(orders.rows) != expected {
+					for _, opp := range opps.rows {
+						if opp.ExtData != nil {
+							t.Log(*opp.ExtData)
+						}
+					}
 					t.Fatalf("wanted %d orders, got %d (%d hits)", expected, len(orders.rows), len(opps.rows))
 				}
 				line, healthy := fbHTTPHeartbeat(map[string]group{mk: g}, map[string]*fbHTTPStatus{mk: w.fbHTTP.Load()}, time.Now())
@@ -268,6 +276,9 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 }
 
 func TestEndedFBMatchDropsWatch(t *testing.T) {
+	if logger.GetLogger() == nil {
+		logger.NewLogger("fb-ended-test", t.TempDir(), zap.ErrorLevel)
+	}
 	ended := 0
 	api := &fbStrategyAPI{detailOnly: true, details: httpentity.FBMatch{ID: 42, MatchStatus: &ended}}
 	e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})

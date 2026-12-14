@@ -55,6 +55,7 @@ type Ops struct {
 	TryReserveFireInterval func() bool
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
+	AfterLivePair         func(orders []*persistententity.ArbBinaryOrder)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
 	TryConsumeOrderSlot func() bool
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。

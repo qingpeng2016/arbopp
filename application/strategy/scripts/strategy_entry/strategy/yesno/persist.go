@@ -34,6 +34,7 @@ type PersistGrab struct {
 	LegOrderBooks      func(outcomeIndex int, buyYes bool) string
 	// OnOrdersWritten 实盘写 orders 成功后回调（刷新内存未终态集合）。
 	OnOrdersWritten func(mapKey string)
+	AfterLivePair   func(orders []*persistententity.ArbBinaryOrder)
 	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
 	SimOrders              bool
 	ResolveFireOpportunity watchgroup.FireOpportunityResolver
@@ -56,15 +57,21 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	}
 	title := "strategy_entry 跨所下单"
 	mode := "live"
+	urgent := false
 	if hit.Pick.mockOnly() {
 		title = "strategy_entry FB 模拟成交"
 		mode = "fb_mock"
 	} else if hit.YesSend.Pending || hit.NoSend.Pending {
 		title = "strategy_entry 订单待确认：本场暂停开仓"
+		urgent = (hit.YesFill > 0) != (hit.NoFill > 0)
 	} else if !hit.YesSend.RoutedPeer && !hit.NoSend.RoutedPeer && (hit.YesFill > 0) != (hit.NoFill > 0) {
 		title = "strategy_entry 单边成交：本场暂停开仓，请核对持仓"
+		urgent = true
 	}
-	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, []notification.FieldPair{
+	fields := []notification.FieldPair{
+		{Key: "arb_opp_no", Value: hit.ArbOppNo},
+		{Key: "order_a", Value: hit.YesSend.PlatformOrderID},
+		{Key: "order_b", Value: hit.NoSend.PlatformOrderID},
 		{Key: "mode", Value: mode},
 		{Key: "map_key", Value: mapKey},
 		{Key: "side_a", Value: sideLabel(a.Platform, hit.Pick.YesBuyYes)},
@@ -78,7 +85,11 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "fill_b", Value: strconv.FormatFloat(hit.NoFill, 'f', -1, 64)},
 		{Key: "err_a", Value: errA},
 		{Key: "err_b", Value: errB},
-	})
+	}
+	if urgent {
+		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
+	}
+	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
 }
 
 // EstProfitMaxQtyMinusCost 预计利润 = max(trade_qty) - Σtrade_amount - Σfee。
@@ -263,8 +274,13 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 			// 两腿均 relay：仅对端写 RELAY_IN
 		} else if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
-		} else if d.OnOrdersWritten != nil {
-			d.OnOrdersWritten(mapKey)
+		} else {
+			if d.OnOrdersWritten != nil {
+				d.OnOrdersWritten(mapKey)
+			}
+			if !d.SimOrders && len(orders) == 2 && d.AfterLivePair != nil {
+				d.AfterLivePair(orders)
+			}
 		}
 	}
 	return true

@@ -111,6 +111,9 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		orders[0].StrategyMode == persistententity.StrategyModeWSTaker && (fills[0] > 0) != (fills[1] > 0) {
 		title = "strategy_entry 单边成交：本场暂停开仓"
 		fields = append(fields, notification.FieldPair{Key: "风险", Value: "未自动补单或平仓，请核对实际持仓"})
+		if err := notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields); err != nil {
+			notification.SendErrorLog(ctx, "order_fill_sync-risk-alert", zap.Error(err))
+		}
 	} else if strat == strategyTypeBinary && len(fills) == 2 && fills[0] > 0 && fills[1] > 0 {
 		title = "strategy_entry 双边成交：份额偏差超限"
 		fields = append(fields, notification.FieldPair{Key: "份额差", Value: strconv.FormatFloat(math.Abs(fills[0]-fills[1]), 'f', 6, 64)})
@@ -160,6 +163,16 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 			continue
 		}
 		if len(orders) < 2 {
+			if o := orders[0]; o.StrategyType == "RISK_REPAIR" && o.NotifySent == 0 {
+				err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, "单边补救终态："+o.Action+" "+o.Status, []notification.FieldPair{
+					{Key: "map_key", Value: o.MapKey}, {Key: "补救单", Value: no}, {Key: "order_id", Value: o.PlatformOrderID},
+					{Key: "委托份额", Value: o.Qty.String()}, {Key: "成交份额", Value: o.TradeQty.String()},
+					{Key: "注意", Value: "本场仍暂停，请核对净持仓"},
+				})
+				if err != nil {
+					continue
+				}
+			}
 			_ = s.orderRepo.MarkNotifySentByArbOppNo(ctx, no)
 			continue
 		}

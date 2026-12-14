@@ -51,10 +51,21 @@ func newClientOrderID() string {
 
 // polyConfirmWait 下单已受理后，查到成交、撤余或拒单再返回。
 // 和 FB 一样在本腿的协程里轮询，不占用另一条腿。
-const polyConfirmWait = 5 * time.Second
+const polyConfirmWait = 8 * time.Second
 
 // SendPoly 向 Polymarket 发 LIMIT + FAK，然后轮询到终态再返回成交量。
 func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price, qty float64, buy, neg bool) (watchgroup.SendResult, error) {
+	return sendPoly(poly, cred, token, price, qty, buy, neg, "", time.Time{})
+}
+
+func SendProtectedPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price, qty float64, buy, neg bool, version string, until time.Time) (watchgroup.SendResult, error) {
+	if !until.After(time.Now()) || version == "" {
+		return watchgroup.SendResult{}, fmt.Errorf("missing or expired protected quote")
+	}
+	return sendPoly(poly, cred, token, price, qty, buy, neg, version, until)
+}
+
+func sendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price, qty float64, buy, neg bool, version string, until time.Time) (watchgroup.SendResult, error) {
 	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
 	if poly == nil || token == "" || qty <= 0 || !cred.OK {
 		return out, nil
@@ -62,6 +73,7 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 	preAPI := time.Now().UnixMilli()
 	placeCtx, placeCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	req := httpentity.PlaceOrderReq{
+		ClobProtocolVersion: version, ProtectedUntil: until,
 		TokenID:    token,
 		Side:       cryptoPredictionEnum.OrderSideBuy,
 		OrderType:  cryptoPredictionEnum.PolymarketOrderTypeFAK,
@@ -72,7 +84,6 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 	}
 	if !buy {
 		req.Side = cryptoPredictionEnum.OrderSideSell
-		req.LimitPrice = "0.01"
 	}
 	resp, err := poly.PlaceOrder(placeCtx, req, cred.Account)
 	placeCancel()

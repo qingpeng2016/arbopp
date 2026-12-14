@@ -8,6 +8,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type ArbBinaryOrderImpl struct {
@@ -16,6 +17,53 @@ type ArbBinaryOrderImpl struct {
 
 func NewArbBinaryOrderImpl(db *gorm.DB) repository.ArbBinaryOrderRepo {
 	return &ArbBinaryOrderImpl{db: db}
+}
+
+func (r *ArbBinaryOrderImpl) ClaimRepair(ctx context.Context, source string, filledID, emptyID uint, repair *entity.ArbBinaryOrder) (bool, error) {
+	claimed := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var legs []entity.ArbBinaryOrder
+		lock := clause.Locking{Strength: "UPDATE"}
+		if err := tx.Clauses(lock).Where("arb_opp_no = ?", source).Order("id").Find(&legs).Error; err != nil {
+			return err
+		}
+		if len(legs) != 2 {
+			return nil
+		}
+		for _, leg := range legs {
+			if leg.IsSim != 0 || leg.MapKey != repair.MapKey || leg.OrderTrigger != entity.OrderTriggerLocal ||
+				leg.StrategyMode != entity.StrategyModeWSTaker || leg.StrategyType != "BINARY_YES_NO" {
+				return nil
+			}
+			// 交易所可先于定时同步给出终态，但不能与已写回的结果冲突。
+			switch leg.ID {
+			case filledID:
+				if leg.Status != "PENDING" && !leg.TradeQty.IsPositive() {
+					return nil
+				}
+			case emptyID:
+				if !leg.TradeQty.IsZero() || (leg.Status != "PENDING" && leg.Status != "ERROR" && leg.Status != "NO_FILL") {
+					return nil
+				}
+			default:
+				return nil
+			}
+		}
+		// 按原始订单串行化。当前读可见上一个事务的占位，即使它尚未收到平台单号。
+		var existing []entity.ArbBinaryOrder
+		if err := tx.Clauses(lock).Select("id").Where("arb_opp_no = ?", repair.ArbOppNo).Limit(1).Find(&existing).Error; err != nil {
+			return err
+		}
+		if len(existing) != 0 {
+			return nil
+		}
+		if err := tx.Create(repair).Error; err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	return claimed && err == nil, err
 }
 
 func (r *ArbBinaryOrderImpl) BatchCreate(ctx context.Context, tx *gorm.DB, list []*entity.ArbBinaryOrder) error {

@@ -8,6 +8,8 @@ import (
 )
 
 type ArbBinaryOrderRepo interface {
+	// ClaimRepair 锁定原始两腿并先写 PENDING 补救单；仅首次成功者可以发单。
+	ClaimRepair(ctx context.Context, source string, filledID, emptyID uint, repair *entity.ArbBinaryOrder) (bool, error)
 	BatchCreate(ctx context.Context, tx *gorm.DB, list []*entity.ArbBinaryOrder) error
 	DeleteWhere(ctx context.Context, tx *gorm.DB, where map[string]interface{}) error
 	// ListForFillSync 待回补成交的实盘单（有 platform_order_id）。

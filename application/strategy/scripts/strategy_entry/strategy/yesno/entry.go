@@ -350,6 +350,7 @@ func (r *Runner) grabPersist() PersistGrab {
 		YesLegInfo:             func(i int, buyYes bool) string { return r.w.YesLegInfoJSON(i, buyYes) },
 		NoLegInfo:              func(i int, buyYes bool) string { return r.w.NoLegInfoJSON(i, buyYes) },
 		OnOrdersWritten:        ops.NoteOpenOrdersWritten,
+		AfterLivePair:          ops.AfterLivePair,
 	}
 	if ops.BacktestTaskID > 0 {
 		pg.BacktestTaskID = ops.BacktestTaskID

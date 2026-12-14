@@ -225,6 +225,11 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.TryReserveFireInterval(time.Now())
 		},
+		AfterLivePair: func(rows []*persistententity.ArbBinaryOrder) {
+			if w.entry != nil && w.entry.distributed == nil {
+				w.entry.repairPair(rows)
+			}
+		},
 		NoteOpenOrdersWritten: func(mapKey string) {
 			if w.entry == nil {
 				return
