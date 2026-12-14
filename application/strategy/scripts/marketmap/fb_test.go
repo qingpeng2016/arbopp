@@ -46,6 +46,71 @@ func TestFBTeamNamesMatchSameFixture(t *testing.T) {
 	}
 }
 
+func TestFBSameFixtureLooseNames(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	start := "2026-12-14 20:00:00"
+	row := func(name string) *entity.Market {
+		return &entity.Market{Name: ptr(name), EventStartTime: ptr(start)}
+	}
+	same := [][2]string{
+		{"RCD Espanyol vs Celta Vigo", "RCD Espanyol de Barcelona vs. RC Celta de Vigo"},
+		{"SL Benfica vs SC Braga", "Sport Lisboa e Benfica vs. SC Braga"},
+		{"Zamora CF vs Real Betis", "Zamora CF vs. Real Betis Balompié"},
+		{"Kerala Blasters FC vs RoundGlass Punjab FC", "Kerala Blasters FC vs. Punjab FC"},
+		{"Barletta Calcio vs Sorrento Calcio", "Barletta Calcio vs. ASD Sorrento 1945"},
+		{"US Latina Calcio 1932 vs AS Livorno", "Latina Calcio vs. US Livorno 1915"},
+		{"Karpaty Lviv vs FC Kryvbas Kriviy Rih", "FK Karpaty Lviv vs. FK Kryvbas Kryvyi Rih"},
+		{"Manchester City FC vs Bradford City", "Manchester City FC vs. Bradford City AFC"},
+		{"Gaziantep FK vs Besiktas JK", "Gaziantep FK vs. Beşiktaş JK"},
+		{"Persita Tangerang vs Bhayangkara FC", "Persita Tangerang vs. Bhayangkara Presisi Lampung FC"},
+		{"FK Teplice vs AC Sparta Prague", "FK Teplice vs. AC Sparta Praha"},
+		{"AL Ahly SC vs Asyut Petroleum", "El Ahly SC vs. Asyut Petroleum SC"},
+		{"Pyramids FC vs National Bank of Egypt SC", "Pyramids FC vs. National Bank of Egypt Club"},
+		{"Smouha SC vs Zamalek SC", "Smouha SC vs. Zamalek SC"},
+		{"Zed FC vs Petrojet FC", "ZED FC vs. Montakhab Suez Petrojet"},
+		{"Club Deportivo Eldense vs FC Andorra", "CD Eldense vs. FC Andorra"},
+		{"FC Sochaux Montbeliard vs Montpellier HSC", "FC Sochaux-Montbéliard vs. Montpellier HSC"},
+		{"ASC Otelul Galati vs FC Petrolul Ploiesti", "ASC Oțelul Galați vs. FC Petrolul Ploieşti"},
+		{"Bologna FC vs Palermo FC", "Bologna FC 1909 vs. Palermo FC"},
+		{"El Qanah vs Al Ittihad Alexandria", "El Qanah SC vs. El Ittihad SC El Iskandary"},
+		{"Wadi Degla SC vs Ceramica Cleopatra", "Wadi Degla SC vs. Ceramica Cleopatra Club"},
+	}
+	for _, pair := range same {
+		if !fbSameFixture(row(pair[0]), row(pair[1])) {
+			t.Fatalf("want same fixture %q / %q", pair[0], pair[1])
+		}
+	}
+	different := [][2]string{
+		{"Brentford FC vs Arsenal FC", "Brentford Town vs Arsenal FC"},
+		{"Brentford FC vs Arsenal FC", "Brentford FC U21 vs Arsenal FC U21"},
+		{"RCD Espanyol vs Celta Vigo", "FC Barcelona vs RC Celta de Vigo"},
+		{"RCD Espanyol de Barcelona vs Celta Vigo", "FC Barcelona vs RC Celta de Vigo"},
+	}
+	for _, pair := range different {
+		if fbSameFixture(row(pair[0]), row(pair[1])) {
+			t.Fatalf("want different fixtures %q / %q", pair[0], pair[1])
+		}
+	}
+}
+
+func TestMatchFBFixturesAcrossLeagueNames(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	start := "2026-12-15 20:00:00"
+	poly := entity.Market{ID: 1, Platform: "POLYMARKET", Name: ptr("Manchester City FC vs. Bradford City AFC"), EventStartTime: ptr(start)}
+	fb := entity.Market{ID: 3, Platform: "FB", Name: ptr("Manchester City FC vs Bradford City"), EventStartTime: ptr(start)}
+	other := entity.Market{ID: 2, Platform: "POLYMARKET", Name: ptr("Leeds United vs Arsenal FC"), EventStartTime: ptr(start)}
+	efl := fixtureGroupKey{competition: "英格兰联赛杯", competitionEn: "EFL CUP", fixtureID: "efl-mac-bra"}
+	otherLeague := fixtureGroupKey{competition: "England League Cup", competitionEn: "England League Cup", fixtureID: "other"}
+	rows := []entity.Market{poly, other, fb}
+	got := matchFBFixtures(rows, []int{2}, map[fixtureGroupKey][]mapMember{
+		efl:         {{id: 1, platform: "POLYMARKET"}},
+		otherLeague: {{id: 2, platform: "POLYMARKET"}},
+	})
+	if got[efl].id != fb.ID || len(got) != 1 {
+		t.Fatalf("matchFBFixtures = %v", got)
+	}
+}
+
 func TestMatchFBFixtures(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	fb := entity.Market{ID: 3, Platform: "FB", Name: ptr("Brentford FC vs Arsenal FC"), EventStartTime: ptr("2026-12-02 20:15:00")}

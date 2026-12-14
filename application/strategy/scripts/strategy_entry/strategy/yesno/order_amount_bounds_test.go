@@ -6,6 +6,28 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 )
 
+func TestThreeUSDMatchesSixPolyShares(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.5, 0.5},
+		AskSizes:     []float64{100, 100},
+		PriceOnly:    []bool{true, false},
+		LegBuyYes:    []bool{true, false},
+		AmountLimits: AmountLimits{FBMinStake: 3, MaxOrderAmount: 3},
+	}
+	chk := CheckOrderSize(in)
+	if !chk.OK {
+		t.Fatalf("3 USD at odds 2 should size, %+v", chk)
+	}
+	if chk.Qty < 5.99 || chk.Qty > 6.01 {
+		t.Fatalf("qty=%v want 6 poly shares", chk.Qty)
+	}
+	stake := broker.FBStakeForShares(chk.Qty, 2)
+	if stake < 19.79 || stake > 19.81 {
+		t.Fatalf("fb stake=%v want 19.8 CNY", stake)
+	}
+}
+
 func TestResolveNetQtyBandRejectsTightMax(t *testing.T) {
 	in := OrderSizeCheckInput{
 		Platforms:    []string{"POLYMARKET", "POLYMARKET", "FB"},

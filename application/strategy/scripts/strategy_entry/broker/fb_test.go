@@ -52,7 +52,7 @@ func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
 	stub := &stubFBExecutor{}
-	// netQty 7.26 / 3.63 → stake 2; executor returns STAKE_BELOW_MIN style reject
+	// 1.1 美元份数 × 6.6 / 3.636 → 本金 2 元，低于站点最小 10 元
 	stub.placeFn = func(req httpentity.FBPlaceBetReq) (httpentity.FBPlaceBetResp, error) {
 		if req.Stake < 10 {
 			return httpentity.FBPlaceBetResp{
@@ -64,7 +64,7 @@ func TestSendFBStakeBelowSiteMinRejected(t *testing.T) {
 		}
 		return httpentity.FBPlaceBetResp{Status: "DRY_RUN_READY", AcceptedStake: req.Stake, AcceptedOdds: 3.63}, nil
 	}
-	_, err := SendFB(context.Background(), stub, oc, true, 7.26, 0.275, FBSendOpts{DryRun: true})
+	_, err := SendFB(context.Background(), stub, oc, true, 1.1, 0.275, FBSendOpts{DryRun: true})
 	if err == nil || stub.last.Stake != 2 {
 		t.Fatalf("err=%v stake=%v", err, stub.last.Stake)
 	}
@@ -78,7 +78,7 @@ func TestSendFBDryRunMapsFill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Fill != 8 || !stub.last.DryRun || stub.last.Stake != 2 || stub.last.MapKey != "mk" {
+	if res.Fill != 8 || !stub.last.DryRun || stub.last.Stake != 13.2 || stub.last.MapKey != "mk" {
 		t.Fatalf("fill=%v req=%+v", res.Fill, stub.last)
 	}
 }
@@ -91,7 +91,7 @@ func TestSendFBIntegerStakeUsesActualPayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stub.last.Stake != 2.43 || math.Abs(res.Fill-6) > 1e-6 || res.OrderedQty != 0 {
+	if stub.last.Stake != 16.04 || math.Abs(res.Fill-6) > 1e-6 || res.OrderedQty != 0 {
 		t.Fatalf("stake=%v fill=%v ordered=%v", stub.last.Stake, res.Fill, res.OrderedQty)
 	}
 }
@@ -104,7 +104,7 @@ func TestSendFBMinOddsFollowsLivePriceNotStaleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stub.last.MinOdds != 2.42 || stub.last.Stake != 2.43 {
+	if stub.last.MinOdds != 2.42 || stub.last.Stake != 16.04 {
 		t.Fatalf("min_odds=%v stake=%v expected_odds=%v", stub.last.MinOdds, stub.last.Stake, stub.last.ExpectedOdds)
 	}
 }
@@ -113,7 +113,7 @@ func TestSendFBStakeMeetsMinForDryRun(t *testing.T) {
 	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1,"decimal_odds":"3.63"}`
 	oc := &persistententity.MarketOutcome{Platform: "FB", Config: &cfg}
 	stub := &stubFBExecutor{}
-	netQty := 40.0 // floor(40/3.63)=11 >= min_stake 10
+	netQty := 40.0 // 40 美元份数 × 6.6 / 3.63，本金高于站点最小 10 元
 	res, err := SendFB(context.Background(), stub, oc, true, netQty, 0.275, FBSendOpts{DryRun: true})
 	if err != nil {
 		t.Fatal(err)

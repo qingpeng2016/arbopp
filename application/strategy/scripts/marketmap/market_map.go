@@ -86,7 +86,8 @@ func (s crossPlatformGroupStats) notificationFields() []notification.FieldPair {
 	return out
 }
 
-// MarketMap 按 category+sub_category+competition_en 归桶，在同桶内跨 Poly / Kalshi / Predict / SXBET 对齐场次并接入已配置联赛的 FB，写 map_key 并置 map_verified=1。
+// MarketMap 按 category+sub_category+competition_en 归桶，在同桶内跨 Poly / Kalshi / Predict / SXBET 对齐场次。
+// FB 在全部桶里按开赛时间和队名接入，英文联赛名不一致时仍可配上；写 map_key 并置 map_verified=1。
 type MarketMap struct {
 	marketRepo  persistentrepo.MarketRepo
 	outcomeRepo persistentrepo.MarketOutcomeRepo
@@ -132,10 +133,24 @@ func (j *MarketMap) Run(ctx context.Context) {
 	}
 
 	leagues := groupMarketsByLeague(rows)
+	groupedByLeague := make([]map[fixtureGroupKey][]mapMember, len(leagues))
+	allGrouped := make(map[fixtureGroupKey][]mapMember)
+	var fbIdxs []int
+	for i, lg := range leagues {
+		groupedByLeague[i] = leagueFixtureGroups(rows, lg)
+		for gk, members := range groupedByLeague[i] {
+			allGrouped[gk] = members
+		}
+		fbIdxs = append(fbIdxs, lg.fbIdxs...)
+	}
+	var fbMatches map[fixtureGroupKey]mapMember
+	if j.fbRepo != nil {
+		fbMatches = matchFBFixtures(rows, fbIdxs, allGrouped)
+	}
 	var updated, skippedVerified int
 	var groupStats crossPlatformGroupStats
-	for _, lg := range leagues {
-		leagueStats, leagueUpdated, leagueSkipped := j.mapLeague(ctx, rows, lg)
+	for i, lg := range leagues {
+		leagueStats, leagueUpdated, leagueSkipped := j.mapLeague(ctx, rows, lg, groupedByLeague[i], fbMatches)
 		groupStats.merge(leagueStats)
 		updated += leagueUpdated
 		skippedVerified += leagueSkipped
@@ -243,7 +258,7 @@ func groupMarketsByLeague(rows []persistententity.Market) []leagueMarkets {
 	return out
 }
 
-func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Market, lg leagueMarkets) (stats crossPlatformGroupStats, updated, skippedVerified int) {
+func leagueFixtureGroups(rows []persistententity.Market, lg leagueMarkets) map[fixtureGroupKey][]mapMember {
 	names := make(map[string]string, len(lg.idxs))
 	starts := make(map[string]string, len(lg.idxs))
 	for _, idx := range lg.idxs {
@@ -283,10 +298,10 @@ func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Marke
 			platform: strings.ToUpper(strings.TrimSpace(m.Platform)),
 		})
 	}
-	var fbMatches map[fixtureGroupKey]mapMember
-	if j.fbRepo != nil {
-		fbMatches = matchFBFixtures(rows, lg.fbIdxs, grouped)
-	}
+	return grouped
+}
+
+func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Market, lg leagueMarkets, grouped map[fixtureGroupKey][]mapMember, fbMatches map[fixtureGroupKey]mapMember) (stats crossPlatformGroupStats, updated, skippedVerified int) {
 	for gk, members := range grouped {
 		members, dropped := pickOneMarketPerPlatform(rows, members, gk.fixtureID)
 		for _, d := range dropped {

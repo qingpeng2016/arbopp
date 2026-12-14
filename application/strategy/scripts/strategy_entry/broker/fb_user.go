@@ -121,7 +121,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 	switch st {
 	case 4, 5:
-		fill := acceptedStake * acceptedOdds
+		fill := FBUSDSharesFromCNYPayout(acceptedStake * acceptedOdds)
 		if fill > netQty {
 			fill = netQty
 		}

@@ -752,10 +752,32 @@ func foldFixtureName(name string) string {
 			r = 'e'
 		case 'ī', 'í', 'ì', 'î', 'ï':
 			r = 'i'
-		case 'ñ':
+		case 'ñ', 'ń':
 			r = 'n'
-		case 'ç':
+		case 'ç', 'ć', 'č':
 			r = 'c'
+		case 'ş', 'š', 'ś':
+			r = 's'
+		case 'ğ':
+			r = 'g'
+		case 'ı':
+			r = 'i'
+		case 'ł':
+			r = 'l'
+		case 'đ':
+			r = 'd'
+		case 'ž', 'ź', 'ż':
+			r = 'z'
+		case 'ř':
+			r = 'r'
+		case 'ý':
+			r = 'y'
+		case 'ă', 'ą':
+			r = 'a'
+		case 'ę':
+			r = 'e'
+		case 'ț', 'ţ':
+			r = 't'
 		case '·', '・', '.', ',', '\'', '’', '-', '/':
 			r = ' '
 		}

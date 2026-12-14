@@ -2,7 +2,7 @@
 //
 //	go run ./cmd/fb_user_bet --run_conf=test --match_id=6050701 --market_id=400740057 --selection=1 --qty=5 --odds=2.33
 //
-// selection：1 主，2 客，3 和。qty 是份额，本金按赔率向上取分。这是真实下单。
+// selection：1 主，2 客，3 和。qty 是和 Poly 相同的美元兑付份数，人民币本金 = qty × 6.6 / 赔率。这是真实下单。
 package main
 
 import (
@@ -26,7 +26,7 @@ func main() {
 	matchID := flag.Int64("match_id", 0, "FB 赛事 ID")
 	marketID := flag.Int64("market_id", 0, "FB 胜平负盘口 ID")
 	selection := flag.Int("selection", 1, "1 主 2 客 3 和")
-	qty := flag.Float64("qty", 0, "份额")
+	qty := flag.Float64("qty", 0, "美元兑付份数，和 Poly 份数同一口径")
 	odds := flag.Float64("odds", 0, "预期欧赔，用来换算本金和最低赔率")
 	matchName := flag.String("match_name", "", "比赛名，只写进失败原因")
 	flag.Parse()

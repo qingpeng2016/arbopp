@@ -71,6 +71,10 @@ func (s ExecSide) PayoutQuote(buyYes bool, at time.Time) (cost, depth float64, o
 		}
 		depth = size / price * netRatio
 		return cost, depth, depth > 0 && !math.IsInf(depth, 0)
+	case appcommon.PlatformFB:
+		// 盘口数量是人民币兑付。除以 6.6 才是和 Poly 相同的份数。
+		depth = broker.FBUSDSharesFromCNYPayout(size)
+		return cost, depth, true
 	default:
 		depth = size
 		return cost, depth, true
@@ -91,7 +95,7 @@ func (s ExecSide) FBMinPayoutQty(buyYes bool) float64 {
 	if s.Platform != appcommon.PlatformFB {
 		return 0
 	}
-	return s.MockMinQty(buyYes)
+	return broker.FBUSDSharesFromCNYPayout(s.MockMinQty(buyYes))
 }
 
 // TopAskSz 该腿选定方向卖一价与原始挂单量（leg_*_best_ask / arb_qty 口径）。

@@ -142,9 +142,9 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 		if stakeFill <= 0 {
 			stakeFill = stake
 		}
-		fill := stakeFill * odds
+		fill := FBUSDSharesFromCNYPayout(stakeFill * odds)
 		if resp.PotentialPayout > 0 {
-			fill = resp.PotentialPayout
+			fill = FBUSDSharesFromCNYPayout(resp.PotentialPayout)
 		}
 		if fill > netQty {
 			fill = netQty
@@ -214,8 +214,8 @@ func FBBoardLabel(cfg FBOutcomeConfig, matchName, outcomeName string, odds float
 	return line
 }
 
-// FBStakeForShares 用两位小数本金买够 netQty 份额。赔率 3.09、份额 6 时本金是 1.95，不是 floor 出来的 1。
 // FBCNYPerUSD 配置里的 fb_min_stake、max_order_amount 按美元。FB 下单本金是人民币。
+// 策略份数和 Poly 同一口径：每份赢了拿 1 美元。FB 人民币兑付 = 份数 × 6.6，本金 = 兑付 / 赔率。
 const FBCNYPerUSD = 6.6
 
 // FBStakeCNY 把美元配置换成 FB 下单用的人民币本金。
@@ -226,13 +226,22 @@ func FBStakeCNY(usd float64) float64 {
 	return usd * FBCNYPerUSD
 }
 
-func FBStakeForShares(shares, odds float64) float64 {
-	if !(shares > 0) || !(odds > 1) {
+// FBStakeForShares 用两位小数人民币本金买够美元兑付份数。赔率 2、6 份时本金是 19.8 元。
+func FBStakeForShares(usdShares, odds float64) float64 {
+	if !(usdShares > 0) || !(odds > 1) {
 		return 0
 	}
-	cents := math.Ceil(shares/odds*100 - 1e-9)
+	cents := math.Ceil(usdShares*FBCNYPerUSD/odds*100 - 1e-9)
 	if cents <= 0 {
 		return 0
 	}
 	return cents / 100
+}
+
+// FBUSDSharesFromCNYPayout 把 FB 人民币兑付折回和 Poly 相同的份数。
+func FBUSDSharesFromCNYPayout(cnyPayout float64) float64 {
+	if !(cnyPayout > 0) || math.IsNaN(cnyPayout) || math.IsInf(cnyPayout, 0) {
+		return 0
+	}
+	return cnyPayout / FBCNYPerUSD
 }

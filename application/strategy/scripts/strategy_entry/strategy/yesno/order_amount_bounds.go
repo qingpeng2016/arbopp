@@ -75,7 +75,7 @@ func FBMinNetQtyForStake(minStake, odds float64) float64 {
 	if !(minStake > 0) || !(odds > 1) {
 		return 0
 	}
-	start := minStake * odds
+	start := minStake * odds / broker.FBCNYPerUSD
 	for step := 0; step < 5000; step++ {
 		qty := start + float64(step)*0.01
 		if broker.FBStakeForShares(qty, odds)+1e-12 >= minStake {

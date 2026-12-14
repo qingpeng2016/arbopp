@@ -7,7 +7,7 @@ import (
 )
 
 func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
-	px := 0.25 // odds 4，10 份需要本金 2.5，不能 floor 成 2
+	px := 0.25 // 赔率 4。60 美元份数的人民币本金是 99，不能按旧口径算成 15
 	fb := ExecSide{
 		Platform: appcommon.PlatformFB,
 		Side:     Side{YesPx: px},
@@ -21,8 +21,8 @@ func TestCheckLegOrderGateFBNoConfigStake(t *testing.T) {
 	if rReject.OK || rReject.FailReason != "fb_stake_below_min" {
 		t.Fatalf("want fb_stake_below_min at odds=4 qty=10, got %+v", rReject)
 	}
-	if st, _ := r.Snapshot["stake"].(float64); st != 15 {
-		t.Fatalf("stake=%v want 15", r.Snapshot["stake"])
+	if st, _ := r.Snapshot["stake"].(float64); st != 99 {
+		t.Fatalf("stake=%v want 99", r.Snapshot["stake"])
 	}
 }
 
