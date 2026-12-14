@@ -294,8 +294,17 @@ func (s outcomeSender) notifyLegDone(side Side, buyYes bool, px, qty float64, re
 		dir = "YES"
 	}
 	state := "未成交"
-	if err != nil {
+	title := "strategy_entry " + platform + " 下单完成："
+	if res.Pending {
+		title = "strategy_entry " + platform + " 下单结果："
+		state = "待确认，本场暂停开仓"
+		if res.PlatformOrderID == "" {
+			state += "，无订单号需人工核对"
+		}
+	} else if err != nil {
 		state = "失败"
+	} else if res.Fill > 0 && res.Fill+1e-8 < qty {
+		state = "部分成交"
 	} else if res.Fill > 0 {
 		state = "已成交"
 	}
@@ -316,7 +325,7 @@ func (s outcomeSender) notifyLegDone(side Side, buyYes bool, px, qty float64, re
 		fields = append(fields, notification.FieldPair{Key: "err", Value: err.Error()})
 	}
 	_ = notification.GetGlobalNotificationManager().SendOrderAlert(context.Background(),
-		"strategy_entry "+platform+" 下单完成："+state, fields)
+		title+state, fields)
 }
 
 func (s outcomeSender) Flatten(side Side, boughtYes bool, mine, other float64) {

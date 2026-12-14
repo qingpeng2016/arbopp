@@ -257,7 +257,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 					if tradeMock {
 						r.recent[fbMockPairKey(tradePick)] = tradePick.At
 						r.w.ReleaseMockFire()
-					} else if r.w.Ops.NoteOpenOrdersWritten != nil {
+					} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
+						(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
+						// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
 						r.w.Ops.NoteOpenOrdersWritten(mapKey)
 					}
 					ordered = true

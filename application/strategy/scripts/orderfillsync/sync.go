@@ -10,6 +10,7 @@ import (
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
@@ -33,6 +34,7 @@ type Sync struct {
 	orderRepo     persistentrepo.ArbBinaryOrderRepo
 	oppRepo       persistentrepo.ArbBinaryOpportunityRepo
 	accountRepo   persistentrepo.AccountRepo
+	platformRepo  persistentrepo.PlatformRepo
 	thresholdRepo persistentrepo.ConfigStrategyThresholdRepo
 	poly          httprepo.PolymarketRepo
 	predict       httprepo.PredictRepo
@@ -44,6 +46,7 @@ func NewSync(
 	orderRepo persistentrepo.ArbBinaryOrderRepo,
 	oppRepo persistentrepo.ArbBinaryOpportunityRepo,
 	accountRepo persistentrepo.AccountRepo,
+	platformRepo persistentrepo.PlatformRepo,
 	thresholdRepo persistentrepo.ConfigStrategyThresholdRepo,
 	poly httprepo.PolymarketRepo,
 	predict httprepo.PredictRepo,
@@ -51,7 +54,7 @@ func NewSync(
 	profitRepo persistentrepo.MakerArbProfitRepo,
 ) *Sync {
 	return &Sync{
-		orderRepo: orderRepo, oppRepo: oppRepo, accountRepo: accountRepo,
+		orderRepo: orderRepo, oppRepo: oppRepo, accountRepo: accountRepo, platformRepo: platformRepo,
 		thresholdRepo: thresholdRepo,
 		poly:          poly, predict: predict, sxbet: sxbet,
 		profitRepo: profitRepo,
@@ -95,6 +98,19 @@ func (s *Sync) Run(ctx context.Context) {
 				skipN++
 				continue
 			}
+		}
+		if strings.EqualFold(row.Platform, appcommon.PlatformFB) {
+			updated, err := s.syncFB(ctx, row)
+			if err != nil {
+				errN++
+				logger.InfoZ(ctx, "order_fill_sync-fb-fail", zap.Uint("id", row.ID), zap.Error(err))
+			} else if updated {
+				okN++
+				touchOppNoForProfit(row, touchedOppNo)
+			} else {
+				skipN++
+			}
+			continue
 		}
 		fill, fee, tradePx, exchStatus, qerr := s.queryFill(ctx, row, creds)
 		if qerr != nil {
@@ -355,6 +371,9 @@ func (s *Sync) queryFill(ctx context.Context, row *persistententity.ArbBinaryOrd
 		if err != nil {
 			return 0, 0, 0, "", err
 		}
+		if detail == nil {
+			return 0, 0, 0, "PENDING", nil
+		}
 		fill = book.ParseNum(detail.Order.SizeMatched)
 		trades := s.polyTradesForOrder(ctx, creds.poly, oid, row.TokenID)
 		// size_matched 为空/0 时用 trades 按 taker_order_id 汇总（官方也建议如此兜底）
@@ -372,6 +391,11 @@ func (s *Sync) queryFill(ctx context.Context, row *persistententity.ArbBinaryOrd
 			tradePrice = book.ParseNum(detail.Order.Price)
 		}
 		st := strings.TrimSpace(string(detail.Order.Status))
+		if matched, dead := broker.PolyOrderTerminal(st); !matched && !dead {
+			// delayed、空回包或未知状态不可把 PENDING 写成 NO_FILL / PARTIAL。
+			return 0, fee, tradePrice, "PENDING", nil
+		}
+		fill = math.Max(fill, row.TradeQty.InexactFloat64())
 		logger.InfoZ(ctx, "order_fill_sync-poly-query",
 			zap.Uint("id", row.ID), zap.String("oid", oid),
 			zap.String("exch_status", st), zap.Float64("size_matched", book.ParseNum(detail.Order.SizeMatched)),
@@ -484,7 +508,7 @@ func (s *Sync) polyTradesForOrder(ctx context.Context, acc httpentity.Polymarket
 	}
 	out := make([]httpentity.Trade, 0)
 	for _, t := range tr.Trades {
-		if strings.EqualFold(t.TakerOrderID, orderID) {
+		if strings.EqualFold(t.TakerOrderID, orderID) && !strings.EqualFold(t.Status, "FAILED") {
 			out = append(out, t)
 		}
 	}

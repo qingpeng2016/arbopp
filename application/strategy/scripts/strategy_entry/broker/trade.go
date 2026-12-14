@@ -51,7 +51,7 @@ func newClientOrderID() string {
 
 // polyConfirmWait 下单已受理后，查到成交、撤余或拒单再返回。
 // 和 FB 一样在本腿的协程里轮询，不占用另一条腿。
-const polyConfirmWait = 60 * time.Second
+const polyConfirmWait = 5 * time.Second
 
 // SendPoly 向 Polymarket 发 LIMIT + FAK，然后轮询到终态再返回成交量。
 func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price, qty float64, buy, neg bool) (watchgroup.SendResult, error) {
@@ -90,6 +90,11 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 		out.PlatformOrderID = strings.TrimSpace(resp.OrderID)
 	}
 	if out.PlatformOrderID == "" {
+		if placeErr == nil {
+			placeErr = errEmptyOrder
+		}
+		out.Pending = errors.Is(placeErr, errEmptyOrder) || errors.Is(placeErr, context.DeadlineExceeded) ||
+			errors.Is(placeErr, context.Canceled) || strings.Contains(strings.ToLower(placeErr.Error()), "timeout")
 		known := time.Now().UnixMilli()
 		out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
 		return out, placeErr
@@ -98,9 +103,10 @@ func SendPoly(poly httprepo.PolymarketRepo, cred PolyCreds, token string, price,
 	out.Fill = fill
 	known := time.Now().UnixMilli()
 	out.Timing = watchgroup.LegTiming{PreAPIMS: preAPI, KnownMS: known, ExchangeMS: known}
-	if fill > 0 || terminal {
+	if terminal {
 		return out, nil
 	}
+	out.Pending = true
 	if placeErr != nil {
 		return out, fmt.Errorf("poly order pending confirm: %s: %w", out.PlatformOrderID, placeErr)
 	}
@@ -122,7 +128,7 @@ func polyPollFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyCr
 		if got > seen {
 			seen = got
 		}
-		matched, dead := polyOrderTerminal(status)
+		matched, dead := PolyOrderTerminal(status)
 		if dead || (matched && seen > 0) {
 			return seen, true
 		}
@@ -143,11 +149,11 @@ func polyPollFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyCr
 	}
 }
 
-func polyOrderTerminal(status string) (matched, dead bool) {
+func PolyOrderTerminal(status string) (matched, dead bool) {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "filled", "matched":
 		return true, false
-	case "unmatched", "canceled", "cancelled", "expired", "failed":
+	case "unmatched", "canceled", "cancelled", "canceled_market_resolved", "expired", "failed", "rejected", "invalidated", "invalid", "create_failed":
 		return false, true
 	default:
 		return false, false
@@ -177,7 +183,7 @@ func polyTradeFill(ctx context.Context, poly httprepo.PolymarketRepo, cred PolyC
 	}
 	var sum float64
 	for _, tr := range resp.Trades {
-		if !strings.EqualFold(strings.TrimSpace(tr.TakerOrderID), orderID) {
+		if !strings.EqualFold(strings.TrimSpace(tr.TakerOrderID), orderID) || strings.EqualFold(tr.Status, "FAILED") {
 			continue
 		}
 		if sz := book.ParseNum(tr.Size); sz > 0 {

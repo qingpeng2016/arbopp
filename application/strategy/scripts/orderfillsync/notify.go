@@ -107,6 +107,13 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 			}
 			fields = append(fields, notification.FieldPair{Key: "settle_per_share", Value: strconv.FormatFloat(settle, 'f', -1, 64)})
 		}
+	} else if strat == strategyTypeBinary && len(fills) == 2 && !sim &&
+		orders[0].StrategyMode == persistententity.StrategyModeWSTaker && (fills[0] > 0) != (fills[1] > 0) {
+		title = "strategy_entry 单边成交：本场暂停开仓"
+		fields = append(fields, notification.FieldPair{Key: "风险", Value: "未自动补单或平仓，请核对实际持仓"})
+	} else if strat == strategyTypeBinary && len(fills) == 2 && fills[0] > 0 && fills[1] > 0 {
+		title = "strategy_entry 双边成交：份额偏差超限"
+		fields = append(fields, notification.FieldPair{Key: "份额差", Value: strconv.FormatFloat(math.Abs(fills[0]-fills[1]), 'f', 6, 64)})
 	} else {
 		amts := make([]float64, len(fills))
 		for i := range fills {

@@ -313,7 +313,7 @@ func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 			delete(e.mapKeyPins, k)
 			continue
 		}
-		if now.Sub(since) < openOrderPersistGrace {
+		if since.IsZero() || now.Sub(since) < openOrderPersistGrace {
 			out[trimmed] = struct{}{}
 			continue
 		}
@@ -434,7 +434,8 @@ func (e *Entry) TryAcquireMapKeyFire(mapKey string) bool {
 	if _, ok := e.mapKeyPins[mapKey]; ok {
 		return false
 	}
-	e.mapKeyPins[mapKey] = time.Now()
+	// 发单中不能因 5s 落库宽限期已过而解锁；写入回调才开始计时。
+	e.mapKeyPins[mapKey] = time.Time{}
 	e.mergeOpenOrderKey(mapKey)
 	go e.scheduleMapKeyOpenRefresh(mapKey)
 	return true
@@ -521,7 +522,7 @@ func (e *Entry) refreshMapKeyOpenState(ctx context.Context, mapKey string) {
 	if !pinned {
 		return
 	}
-	if time.Since(since) < openOrderPersistGrace {
+	if since.IsZero() || time.Since(since) < openOrderPersistGrace {
 		return
 	}
 	nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, mapKey)
@@ -529,6 +530,10 @@ func (e *Entry) refreshMapKeyOpenState(ctx context.Context, mapKey string) {
 		return
 	}
 	e.mapKeyPinsMu.Lock()
+	if current, ok := e.mapKeyPins[mapKey]; !ok || !current.Equal(since) {
+		e.mapKeyPinsMu.Unlock()
+		return
+	}
 	delete(e.mapKeyPins, mapKey)
 	e.mapKeyPinsMu.Unlock()
 	e.removeOpenOrderKey(mapKey)

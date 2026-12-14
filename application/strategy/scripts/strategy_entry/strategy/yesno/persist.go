@@ -59,6 +59,10 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	if hit.Pick.mockOnly() {
 		title = "strategy_entry FB 模拟成交"
 		mode = "fb_mock"
+	} else if hit.YesSend.Pending || hit.NoSend.Pending {
+		title = "strategy_entry 订单待确认：本场暂停开仓"
+	} else if !hit.YesSend.RoutedPeer && !hit.NoSend.RoutedPeer && (hit.YesFill > 0) != (hit.NoFill > 0) {
+		title = "strategy_entry 单边成交：本场暂停开仓，请核对持仓"
 	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, []notification.FieldPair{
 		{Key: "mode", Value: mode},
@@ -399,6 +403,12 @@ func OrderStatusFromSend(fill, qty float64, sendErr error, send watchgroup.SendR
 }
 
 func orderStatus(fill, qty float64, sendErr error, send watchgroup.SendResult) (status, errMsg string) {
+	if send.Pending {
+		if sendErr != nil {
+			errMsg = sendErr.Error()
+		}
+		return "PENDING", errMsg[:min(len(errMsg), 1000)]
+	}
 	if sendErr != nil {
 		msg := sendErr.Error()
 		if len(msg) > 1000 {

@@ -101,8 +101,9 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 	submitted, err := fbUserPost(cctx, apiBase, token, "/v1/order/bet/singlePass", betBody)
 	now := time.Now().UnixMilli()
-	out.Timing = watchgroup.LegTiming{ExchangeMS: now, KnownMS: now}
+	out.Timing.KnownMS = now
 	if err != nil {
+		out.Pending = true
 		return out, err
 	}
 	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
@@ -116,9 +117,11 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		acceptedStake = stake
 	}
 	out.PlatformOrderID = orderID
+	var reason string
 	if orderID != "" && !fbOrderTerminal(st) {
 		if hit, ok := fbUserPollOrder(ctx, apiBase, token, orderID); ok {
 			st = hit.Status
+			reason = hit.Reason
 			if hit.Odds > 1 {
 				acceptedOdds = hit.Odds
 			}
@@ -126,6 +129,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 				acceptedStake = hit.Stake
 			}
 		}
+		out.Timing.KnownMS = time.Now().UnixMilli()
 	}
 	switch st {
 	case 4, 5:
@@ -136,47 +140,71 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		out.Fill = fill
 		return out, nil
 	case 2, 3:
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("order status %d", st), fbCfg, oc, acceptedOdds))
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(strings.TrimSpace(fmt.Sprintf("order status %d %s", st, reason)), fbCfg, oc, acceptedOdds))
 	default:
+		out.Pending = true
 		if orderID != "" {
 			return out, fmt.Errorf("fb order pending confirm: %s", fbReasonWithBoard(orderID, fbCfg, oc, acceptedOdds))
 		}
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard("empty order id", fbCfg, oc, acceptedOdds))
+		return out, fmt.Errorf("fb order pending confirm: empty order id")
 	}
 }
 
-// fbConfirmWait 下单已受理后，查未结算列表直到拒单、确认或结算。
-// 接口一直不给终态时到点返回，避免这一轮把后面的比赛一直占住。
-const fbConfirmWait = 60 * time.Second
+// 前台只等短窗口，超时由 order_fill_sync 接手，不重新投注。
+const fbConfirmWait = 5 * time.Second
 
 func fbOrderTerminal(st int) bool {
 	return st == 2 || st == 3 || st == 4 || st == 5
 }
 
-type fbOrderHit struct {
+type FBOrderHit struct {
 	Status int
 	Odds   float64
 	Stake  float64
+	Reason string
 }
 
-func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (fbOrderHit, bool) {
-	if orderID == "" {
-		return fbOrderHit{}, false
+// LookupFBOrder 只查单。未结算仍在确认时不重复拉历史；拒单可能直接移入已结算。
+func LookupFBOrder(ctx context.Context, apiBase, token, orderID string, history bool) (FBOrderHit, bool) {
+	if orderID == "" || !fbUserBaseOK(apiBase) || token == "" {
+		return FBOrderHit{}, false
 	}
+	for _, settled := range []bool{false, true} {
+		for page := 1; ctx.Err() == nil; page++ {
+			resp, err := fbUserPost(ctx, apiBase, token, "/v1/order/bet/list", map[string]any{
+				"isSettled": settled, "current": page, "size": 50, "languageType": "CMN",
+			})
+			if err != nil || resp.Code != 0 || (resp.Success != nil && !*resp.Success) {
+				break
+			}
+			if hit, ok := resp.orderByID(orderID); ok {
+				if fbOrderTerminal(hit.Status) {
+					return hit, true
+				}
+				if hit.Status == 0 || hit.Status == 1 {
+					return FBOrderHit{}, false
+				}
+				break
+			}
+			var meta struct{ Total, Size, Current int }
+			if !history || json.Unmarshal(resp.Data, &meta) != nil || meta.Current != page || meta.Size <= 0 || page*meta.Size >= meta.Total {
+				break
+			}
+		}
+	}
+	return FBOrderHit{}, false
+}
+
+func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (FBOrderHit, bool) {
 	cctx, cancel := context.WithTimeout(ctx, fbConfirmWait)
 	defer cancel()
 	var tick *time.Timer
 	for {
-		resp, err := fbUserPost(cctx, apiBase, token, "/v1/order/bet/list", map[string]any{
-			"isSettled": false, "current": 1, "size": 50, "languageType": "CMN",
-		})
-		if err == nil && resp.Code == 0 {
-			if hit, ok := resp.orderByID(orderID); ok && fbOrderTerminal(hit.Status) {
-				return hit, true
-			}
+		if hit, ok := LookupFBOrder(cctx, apiBase, token, orderID, false); ok {
+			return hit, true
 		}
 		if cctx.Err() != nil {
-			return fbOrderHit{}, false
+			return FBOrderHit{}, false
 		}
 		if tick == nil {
 			tick = time.NewTimer(400 * time.Millisecond)
@@ -186,7 +214,7 @@ func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (fbOrd
 		select {
 		case <-cctx.Done():
 			tick.Stop()
-			return fbOrderHit{}, false
+			return FBOrderHit{}, false
 		case <-tick.C:
 		}
 	}
@@ -371,7 +399,7 @@ func (e fbUserEnvelope) firstOrder() (id string, st int, odds, stake float64) {
 	id = stringField(item, "id", "orderId", "orderNo", "ticketId")
 	st = intField(item, "st", "orderStatus", "status")
 	odds = floatField(item, "od", "odds", "acceptedOdds")
-	stake = floatField(item, "stAmount", "stake", "betAmount")
+	stake = floatField(item, "stAmount", "stake", "betAmount", "sat")
 	if ops, ok := item["ops"].([]any); ok && len(ops) > 0 {
 		if op, ok := ops[0].(map[string]any); ok && odds <= 1 {
 			odds = floatField(op, "od")
@@ -380,24 +408,31 @@ func (e fbUserEnvelope) firstOrder() (id string, st int, odds, stake float64) {
 	return id, st, odds, stake
 }
 
-func (e fbUserEnvelope) orderByID(orderID string) (fbOrderHit, bool) {
+func (e fbUserEnvelope) orderByID(orderID string) (FBOrderHit, bool) {
 	var data struct {
 		Records []map[string]any `json:"records"`
 	}
 	if unmarshalFB(e.Data, &data) != nil {
-		return fbOrderHit{}, false
+		return FBOrderHit{}, false
 	}
 	for _, row := range data.Records {
-		if stringField(row, "id") != orderID {
+		if stringField(row, "id", "orderId", "orderNo", "ticketId") != orderID {
 			continue
 		}
-		return fbOrderHit{
-			Status: intField(row, "st"),
-			Odds:   floatField(row, "od", "odds"),
+		odds := floatField(row, "od", "odds")
+		if ops, ok := row["ops"].([]any); ok && len(ops) > 0 {
+			if op, ok := ops[0].(map[string]any); ok && odds <= 1 {
+				odds = floatField(op, "od", "odds")
+			}
+		}
+		return FBOrderHit{
+			Status: intField(row, "st", "orderStatus", "status"),
+			Odds:   odds,
+			Reason: stringField(row, "rjs", "rjm", "rejectReason"),
 			Stake:  floatField(row, "stAmount", "stake", "betAmount", "sat"),
 		}, true
 	}
-	return fbOrderHit{}, false
+	return FBOrderHit{}, false
 }
 
 func unmarshalFB(raw []byte, dest any) error {
@@ -425,6 +460,10 @@ func stringField(m map[string]any, keys ...string) string {
 func intField(m map[string]any, keys ...string) int {
 	for _, key := range keys {
 		switch v := m[key].(type) {
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
 		case json.Number:
 			n, err := v.Int64()
 			if err == nil {
@@ -440,6 +479,10 @@ func intField(m map[string]any, keys ...string) int {
 func floatField(m map[string]any, keys ...string) float64 {
 	for _, key := range keys {
 		switch v := m[key].(type) {
+		case string:
+			if n, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+				return n
+			}
 		case json.Number:
 			n, err := v.Float64()
 			if err == nil {

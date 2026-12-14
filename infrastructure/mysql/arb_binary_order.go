@@ -47,8 +47,10 @@ func (r *ArbBinaryOrderImpl) ListForFillSync(ctx context.Context, limit int, onl
 		Where("is_sim = 0").
 		// 有平台单号，或 ERROR 的 err_msg 里藏了 orderID（Poly FAK 400）
 		Where("(platform_order_id <> '' OR (platform_order_id = '' AND err_msg LIKE ?))", "%orderID%").
-		Order("id asc")
+		Order("CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, id asc")
 	if onlyMissing {
+		// FB 无手续费，不因 fee=0 反复查询已确认/已拒绝的注单。
+		q = q.Where("(platform <> 'FB' OR status = 'PENDING' OR (status = 'ERROR' AND err_msg LIKE ?))", "fb order pending confirm:%")
 		// 未成交/部分/错误/挂起需回查；FILLED 且 trade_qty>0 仅在 fee 仍为 0 时补手续费。
 		q = q.Where(`(
 			trade_qty = 0
@@ -127,7 +129,7 @@ func (r *ArbBinaryOrderImpl) updateOrderFill(ctx context.Context, id uint, trade
 		"fee":          decimal.NewFromFloat(fee).Round(8),
 		"status":       strings.TrimSpace(status),
 	}
-	if msg := strings.TrimSpace(errMsg); msg != "" {
+	if msg := strings.TrimSpace(errMsg); msg != "" || status == "FILLED" || status == "PARTIAL" || status == "NO_FILL" {
 		if len(msg) > 1000 {
 			msg = msg[:1000]
 		}
@@ -158,15 +160,26 @@ func (r *ArbBinaryOrderImpl) ListByArbOppNo(ctx context.Context, arbOppNo string
 // 终态：FAK/IOC 路径下成交完成或明确失败；其余（含空串）视为未终态。
 var orderTerminalStatuses = []string{"FILLED", "PARTIAL", "NO_FILL", "ERROR"}
 
+// 暂停范围为该场 map_key，重启后仍生效。按同一轮的两条实盘腿判定，
+// 待确认先由非终态条件拦截；补齐成交后自动解除，不按时间猜测风险消失。
+func (r *ArbBinaryOrderImpl) blockedOrders(ctx context.Context) *gorm.DB {
+	oneSided := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("map_key").
+		Where("is_sim = 0 AND strategy_type = 'BINARY_YES_NO' AND strategy_mode = ? AND arb_opp_no <> ''", entity.StrategyModeWSTaker).
+		Group("map_key, arb_opp_no").
+		Having("COUNT(*) = 2 AND COUNT(DISTINCT side_no) = 2 AND MIN(trade_qty) = 0 AND MAX(trade_qty) > 0 AND SUM(CASE WHEN status IN ? THEN 1 ELSE 0 END) = 2", orderTerminalStatuses)
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("(UPPER(TRIM(status)) NOT IN ? OR map_key IN (?))", orderTerminalStatuses, oneSided)
+}
+
 func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, mapKey string) (bool, error) {
 	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == "" {
 		return false, nil
 	}
 	var n int64
-	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+	err := r.blockedOrders(ctx).
 		Where("map_key = ?", mapKey).
-		Where("UPPER(TRIM(status)) NOT IN ?", orderTerminalStatuses).
 		Limit(1).
 		Count(&n).Error
 	if err != nil {
@@ -272,10 +285,9 @@ func (r *ArbBinaryOrderImpl) ListByStrategyMode(ctx context.Context, strategyMod
 
 func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]string, error) {
 	var keys []string
-	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+	err := r.blockedOrders(ctx).
 		Select("DISTINCT map_key").
 		Where("map_key <> ''").
-		Where("UPPER(TRIM(status)) NOT IN ?", orderTerminalStatuses).
 		Pluck("map_key", &keys).Error
 	if err != nil {
 		return nil, err

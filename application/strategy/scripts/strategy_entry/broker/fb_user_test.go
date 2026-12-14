@@ -137,3 +137,45 @@ func TestSendFBUserPollsLargeOrderIDUntilConfirmed(t *testing.T) {
 		t.Fatalf("res=%+v", res)
 	}
 }
+
+func TestSendFBUserRejectInSettledList(t *testing.T) {
+	var bets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/order/batchBetMatchMarketOfJumpLine":
+			fmt.Fprint(w, `{"code":0,"data":{"bms":[{"ss":1,"op":{"od":1.31}}]}}`)
+		case "/v1/order/bet/singlePass":
+			bets.Add(1)
+			fmt.Fprint(w, `{"code":0,"data":[{"id":"1884994302363322128","st":1}]}`)
+		case "/v1/order/bet/list":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), `"isSettled":true`) {
+				fmt.Fprint(w, `{"code":0,"data":{"records":[{"id":1884994302363322128,"st":2,"sat":33,"rjs":"危险事件"}]}}`)
+			} else {
+				fmt.Fprint(w, `{"code":0,"data":{"records":[{"id":1884994302363322129,"st":4}]}}`)
+			}
+		}
+	}))
+	defer srv.Close()
+	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"1.31"}`
+	res, err := SendFBUser(t.Context(), srv.URL, "token", &persistententity.MarketOutcome{Config: &cfg}, true, 6.55, 1/1.31, FBSendOpts{})
+	if err == nil || !strings.Contains(err.Error(), "危险事件") || res.Pending || res.Fill != 0 || bets.Load() != 1 {
+		t.Fatalf("res=%+v err=%v bets=%d", res, err, bets.Load())
+	}
+}
+
+func TestLookupFBOrderHistory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"current":2`) && strings.Contains(string(body), `"isSettled":true`) {
+			fmt.Fprint(w, `{"code":0,"data":{"records":[{"id":"99","st":"5","sat":"19.8","ops":[{"od":"1.34"}]}]}}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"current":1,"size":50,"total":51}}`)
+	}))
+	defer srv.Close()
+	hit, ok := LookupFBOrder(t.Context(), srv.URL, "token", "99", true)
+	if !ok || hit.Status != 5 || hit.Stake != 19.8 || hit.Odds != 1.34 {
+		t.Fatalf("hit=%+v ok=%v", hit, ok)
+	}
+}
