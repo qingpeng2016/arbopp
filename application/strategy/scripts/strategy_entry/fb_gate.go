@@ -21,9 +21,6 @@ const fbSaleGateTimeout = 8 * time.Second
 // fbSaleProbeTimeout 单场报价超时。卡住的一场不能把下一轮拖到整段 8s。
 const fbSaleProbeTimeout = 2 * time.Second
 
-// fbSaleGateInterval 各场并行复检封盘。一轮回来后至少再隔这么久。整轮 reconcile 仍是 20s。
-const fbSaleGateInterval = 200 * time.Millisecond
-
 // fbPreFireSaleTimeout 下单前再确认一次开盘。超时按未确认，两边都不发。
 const fbPreFireSaleTimeout = 500 * time.Millisecond
 
@@ -122,54 +119,6 @@ func fbQuoteUpdatesClosed(updates []fbQuoteUpdate) bool {
 		}
 	}
 	return false
-}
-
-// sweepFBSaleGate 只停已经在盯、且 FB 已封盘的场。不开新场。
-func (e *Entry) sweepFBSaleGate(ctx context.Context) {
-	if e == nil || ctx.Err() != nil {
-		return
-	}
-	type item struct {
-		key string
-		rw  *running
-		g   group
-	}
-	e.mu.Lock()
-	items := make([]item, 0, len(e.watches))
-	for k, rw := range e.watches {
-		items = append(items, item{key: k, rw: rw, g: rw.group})
-	}
-	e.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, it := range items {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		go func(it item) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			closed, quotes := e.probeFBSale(ctx, it.g)
-			if it.rw.ws != nil && len(quotes) > 0 {
-				it.rw.ws.applyFBLiveQuotes(quotes)
-			}
-			e.alertFBMinStake(ctx, it.key, quotes)
-			if !closed {
-				return
-			}
-			e.mu.Lock()
-			cur, ok := e.watches[it.key]
-			if ok && cur == it.rw {
-				e.noteFBSaleGate(ctx, it.key, true)
-				cur.cancel()
-				delete(e.watches, it.key)
-			}
-			e.mu.Unlock()
-		}(it)
-	}
-	wg.Wait()
 }
 
 // fbSaleOpenForFire 下单前打一次报价。只有 ss==1 才允许随后并发发两腿。

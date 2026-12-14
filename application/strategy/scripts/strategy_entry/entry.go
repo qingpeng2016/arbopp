@@ -81,7 +81,7 @@ type Entry struct {
 	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
-	// fbSaleGate 封盘状态。正在盯的场每 2s 复检，整轮刷新仍是 20s。
+	// fbSaleGate 封盘状态。正在盯的场在 20s reconcile 里复检；下单前再确认一次。
 	fbSaleGate *fbSaleGate
 }
 
@@ -627,26 +627,6 @@ func (e *Entry) loop(ctx context.Context) {
 	hb := time.NewTicker(2 * time.Minute)
 	defer tick.Stop()
 	defer hb.Stop()
-	saleDone := make(chan struct{})
-	go func() {
-		defer close(saleDone)
-		for ctx.Err() == nil {
-			start := time.Now()
-			e.sweepFBSaleGate(ctx)
-			wait := fbSaleGateInterval - time.Since(start)
-			if wait <= 0 {
-				continue
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-	}()
-	defer func() { <-saleDone }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -705,7 +685,12 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		// 否则就delete(e.watches, k)
 		if ok && signature(g) == rw.sig && rw.httpFeed == httpFeed {
 			rw.group = g
-			if e.fbGroupMarketClosed(ctx, g) {
+			closed, quotes := e.probeFBSale(ctx, g)
+			if rw.ws != nil && len(quotes) > 0 {
+				rw.ws.applyFBLiveQuotes(quotes)
+			}
+			e.alertFBMinStake(ctx, k, quotes)
+			if closed {
 				e.noteFBSaleGate(ctx, k, true)
 				rw.cancel()
 				delete(e.watches, k)
