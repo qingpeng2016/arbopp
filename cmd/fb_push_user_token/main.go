@@ -1,8 +1,8 @@
 // 本机已登录后，把页面里的 user-token 写入 platform.user_token。
 //
-//	go run ./cmd/fb_push_user_token --run_conf=test
+//	go run ./cmd/fb_push_user_token --run_conf=local
 //
-// 写入 54.95.66.116 的 platform.user_token。成功时只打印「更新成功」，不打印 token。
+// 库地址取自配置 db.host（如 conf/local.conf.yaml）。成功时只打印「更新成功」，不打印 token。
 package main
 
 import (
@@ -22,7 +22,7 @@ import (
 
 func main() {
 	executorURL := flag.String("executor", "http://127.0.0.1:18080", "local fb executor")
-	dbHost := flag.String("db_host", "54.95.66.116", "platform 库地址")
+	dbHost := flag.String("db_host", "", "可选，覆盖配置里的 db.host")
 	flag.Parse()
 	_ = conf.NewCfg()
 	if cfg := conf.GetMysqlMasterConf(); cfg != nil && strings.TrimSpace(*dbHost) != "" {
@@ -45,9 +45,16 @@ func main() {
 		os.Exit(1)
 	}
 	res := db.Exec(`UPDATE platform SET user_token=? WHERE slug='FB'`, string(payload))
-	if res.Error != nil || res.RowsAffected == 0 {
+	if res.Error != nil {
 		fmt.Fprintln(os.Stderr, "写入失败")
 		os.Exit(1)
+	}
+	if res.RowsAffected == 0 {
+		var cnt int64
+		if err := db.Raw(`SELECT COUNT(*) FROM platform WHERE slug='FB'`).Scan(&cnt).Error; err != nil || cnt == 0 {
+			fmt.Fprintln(os.Stderr, "写入失败")
+			os.Exit(1)
+		}
 	}
 	fmt.Println("更新成功")
 }
