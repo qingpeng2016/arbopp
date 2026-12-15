@@ -17,7 +17,7 @@ chmod +x deploy-service.sh deploy-backend.sh
 
 | 第三参 | SSH 目标 | 远端启动 | 业务 YAML |
 |--------|----------|----------|-----------|
-| `ALL` | 第 4 参，省略则 `54.170.28.253` | `--node=ALL` | `conf/test.conf.yaml`（git 或上传） |
+| `ALL` | 第 4 参，省略则 `.deploy.env` 的 `NODE_ALL_HOST` | `--node=ALL` | `conf/test.conf.yaml`（git 或上传） |
 | `POLY` | `NODE_POLY_HOST` | `--node=POLY` | 服务器上 `test.poly.conf.yaml` → `test.conf.yaml` |
 | `PRED` | `NODE_PRED_HOST` | `--node=PRED` | 服务器上 `test.pred.conf.yaml` → `test.conf.yaml` |
 | `SXBET` | `NODE_SXBET_HOST` | `--node=SXBET` | 同 ALL |
@@ -29,7 +29,8 @@ chmod +x deploy-service.sh deploy-backend.sh
 # .deploy.env: NODE_ALL_HOST=54.170.28.253 NODE_ALL_SSH_KEY=~/.ssh/id_rsa
 DEPLOY_UPLOAD_CONF=1 ./deploy-service.sh v2 deploy ALL   # 上传本机 conf/test.conf.yaml
 ./deploy-service.sh v2 deploy ALL                        # 仅用 git 里 conf/test.conf.yaml，默认 54.170.28.253
-./deploy-service.sh v3 deploy ALL 18.176.194.218         # 同一套 --node=ALL，部署到另一台
+./deploy-service.sh v4 deploy ALL 52.17.235.178         # 爱尔兰 Poly 延迟测试
+./deploy-service.sh v4 deploy ALL 54.95.66.116         # 东京（当前 FB+策略）
 # 远端: go run main.go --run_conf=test --run_bot=true --node=ALL
 # 等价 SSH: ssh -i ~/.ssh/id_rsa ubuntu@54.170.28.253
 ```

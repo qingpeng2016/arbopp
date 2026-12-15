@@ -6,6 +6,7 @@
 # 例: ./deploy-service.sh v2 deploy POLY
 #     ./deploy-service.sh v3 deploy ALL
 #     ./deploy-service.sh v3 deploy ALL 18.176.194.218
+#     ./deploy-service.sh v4 deploy ALL 52.17.235.178   # 爱尔兰 Poly 延迟测试
 #
 # 本机可选上传 conf（local 或 DEPLOY_UPLOAD_CONF=1）；代码与 go run 在服务器执行。
 set -euo pipefail
@@ -19,8 +20,9 @@ DEPLOY_HOST="${4:-}"
 
 if [[ -z "$BRANCH" ]]; then
   echo "用法: $0 <分支> [deploy|restart|stop|status] [POLY|PRED|SXBET|ALL] [部署IP]" >&2
-  echo "  node=ALL 时第 4 参可指定机器，默认 54.170.28.253" >&2
-  echo "  例: $0 v3 deploy ALL 18.176.194.218" >&2
+  echo "  node=ALL 时第 4 参可指定机器，默认 NODE_ALL_HOST（见 .deploy.env）" >&2
+  echo "  例: $0 v4 deploy ALL 52.17.235.178   # 爱尔兰" >&2
+  echo "      $0 v4 deploy ALL 54.95.66.116   # 东京" >&2
   exit 1
 fi
 
