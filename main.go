@@ -24,7 +24,7 @@ func main() {
 	flag.Parse()
 	decimal.DivisionPrecision = 18
 
-	// 设置应用时区为 UTC（与数据库服务器时区一致）1
+	// 设置应用时区为 UTC（与数据库服务器时区一致）11
 	// 这样所有 time.Now() 都会返回 UTC 时间，与数据库时间一致
 	// 如果数据库使用其他时区，可以修改为对应的时区，例如：
 	// time.Local = constants.BjLocation  // 使用北京时间
