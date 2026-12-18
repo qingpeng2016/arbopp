@@ -3,10 +3,15 @@ package marketmap
 import (
 	"sort"
 	"strings"
+	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
+
+// FB kickoffs can differ from Polymarket by a few minutes, and by one second
+// when a platform stores 19:45:01. Five minutes stays inside one fixture slot.
+const fbKickoffSkew = 5 * time.Minute
 
 type fbFixtureMatchKey struct {
 	start int64
@@ -14,7 +19,7 @@ type fbFixtureMatchKey struct {
 }
 
 // matchFBFixtures attaches each FB row to one legacy group.
-// Kickoff must be the same instant. Team names match after folding and dropping
+// Kickoff must fall within fbKickoffSkew. Team names match after folding and dropping
 // club words, so "Celta Vigo" and "RC Celta de Vigo" are the same side.
 // A fixture is kept only when exactly one FB row and exactly one group agree.
 // groups may span competition_en buckets; the caller passes every league together.
@@ -79,14 +84,19 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 			continue
 		}
 		seen := make(map[fixtureGroupKey]struct{})
-		for _, leg := range byStart[key.start] {
-			if _, taken := matchedGroup[leg.group]; taken {
+		for start, legs := range byStart {
+			if !fbKickoffClose(key.start, start) {
 				continue
 			}
-			if !fbSameFixture(row, leg.row) {
-				continue
+			for _, leg := range legs {
+				if _, taken := matchedGroup[leg.group]; taken {
+					continue
+				}
+				if !fbSameFixture(row, leg.row) {
+					continue
+				}
+				seen[leg.group] = struct{}{}
 			}
-			seen[leg.group] = struct{}{}
 		}
 		if len(seen) != 1 {
 			continue
@@ -141,12 +151,20 @@ func fbMatchKey(m *persistententity.Market) (fbFixtureMatchKey, bool) {
 func fbSameFixture(a, b *persistententity.Market) bool {
 	ka, oka := fbMatchKey(a)
 	kb, okb := fbMatchKey(b)
-	if !oka || !okb || ka.start != kb.start {
+	if !oka || !okb || !fbKickoffClose(ka.start, kb.start) {
 		return false
 	}
 	direct := fbSideCompatible(ka.teams[0], kb.teams[0]) && fbSideCompatible(ka.teams[1], kb.teams[1])
 	swap := fbSideCompatible(ka.teams[0], kb.teams[1]) && fbSideCompatible(ka.teams[1], kb.teams[0])
 	return direct || swap
+}
+
+func fbKickoffClose(a, b int64) bool {
+	delta := a - b
+	if delta < 0 {
+		delta = -delta
+	}
+	return delta <= fbKickoffSkew.Nanoseconds()
 }
 
 func fbSideCompatible(a, b string) bool {
@@ -186,6 +204,8 @@ func fbTokenAlias(word string) string {
 		return "kryvyi"
 	case "alexandria", "iskandary", "iskandariya":
 		return "alexandria"
+	case "milano":
+		return "milan"
 	default:
 		return word
 	}
@@ -195,16 +215,23 @@ func fbNoiseToken(word string) bool {
 	switch word {
 	case "de", "da", "do", "of", "the", "and", "e",
 		"rc", "rcd", "cd", "el", "al", "asd", "jk", "sl", "calcio", "us", "as",
-		"fc", "cf", "sc", "afc", "ac", "fk", "club", "saudi":
+		"fc", "cf", "sc", "afc", "ac", "fk", "club", "saudi",
+		"sk", "ss", "sv", "sg", "cs", "spvgg", "bv", "uc", "ssd", "acs",
+		"wfc", "lfc", "football":
 		return true
 	}
-	if len(word) == 4 && word[0] == '1' && word[1] == '9' && allDigits(word) {
-		return true
-	}
-	if len(word) == 4 && word[0] == '2' && word[1] == '0' && allDigits(word) {
+	if fbYearToken(word) || fbClubNumberToken(word) {
 		return true
 	}
 	return len(word) < 2 && word != "b"
+}
+
+func fbYearToken(word string) bool {
+	return len(word) == 4 && allDigits(word) && word >= "1800" && word <= "2099"
+}
+
+func fbClubNumberToken(word string) bool {
+	return len(word) == 2 && allDigits(word)
 }
 
 func allDigits(word string) bool {
@@ -264,6 +291,11 @@ var fbSoftExtraTokens = map[string]struct{}{
 	"barcelona": {}, "balompie": {}, "presisi": {}, "lampung": {},
 	"roundglass": {}, "sport": {}, "lisboa": {},
 	"montakhab": {}, "suez": {},
+	"corvinul": {}, "futbol": {}, "amsterdam": {}, "rotterdam": {},
+	"eindhoven": {}, "nijmegen": {}, "alkmaar": {}, "glasgow": {},
+	"leeuwarden": {}, "sporting": {}, "samarinda": {},
+	"amadora": {}, "madeira": {}, "azores": {}, "guimaraes": {},
+	"bucuresti": {}, "fotbal": {}, "spa": {}, "zagreb": {}, "belupo": {},
 }
 
 func fbTeamName(name string) string {
@@ -277,7 +309,7 @@ func fbTeamName(name string) string {
 		}
 		kept = append(kept, word)
 	}
-	name = strings.Join(kept, " ")
+	name = strings.Join(collapseInitials(kept), " ")
 	// Confirmed variants seen in the FB and other platforms' fixture rows.
 	switch name {
 	case "bayern munich":
@@ -292,7 +324,107 @@ func fbTeamName(name string) string {
 		return "al ittihad"
 	case "blooming santa cruz":
 		return "blooming"
+	case "inter milan", "inter milano", "internazionale", "internazionale milano":
+		return "inter"
+	case "az alkmaar":
+		return "az"
+	case "nec nijmegen":
+		return "nec"
+	case "psv eindhoven":
+		return "psv"
+	case "ajax amsterdam":
+		return "ajax"
+	case "feyenoord rotterdam":
+		return "feyenoord"
+	case "celtic glasgow":
+		return "celtic"
+	case "glasgow rangers":
+		return "rangers"
+	case "holly hock", "mito holly hock":
+		return "mito hollyhock"
+	case "istanbul basaksehir", "rams basaksehir", "basaksehir":
+		return "basaksehir"
+	case "buyuksehir belediye erzurumspor":
+		return "erzurumspor"
+	case "real racing", "real racing club", "racing santander":
+		return "racing santander"
+	case "real sociedad de futbol", "real sociedad futbol", "real sociedad":
+		return "real sociedad"
+	case "real sociedad de futbol b", "real sociedad b":
+		return "real sociedad b"
+	case "sporting gijon", "real sporting de gijon", "real sporting gijon", "real sporting":
+		return "sporting gijon"
+	case "slaven", "slaven belupo":
+		return "slaven belupo"
+	case "rudes", "rudes zagreb":
+		return "rudes"
+	case "borneo", "borneo samarinda":
+		return "borneo"
+	case "sporting delhi", "sporting club delhi":
+		return "delhi"
+	case "rc a coruna", "rc la coruna", "deportivo a coruna", "deportivo la coruna":
+		return "deportivo la coruna"
+	case "sef torres sassari":
+		return "sef torres"
+	case "rayo vallecano", "rayo vallecano de madrid", "rayo vallecano madrid":
+		return "rayo vallecano"
+	case "alverca", "alverca futebol":
+		return "alverca"
+	case "estrela da amadora", "estrela amadora":
+		return "estrela"
+	case "maritimo madeira":
+		return "maritimo"
+	case "santa clara azores":
+		return "santa clara"
+	case "nacional madeira":
+		return "nacional"
+	case "vitoria guimaraes":
+		return "vitoria"
+	case "dinamo 1948", "dinamo bucuresti", "dinamo bucuresti 1948":
+		return "dinamo bucuresti"
+	case "rapid 1923", "rapid bucuresti", "rapid bucuresti 1923":
+		return "rapid bucuresti"
+	case "fcsb", "fotbal club fcsb", "fotbal fcsb":
+		return "fcsb"
+	case "sepsi osk", "sepsi osk sfantu gheorghe", "acs sepsi osk sfantu gheorghe":
+		return "sepsi osk"
+	case "yellow red kv mechelen", "yellow red mechelen":
+		return "kv mechelen"
+	case "stade rennais", "stade rennes":
+		return "stade rennes"
+	case "stade brestois", "stade brestois 29", "stade brest", "stade brest 29":
+		return "stade brest"
+	case "racing de france", "rc france", "rc france football":
+		return "racing de france"
+	case "orleans loiret", "us orleans loiret":
+		return "orleans"
+	case "sas epinal":
+		return "epinal"
+	case "pergolettese crema", "us pergolettese crema":
+		return "pergolettese"
 	default:
 		return name
 	}
+}
+
+func collapseInitials(words []string) []string {
+	out := make([]string, 0, len(words))
+	var initials strings.Builder
+	flush := func() {
+		if initials.Len() == 0 {
+			return
+		}
+		out = append(out, initials.String())
+		initials.Reset()
+	}
+	for _, word := range words {
+		if len(word) == 1 && word != "b" {
+			initials.WriteString(word)
+			continue
+		}
+		flush()
+		out = append(out, word)
+	}
+	flush()
+	return out
 }

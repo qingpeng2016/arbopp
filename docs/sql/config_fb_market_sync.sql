@@ -26,6 +26,7 @@
 -- league_aliases 统一已核对联赛的中英文名，同时保留全量足球同步。
 -- items 可选，配置后只同步所列联赛。改完本配置后依次运行 market_sync 和 market_map。
 -- 部署支持 league_aliases 的版本后执行，对既有行只更新 league_aliases。
+-- 116 当前 items 为空，表示同步全部足球；不要把本文件的 items 覆盖到那台库。
 
 SET @fb_football_league_aliases = '[
   {"league_id":11062,"name":"英超","name_en":"Premier League"},
@@ -74,7 +75,13 @@ SET @fb_football_league_aliases = '[
   {"league_id":11024,"name":"美职联","name_en":"MLS"},
   {"league_id":11035,"name":"哥伦甲","name_en":"Categoría Primera A"},
   {"league_id":10674,"name":"玻利维亚甲","name_en":"Bolivian Primera División"},
-  {"league_id":11112,"name":"阿根廷杯","name_en":"Copa Argentina"}
+  {"league_id":11112,"name":"阿根廷杯","name_en":"Copa Argentina"},
+  {"league_id":11054,"name":"法国杯","name_en":"Coupe de France"},
+  {"league_id":16138,"name":"西协甲","name_en":"Primera Federación"},
+  {"league_id":11128,"name":"比甲","name_en":"Belgium Pro League"},
+  {"league_id":11107,"name":"阿根廷全国联赛","name_en":"Primera Nacional"},
+  {"league_id":11137,"name":"俱乐部友谊赛","name_en":"Club Friendlies"},
+  {"league_id":11190,"name":"英格兰女足超","name_en":"Women's Super League"}
 ]';
 
 INSERT INTO market_category
