@@ -34,12 +34,16 @@ func FBStrategyOutcomeKey(fixtureName, mapKey string, selection int, peers []per
 			continue
 		}
 		p := parseMarketRow(peer, nil)
-		if !p.ParseOK || p.OutcomeNorm == "draw" || fbTeamName(foldFixtureName(p.OutcomeTeam)) == other ||
-			(otherNorm != wantedNorm && p.OutcomeNorm == otherNorm) {
+		if !p.ParseOK || p.OutcomeNorm == "draw" {
 			continue
 		}
-		if fbTeamName(foldFixtureName(p.OutcomeTeam)) != wanted && (wantedNorm == otherNorm || wantedNorm != p.OutcomeNorm) &&
-			canonicalOutcomeNorm(appcommon.PlatformFB, foldFixtureName(p.OutcomeTeam), "") != wantedNorm {
+		polyName := fbTeamName(foldFixtureName(p.OutcomeTeam))
+		matchWanted := fbOutcomeSideMatch(wanted, wantedNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
+		matchOther := fbOutcomeSideMatch(other, otherNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
+		if matchWanted && matchOther {
+			return ""
+		}
+		if !matchWanted || matchOther {
 			continue
 		}
 		candidate := BuildOutcomeGroupKeyFromMapKey(mapKey, p.OutcomeNorm)
@@ -49,4 +53,16 @@ func FBStrategyOutcomeKey(fixtureName, mapKey string, selection int, peers []per
 		key = candidate
 	}
 	return key
+}
+
+// fbOutcomeSideMatch uses the same loose team rule as fixture mapping, and keeps
+// the old exact-norm fallback so already aligned names stay aligned.
+func fbOutcomeSideMatch(fbName, fbNorm, polyName, polyTeam, polyNorm string) bool {
+	if fbSideCompatible(fbName, polyName) {
+		return true
+	}
+	if fbNorm == "" {
+		return false
+	}
+	return fbNorm == polyNorm || fbNorm == canonicalOutcomeNorm(appcommon.PlatformFB, foldFixtureName(polyTeam), "")
 }
