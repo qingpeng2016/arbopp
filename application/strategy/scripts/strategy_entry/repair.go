@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderfillsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
@@ -144,6 +145,9 @@ func (e *Entry) repairPair(rows []*entity.ArbBinaryOrder) {
 		_ = notification.GetGlobalNotificationManager().SendErrorAlert(context.Background(), "单边补救："+msg, map[string]string{
 			"map_key": fb.MapKey, "arb_opp_no": fb.ArbOppNo, "原单": fb.PlatformOrderID + " / " + poly.PlatformOrderID,
 			"提示": "本场保持暂停；核对实际净仓，不自动追单",
+		})
+		_ = orderfillsync.SendRepairResultAlert(context.Background(), orderfillsync.RepairNotify{
+			MapKey: fb.MapKey, ArbOppNo: fb.ArbOppNo, Status: "未完成", Reason: msg,
 		})
 	}
 	session, c := e.FBUserSession(), e.credsNow()
@@ -348,7 +352,8 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 		StrategyType: "RISK_REPAIR", StrategyMode: entity.StrategyModeWSTaker, ArbOppNo: key, ClientOrderID: key,
 		MapKey: poly.MapKey, SideNo: poly.SideNo, Platform: poly.Platform, PlatformMarketOutcomeID: poly.PlatformMarketOutcomeID,
 		TokenID: poly.TokenID, Side: poly.Side, Action: action, Price: decimal.NewFromFloat(plan.signedPrice), Qty: decimal.NewFromFloat(plan.qty),
-		Status: "PENDING", OrderTrigger: entity.OrderTriggerLocal, Node: poly.Node, SentAt: time.Now(), TimeList: "{}",
+		Status: "PENDING", OrderTrigger: entity.OrderTriggerLocal, Node: poly.Node, SentAt: time.Now(),
+		TimeList: fmt.Sprintf(`{"source_arb_opp_no":%q}`, fb.ArbOppNo),
 	}
 	claimed, err := e.orderRepo.ClaimRepair(ctx, fb.ArbOppNo, filled.ID, empty.ID, row)
 	if err != nil {
@@ -379,7 +384,58 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 		alert("回报写库失败，请人工核查 " + key + " " + oid)
 		return
 	}
-	alert(fmt.Sprintf("%s %s 签名价 %.8f 成交 %.6f / %.6f，目标差 %.6f，订单 %s", action, status, plan.signedPrice, qty, plan.qty, shares-qty, oid))
+	pending := status == "PENDING"
+	success := status == "FILLED" && qty > 0 && qty+1e-6 >= plan.qty
+	note := orderfillsync.RepairNotify{
+		MapKey: fb.MapKey, ArbOppNo: fb.ArbOppNo, Action: action, Status: status, Reason: msg,
+		OrderID: oid, Qty: plan.qty, Fill: qty, Success: success, Pending: pending,
+	}
+	if qty > 0 {
+		note.PnLFields = repairLivePnLFields(fb, poly, buy, shares, cost, qty, tradePrice)
+	}
+	_ = orderfillsync.SendRepairResultAlert(context.Background(), note)
+	if !pending {
+		_ = e.orderRepo.MarkNotifySentByArbOppNo(save, key)
+	}
+	if !success && !pending {
+		_ = notification.GetGlobalNotificationManager().SendErrorAlert(context.Background(), "单边补救："+fmt.Sprintf("%s %s 签名价 %.8f 成交 %.6f / %.6f，目标差 %.6f，订单 %s", action, status, plan.signedPrice, qty, plan.qty, shares-qty, oid), map[string]string{
+			"map_key": fb.MapKey, "arb_opp_no": fb.ArbOppNo, "原单": fb.PlatformOrderID + " / " + poly.PlatformOrderID,
+			"提示": "本场保持暂停；核对实际净仓，不自动追单",
+		})
+	}
+}
+
+func repairLivePnLFields(fb, poly *entity.ArbBinaryOrder, buy bool, shares, cost, fill, price float64) []notification.FieldPair {
+	if fill <= 0 || price <= 0 {
+		return nil
+	}
+	repair := &entity.ArbBinaryOrder{
+		Platform: "POLYMARKET", Side: poly.Side, Action: "BUY",
+		TradeQty: decimal.NewFromFloat(fill), TradePrice: decimal.NewFromFloat(price),
+		TradeAmount: decimal.NewFromFloat(fill * price),
+	}
+	pair := []*entity.ArbBinaryOrder{fb, poly}
+	if buy {
+		fbCopy := *fb
+		fbCopy.Side = "YES"
+		fbCopy.TradeQty = decimal.NewFromFloat(shares)
+		fbCopy.TradeAmount = decimal.NewFromFloat(cost)
+		polyCopy := *poly
+		polyCopy.TradeQty = decimal.Zero
+		polyCopy.TradeAmount = decimal.Zero
+		pair = []*entity.ArbBinaryOrder{&fbCopy, &polyCopy}
+	} else {
+		repair.Action = "SELL"
+		polyCopy := *poly
+		if shares > 0 {
+			polyCopy.TradeQty = decimal.NewFromFloat(shares)
+		}
+		if polyCopy.TradeAmount.IsZero() {
+			polyCopy.TradeAmount = decimal.NewFromFloat(cost)
+		}
+		pair = []*entity.ArbBinaryOrder{fb, &polyCopy}
+	}
+	return orderfillsync.RepairPnLFields(pair, repair)
 }
 
 func deliveryKnown(trades []httpentity.Trade, id string) bool {

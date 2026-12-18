@@ -2,6 +2,7 @@ package orderfillsync
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sort"
 	"strconv"
@@ -115,8 +116,9 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 			notification.SendErrorLog(ctx, "order_fill_sync-risk-alert", zap.Error(err))
 		}
 	} else if strat == strategyTypeBinary && len(fills) == 2 && fills[0] > 0 && fills[1] > 0 {
-		title = "strategy_entry 双边成交：份额偏差超限"
-		fields = append(fields, notification.FieldPair{Key: "份额差", Value: strconv.FormatFloat(math.Abs(fills[0]-fills[1]), 'f', 6, 64)})
+		var rangeFields []notification.FieldPair
+		title, rangeFields = binaryFillRangeAlert(orders)
+		fields = append(fields, rangeFields...)
 	} else {
 		amts := make([]float64, len(fills))
 		for i := range fills {
@@ -164,12 +166,8 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		}
 		if len(orders) < 2 {
 			if o := orders[0]; o.StrategyType == "RISK_REPAIR" && o.NotifySent == 0 {
-				err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, "单边补救终态："+o.Action+" "+o.Status, []notification.FieldPair{
-					{Key: "map_key", Value: o.MapKey}, {Key: "补救单", Value: no}, {Key: "order_id", Value: o.PlatformOrderID},
-					{Key: "委托份额", Value: o.Qty.String()}, {Key: "成交份额", Value: o.TradeQty.String()},
-					{Key: "注意", Value: "本场仍暂停，请核对净持仓"},
-				})
-				if err != nil {
+				if err := s.notifyRepairOrder(ctx, o); err != nil {
+					notification.SendErrorLog(ctx, "order_fill_sync-repair-notify", zap.String("arb_opp_no", no), zap.Error(err))
 					continue
 				}
 			}
@@ -321,6 +319,292 @@ func legLabel(o *persistententity.ArbBinaryOrder) string {
 		return p
 	}
 	return p + " " + s
+}
+
+// binaryFillRangeAlert 双边都成交但份额未对齐时，按 YES 赢 / NO 赢两种赛果报盈亏区间。
+func binaryFillRangeAlert(orders []*persistententity.ArbBinaryOrder) (string, []notification.FieldPair) {
+	st, ok := binarySettleRange(orders)
+	if !ok {
+		return "strategy_entry 双边成交", nil
+	}
+	return arbPnLTitle, arbPnLFields(st)
+}
+
+const arbPnLTitle = "strategy_entry 套利盈亏"
+
+func arbPnLFields(st binarySettle) []notification.FieldPair {
+	return []notification.FieldPair{
+		{Key: "成本", Value: formatUSDC(st.Cost)},
+		{Key: "YES赢", Value: st.YesCause + "  " + formatSignedUSDC(st.YesPnL)},
+		{Key: "NO赢", Value: st.NoCause + "  " + formatSignedUSDC(st.NoPnL)},
+		{Key: "最大盈利", Value: formatBound(st.MaxProfit)},
+		{Key: "最小盈利", Value: formatBound(st.MinProfit)},
+		{Key: "最大亏损", Value: formatBound(st.MaxLoss)},
+		{Key: "最小亏损", Value: formatBound(st.MinLoss)},
+	}
+}
+
+// SendRepairResultAlert 补腿结束后告知结果；只要补腿有成交，再发一条补腿后的套利盈亏。
+func SendRepairResultAlert(ctx context.Context, in RepairNotify) error {
+	title := "strategy_entry 补腿失败"
+	if in.Pending {
+		title = "strategy_entry 补腿结果未确认"
+	} else if in.Success {
+		title = "strategy_entry 补腿成功"
+	} else if in.Fill > 0 {
+		title = "strategy_entry 补腿部分成交"
+	}
+	fields := []notification.FieldPair{
+		{Key: "map_key", Value: in.MapKey},
+		{Key: "arb_opp_no", Value: in.ArbOppNo},
+		{Key: "动作", Value: in.Action},
+		{Key: "状态", Value: in.Status},
+		{Key: "委托份额", Value: formatNum(in.Qty)},
+		{Key: "成交份额", Value: formatNum(in.Fill)},
+		{Key: "order_id", Value: in.OrderID},
+	}
+	if in.Reason != "" {
+		fields = append(fields, notification.FieldPair{Key: "原因", Value: in.Reason})
+	}
+	if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
+		return err
+	}
+	if in.Pending || in.Fill <= 0 || len(in.PnLFields) == 0 {
+		return nil
+	}
+	note := "补腿后的盈亏"
+	if !in.Success {
+		note = "补腿部分成交后的盈亏，未补满的份额仍有敞口"
+	}
+	pnl := append([]notification.FieldPair{
+		{Key: "map_key", Value: in.MapKey},
+		{Key: "arb_opp_no", Value: in.ArbOppNo},
+		{Key: "说明", Value: note},
+	}, in.PnLFields...)
+	return notification.GetGlobalNotificationManager().SendOrderAlert(ctx, arbPnLTitle, pnl)
+}
+
+// RepairNotify 补腿结果通知。
+type RepairNotify struct {
+	MapKey    string
+	ArbOppNo  string
+	Action    string
+	Status    string
+	Reason    string
+	OrderID   string
+	Qty       float64
+	Fill      float64
+	Success   bool
+	Pending   bool
+	PnLFields []notification.FieldPair
+}
+
+// RepairPnLFields 按补腿后的持仓计算套利盈亏字段。
+func RepairPnLFields(pair []*persistententity.ArbBinaryOrder, repair *persistententity.ArbBinaryOrder) []notification.FieldPair {
+	st, ok := repairSettleRange(pair, repair)
+	if !ok {
+		return nil
+	}
+	return arbPnLFields(st)
+}
+
+func (s *Sync) notifyRepairOrder(ctx context.Context, repair *persistententity.ArbBinaryOrder) error {
+	if repair == nil {
+		return nil
+	}
+	fill := repair.TradeQty.InexactFloat64()
+	qty := repair.Qty.InexactFloat64()
+	status := strings.ToUpper(strings.TrimSpace(repair.Status))
+	in := RepairNotify{
+		MapKey: repair.MapKey, ArbOppNo: repair.ArbOppNo, Action: repair.Action, Status: repair.Status,
+		Reason: repair.ErrMsg, OrderID: repair.PlatformOrderID, Qty: qty, Fill: fill,
+		Success: status == "FILLED" && fill > 0 && (qty <= 0 || fill+1e-6 >= qty),
+	}
+	if fill > 0 && s != nil && s.orderRepo != nil {
+		if source := repairSourceArbOppNo(repair.TimeList); source != "" {
+			pair, err := s.orderRepo.ListByArbOppNo(ctx, source)
+			if err != nil {
+				return err
+			}
+			in.PnLFields = RepairPnLFields(pair, repair)
+		}
+	}
+	return SendRepairResultAlert(ctx, in)
+}
+
+func repairSourceArbOppNo(timeList string) string {
+	var meta struct {
+		SourceArbOppNo string `json:"source_arb_opp_no"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(timeList)), &meta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.SourceArbOppNo)
+}
+
+func repairSettleRange(pair []*persistententity.ArbBinaryOrder, repair *persistententity.ArbBinaryOrder) (binarySettle, bool) {
+	if repair == nil || repair.TradeQty.InexactFloat64() <= 0 {
+		return binarySettle{}, false
+	}
+	if strings.EqualFold(repair.Action, "SELL") {
+		var poly *persistententity.ArbBinaryOrder
+		var cost float64
+		for _, o := range pair {
+			if o == nil || !strings.EqualFold(o.Platform, "POLYMARKET") {
+				continue
+			}
+			poly = o
+			cost += orderTradeAmount(o) + nonNegFloat(o.Fee.InexactFloat64())
+		}
+		proceeds := orderTradeAmount(repair)
+		cost += nonNegFloat(repair.Fee.InexactFloat64())
+		if poly == nil || !(cost > 0) || !(proceeds > 0) {
+			return binarySettle{}, false
+		}
+		remain := nonNegFloat(poly.TradeQty.InexactFloat64()) - nonNegFloat(repair.TradeQty.InexactFloat64())
+		if remain < 0 {
+			remain = 0
+		}
+		polyWin := proceeds + remain - cost
+		otherWin := proceeds - cost
+		st := binarySettle{Cost: cost, YesCause: "YES赢", NoCause: "NO赢"}
+		if strings.EqualFold(poly.Side, "YES") {
+			st.YesPnL, st.NoPnL = polyWin, otherWin
+			st.YesCause, st.NoCause = legLabel(poly), "对手方"
+		} else {
+			st.YesPnL, st.NoPnL = otherWin, polyWin
+			st.YesCause, st.NoCause = "对手方", legLabel(poly)
+		}
+		st.MaxProfit, st.MinProfit, st.MaxLoss, st.MinLoss = profitLossBounds(
+			st.YesPnL, st.NoPnL, "YES赢 "+st.YesCause, "NO赢 "+st.NoCause)
+		return st, true
+	}
+	legs := make([]*persistententity.ArbBinaryOrder, 0, 2)
+	for _, o := range pair {
+		if o == nil {
+			continue
+		}
+		cp := *o
+		if strings.EqualFold(cp.Platform, repair.Platform) && strings.EqualFold(cp.Side, repair.Side) {
+			cp.TradeQty = repair.TradeQty
+			cp.TradePrice = repair.TradePrice
+			cp.TradeAmount = repair.TradeAmount
+			cp.Fee = repair.Fee
+		}
+		legs = append(legs, &cp)
+	}
+	return binarySettleRange(legs)
+}
+
+type settleBound struct {
+	Amount float64
+	Cause  string
+}
+
+type binarySettle struct {
+	Cost      float64
+	YesPnL    float64
+	NoPnL     float64
+	YesCause  string
+	NoCause   string
+	MaxProfit settleBound
+	MinProfit settleBound
+	MaxLoss   settleBound
+	MinLoss   settleBound
+}
+
+func binarySettleRange(orders []*persistententity.ArbBinaryOrder) (binarySettle, bool) {
+	var st binarySettle
+	var yesFill, noFill float64
+	yesN, noN := 0, 0
+	for _, o := range orders {
+		if o == nil {
+			return st, false
+		}
+		fill := nonNegFloat(o.TradeQty.InexactFloat64())
+		st.Cost += orderTradeAmount(o) + nonNegFloat(o.Fee.InexactFloat64())
+		switch strings.ToUpper(strings.TrimSpace(o.Side)) {
+		case "YES":
+			yesFill += fill
+			st.YesCause = legLabel(o)
+			yesN++
+		case "NO":
+			noFill += fill
+			st.NoCause = legLabel(o)
+			noN++
+		default:
+			return st, false
+		}
+	}
+	if yesN != 1 || noN != 1 || st.YesCause == "" || st.NoCause == "" {
+		return st, false
+	}
+	st.YesPnL = yesFill - st.Cost
+	st.NoPnL = noFill - st.Cost
+	st.MaxProfit, st.MinProfit, st.MaxLoss, st.MinLoss = profitLossBounds(
+		st.YesPnL, st.NoPnL, "YES赢 "+st.YesCause, "NO赢 "+st.NoCause)
+	return st, true
+}
+
+func profitLossBounds(yesPnL, noPnL float64, yesCause, noCause string) (maxProfit, minProfit, maxLoss, minLoss settleBound) {
+	const eps = 1e-8
+	var profits, losses []settleBound
+	for _, it := range []settleBound{{yesPnL, yesCause}, {noPnL, noCause}} {
+		if it.Amount > eps {
+			profits = append(profits, it)
+		} else if it.Amount < -eps {
+			losses = append(losses, settleBound{Amount: -it.Amount, Cause: it.Cause})
+		}
+	}
+	maxProfit, minProfit = boundEnds(profits)
+	maxLoss, minLoss = boundEnds(losses)
+	return maxProfit, minProfit, maxLoss, minLoss
+}
+
+func boundEnds(items []settleBound) (settleBound, settleBound) {
+	if len(items) == 0 {
+		return settleBound{Cause: "无"}, settleBound{Cause: "无"}
+	}
+	maxI, minI := items[0], items[0]
+	for _, it := range items[1:] {
+		if it.Amount > maxI.Amount {
+			maxI = it
+		}
+		if it.Amount < minI.Amount {
+			minI = it
+		}
+	}
+	return maxI, minI
+}
+
+func orderTradeAmount(o *persistententity.ArbBinaryOrder) float64 {
+	fill := nonNegFloat(o.TradeQty.InexactFloat64())
+	amount := o.TradeAmount.InexactFloat64()
+	if amount > 0 {
+		return amount
+	}
+	if tp := o.TradePrice.InexactFloat64(); tp > 0 && fill > 0 {
+		return tp * fill
+	}
+	px := o.Price.InexactFloat64()
+	if px < 0 {
+		px = 0
+	}
+	return px * fill
+}
+
+func formatBound(b settleBound) string {
+	if b.Amount <= 0 {
+		return "0"
+	}
+	return formatUSDC(b.Amount) + "  " + b.Cause
+}
+
+func formatSignedUSDC(v float64) string {
+	if v > 0 {
+		return "+" + formatUSDC(v)
+	}
+	return formatUSDC(v)
 }
 
 func legCostSum(fills, limits []float64) float64 {

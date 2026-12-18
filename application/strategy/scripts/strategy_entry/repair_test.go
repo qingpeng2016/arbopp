@@ -95,6 +95,10 @@ func (s *repairStore) UpdateFromHedgeAck(_ context.Context, id uint, _, _, _ flo
 	return nil
 }
 
+func (s *repairStore) MarkNotifySentByArbOppNo(context.Context, string) error {
+	return nil
+}
+
 type repairPoly struct {
 	httprepo.PolymarketRepo
 	buy, conflict, stale bool
