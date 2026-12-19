@@ -8,6 +8,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
 func TestCheckFBPolyRESTOrder(t *testing.T) {
@@ -49,5 +50,37 @@ func TestCheckFBPolyRESTOrder(t *testing.T) {
 				t.Fatalf("got %q want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFBPolyCooldownProbeRateLimit(t *testing.T) {
+	p := defaultParams()
+	p.prefireREST = prefireRESTParams{enabled: true, timeout: 500 * time.Millisecond, cooldownProbeInterval: time.Second}
+	e := &Entry{}
+	e.paramBox.Store(p)
+	e.fbUserBox.Store(FBUserSession{Token: "test", APIBase: "https://example.invalid"})
+	cfg := `{"match_id":42,"market_id":321,"market_type":1005,"period":1001,"selection_type":1}`
+	w := &watch{entry: e, Watch: &watchgroup.Watch{Ctx: t.Context(), Outcomes: []persistententity.MarketOutcome{
+		{Platform: "FB", PlatformMarketID: "42", PlatformMarketOutcomeID: "321:1", Config: &cfg},
+	}}, cooldownProbes: map[int]fbCooldownProbe{0: {started: time.Now()}}}
+	o := watchgroup.FBPolyOrderCheck{FBIndex: 0}
+	detail := map[string]any{}
+	w.fbPolyCooldownProbe(o, detail)
+	if detail["status"] != "rate_limited" {
+		t.Fatalf("in-flight request not protected: %+v", detail)
+	}
+	// 已完成的报价在限频窗口内可用于后续拦截记录，且不创建第二次请求。
+	w.cooldownProbes[0] = fbCooldownProbe{started: time.Now(), finished: time.Now(), result: map[string]any{"fb_quote": broker.FBLiveQuote{SaleStatus: 0, Odds: 1.24}}}
+	detail = map[string]any{}
+	w.fbPolyCooldownProbe(o, detail)
+	if detail["status"] != "rate_limited" || detail["previous"] == nil {
+		t.Fatalf("missing cached result: %+v", detail)
+	}
+	p.prefireREST.cooldownProbeInterval = 0
+	e.paramBox.Store(p)
+	detail = map[string]any{}
+	w.fbPolyCooldownProbe(o, detail)
+	if detail["status"] != "disabled" || detail["previous"] != nil {
+		t.Fatalf("probe should be disabled: %+v", detail)
 	}
 }

@@ -1,5 +1,5 @@
 -- 下单前拦截的独立审计表：与原始机会 ID 一一关联，完整保留发现时盘口与检查现场。
--- 应用在写入机会的同一事务中写审计表；历史数据只回填明确的拦截原因。
+-- 应用在写入机会的同一事务中写审计表；历史数据只回填已经选中下单、被 FB 开盘/行情突变/REST 风控拦截的机会。
 CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
   opportunity_id BIGINT UNSIGNED NOT NULL COMMENT 'arb_binary_opportunity.id',
   opp_kind VARCHAR(32) NOT NULL,
@@ -9,6 +9,37 @@ CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
   competition VARCHAR(64) DEFAULT NULL,
   competition_en VARCHAR(128) DEFAULT NULL,
   skip_order_reason VARCHAR(128) NOT NULL COMMENT '拦截原因原始代码',
+  skip_order_reason_desc VARCHAR(255) GENERATED ALWAYS AS (
+    CASE skip_order_reason
+      WHEN 'fb_sale_check_failed' THEN 'FB 开盘状态查询失败'
+      WHEN 'fb_sale_closed' THEN 'FB 已封盘'
+      WHEN 'fb_poly_jump_short_window' THEN 'Poly 卖一短周期价格突变，冷却中'
+      WHEN 'fb_poly_jump_long_window' THEN 'Poly 卖一长周期价格突变，冷却中'
+      WHEN 'fb_poly_jump_rest_difference' THEN 'Poly REST 卖一与发现机会时价格差异过大'
+      WHEN 'fb_poly_jump_warming_up' THEN 'Poly 行情历史尚未积累完整窗口'
+      WHEN 'fb_poly_jump_history_overflow' THEN 'Poly 突变检测窗口内历史记录不足'
+      WHEN 'fb_poly_jump_book_unavailable' THEN 'Poly 盘口不可用或行情中断'
+      WHEN 'fb_poly_jump_token_missing' THEN '缺少实际买入方向的 Poly token'
+      WHEN 'fb_poly_jump_invalid_config' THEN '突变风控参数无效'
+      WHEN 'fb_poly_jump_unavailable' THEN '突变风控不可用'
+      WHEN 'fb_poly_rest_invalid_config' THEN 'REST 复核参数无效'
+      WHEN 'fb_poly_rest_unavailable' THEN 'REST 复核接口或下单标的不可用'
+      WHEN 'fb_poly_rest_quote_failed' THEN 'FB 或 Poly REST 行情查询失败或超时'
+      WHEN 'fb_poly_rest_invalid_quote' THEN 'REST 行情或原下单参数无效'
+      WHEN 'fb_poly_rest_stale_book' THEN 'Poly REST 盘口过期'
+      WHEN 'fb_poly_rest_fb_odds_changed' THEN 'FB 实时赔率低于允许下单赔率'
+      WHEN 'fb_poly_rest_fb_stake_limit' THEN 'FB 实时本金限额不足或不满足最小本金'
+      WHEN 'fb_poly_rest_poly_tick_changed' THEN 'Poly 实时价格精度不符合限价'
+      WHEN 'fb_poly_rest_poly_min_order' THEN 'Poly 不满足最小金额或份额'
+      WHEN 'fb_poly_rest_poly_price_invalid' THEN 'Poly 含滑点及签名取整后的限价无效'
+      WHEN 'fb_poly_rest_poly_depth' THEN 'Poly 当前限价范围内盘口深度不足'
+      WHEN 'fb_poly_rest_amount_limit' THEN '重新计算后的订单金额超过上限'
+      WHEN 'fb_poly_rest_qty_limit' THEN '计划下单份额超过当前上限'
+      WHEN 'fb_poly_rest_invalid_fee' THEN '复核手续费参数或预期兑付无效'
+      WHEN 'fb_poly_rest_cost_limit' THEN '按实时盘口及最差可接受赔率重算后成本超限'
+      ELSE CONCAT('其他下单前风控拦截：', skip_order_reason)
+    END
+  ) STORED COMMENT '风控拦截原因中文描述',
   node VARCHAR(32) DEFAULT NULL,
   selected_for_order TINYINT(1) DEFAULT NULL COMMENT '是否已选中准备发单；历史无法确定时 NULL',
   blocked_at_ms BIGINT UNSIGNED NOT NULL COMMENT '拦截时刻 UTC 毫秒；历史无拦截时间时使用发现时间',
@@ -67,5 +98,7 @@ SELECT
 FROM arb_binary_opportunity o
 WHERE JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) NOT IN ('', 'not_selected_for_order')
+      AND (JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed')
+           OR LEFT(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')), 13) IN ('fb_poly_jump_', 'fb_poly_rest_'))
+      AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id;

@@ -74,3 +74,32 @@ func TestPolyJumpAssessmentEvidence(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPolyJumpSmallMovesDoNotRenewCooldown(t *testing.T) {
+	l := PolyJumpLimits{Enabled: true, ShortWindow: 2 * time.Second, LongWindow: 5 * time.Second,
+		Cooldown: 2 * time.Second, ShortDelta: .05, LongDelta: .10}
+	start := time.Now()
+	s := NewStore()
+	s.EnablePolyAskHistory()
+	s.polyAsks["token"] = []polyAskSample{
+		{start.Add(-time.Minute), .65}, {start, .45}, {start.Add(9 * time.Millisecond), .44},
+		{start.Add(895 * time.Millisecond), .43}, {start.Add(1014 * time.Millisecond), .44},
+		{start.Add(1297 * time.Millisecond), .43},
+	}
+	detail := map[string]any{}
+	if got := s.PolyJumpAssessment("token", start.Add(1500*time.Millisecond), l, detail); got != "fb_poly_jump_short_window" {
+		t.Fatal(got)
+	}
+	if got := detail["trigger"].(map[string]any)["at_ms"]; got != start.UnixMilli() {
+		t.Fatalf("small moves renewed cooldown: %v", got)
+	}
+	s.polyAsks["token"] = append(s.polyAsks["token"], polyAskSample{start.Add(2 * time.Second), .44})
+	if got := s.PolyJumpReason("token", start.Add(2*time.Second), l); got != "" {
+		t.Fatalf("cooldown should have expired: %s", got)
+	}
+	// 触发后再次累计跌幅达到短窗口阈值，必须重新冷却。
+	s.polyAsks["token"] = append(s.polyAsks["token"], polyAskSample{start.Add(2100 * time.Millisecond), .40}, polyAskSample{start.Add(2200 * time.Millisecond), .38})
+	if got := s.PolyJumpReason("token", start.Add(2300*time.Millisecond), l); got != "fb_poly_jump_short_window" {
+		t.Fatalf("second genuine jump missed: %s", got)
+	}
+}

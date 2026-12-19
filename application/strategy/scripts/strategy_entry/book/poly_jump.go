@@ -133,13 +133,21 @@ func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration
 		}
 		low = append(low, i)
 		high = append(high, i)
-		if !sample.at.Before(now.Add(-cooldown)) &&
-			(h[low[0]].price <= 0 || h[high[0]].price-h[low[0]].price+1e-9 >= delta) {
-			if detail == nil {
-				return true
+		if h[low[0]].price <= 0 || h[high[0]].price-h[low[0]].price+1e-9 >= delta {
+			if now.Before(sample.at.Add(cooldown)) {
+				if detail == nil {
+					return true
+				}
+				lastTrigger, triggerLow, triggerHigh = i, low[0], high[0]
 			}
-			// 后续仍满足突变条件的样本会延长冷却，记录最后一个触发样本。
-			lastTrigger, triggerLow, triggerHigh = i, low[0], high[0]
+			// 本次突变已计入冷却，从触发价重新累计新的波幅。
+			// 避免旧极值使后续一分钱的波动反复重置冷却，同时保留新一轮
+			// 累计下跌、上涨或反向突变的检测。历史触发也必须重置基准。
+			start = i
+			low = low[:1]
+			low[0] = i
+			high = high[:1]
+			high[0] = i
 		}
 	}
 	if lastTrigger >= 0 {

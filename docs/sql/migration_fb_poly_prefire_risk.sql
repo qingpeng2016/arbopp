@@ -8,6 +8,8 @@ VALUES
  ('fb_poly_jump_long_window_ms', 5000, 'DECIMAL', '突变长窗口毫秒', 1),
  ('fb_poly_jump_long_delta', 0.10, 'DECIMAL', '长窗口绝对价差，0.10=10 美分', 1),
  ('fb_poly_jump_cooldown_ms', 5000, 'DECIMAL', '最后一次突变后的禁止开仓时间，毫秒', 1),
+ ('fb_poly_jump_probe_enabled', 1, 'DECIMAL', '冷却期 FB 只读行情采样：1 开启，0 关闭，需同时开启突变与 REST 风控', 1),
+ ('fb_poly_jump_probe_interval_ms', 1000, 'DECIMAL', '同一 FB 选项冷却期行情采样间隔毫秒（至少 500）', 1),
  ('fb_poly_prefire_rest_enabled', 0, 'DECIMAL', 'FB/Poly 开仓前双腿 REST 行情及收益复核：1 开启，0 关闭', 1),
  ('fb_poly_prefire_rest_timeout_ms', 500, 'DECIMAL', '双腿 REST 并发查询总超时毫秒', 1),
  ('fb_poly_prefire_rest_max_age_ms', 1500, 'DECIMAL', 'Poly REST 返回盘口最大允许年龄毫秒', 1)

@@ -15,13 +15,13 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
-	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 )
 
 type prefireRESTParams struct {
-	enabled         bool
-	timeout, maxAge time.Duration
+	enabled               bool
+	timeout, maxAge       time.Duration
+	cooldownProbeInterval time.Duration
 }
 
 func (e *Entry) loadFBPolyRiskParams(ctx context.Context) (book.PolyJumpLimits, prefireRESTParams) {
@@ -44,6 +44,9 @@ func (e *Entry) loadFBPolyRiskParams(ctx context.Context) (book.PolyJumpLimits, 
 	if rest.enabled {
 		rest.timeout = ms("fb_poly_prefire_rest_timeout_ms")
 		rest.maxAge = ms("fb_poly_prefire_rest_max_age_ms")
+		if jump.Enabled && e.threshold(ctx, "fb_poly_jump_probe_enabled") == 1 {
+			rest.cooldownProbeInterval = ms("fb_poly_jump_probe_interval_ms")
+		}
 	}
 	return jump, rest
 }
@@ -66,6 +69,63 @@ func (w *watch) fbPolyJumpCheck(index int, buyYes bool, detail map[string]any) s
 		return "fb_poly_jump_token_missing"
 	}
 	return w.Books.PolyJumpAssessment(token, time.Now(), w.entry.Params().jump, detail)
+}
+
+type fbCooldownProbe struct {
+	started, finished time.Time
+	result            map[string]any
+}
+
+// fbPolyCooldownProbe 异步采集本次突变期间 FB 是否仍开盘及实时赔率。
+// 每场、每个 FB 选项限频且只允许一个请求在途。结果仅写日志和后续机会快照，
+// 不作为放行依据，不占用下单锁，冷却结束仍需执行完整 REST 复核。
+func (w *watch) fbPolyCooldownProbe(order watchgroup.FBPolyOrderCheck, detail map[string]any) {
+	cfg := w.entry.Params().prefireREST
+	interval := cfg.cooldownProbeInterval
+	if !cfg.enabled || interval < 500*time.Millisecond || cfg.timeout <= 0 || cfg.timeout > 5*time.Second {
+		detail["status"] = "disabled"
+		return
+	}
+	sel, ok := fbSelection(w.OutcomeAt(order.FBIndex))
+	sess := w.entry.FBUserSession()
+	if !ok || !sess.Ready() || w.Context().Err() != nil {
+		detail["status"] = "unavailable"
+		return
+	}
+	now := time.Now()
+	w.cooldownProbeMu.Lock()
+	if w.cooldownProbes == nil {
+		w.cooldownProbes = make(map[int]fbCooldownProbe)
+	}
+	previous := w.cooldownProbes[order.FBIndex]
+	if previous.result != nil && now.Sub(previous.finished) <= interval+cfg.timeout {
+		detail["previous"] = previous.result
+	}
+	if !previous.started.IsZero() && (previous.finished.IsZero() || now.Sub(previous.started) < interval) {
+		w.cooldownProbeMu.Unlock()
+		detail["status"] = "rate_limited"
+		return
+	}
+	w.cooldownProbes[order.FBIndex] = fbCooldownProbe{started: now}
+	w.cooldownProbeMu.Unlock()
+	detail["status"] = "scheduled"
+	go func() {
+		ctx, cancel := context.WithTimeout(w.Context(), cfg.timeout)
+		defer cancel()
+		rows, err := broker.FBUserSelectionQuotes(ctx, sess.APIBase, sess.Token, []httpentity.FBSelection{sel})
+		finished := time.Now()
+		result := map[string]any{
+			"requested": order, "started_at_ms": now.UnixMilli(), "checked_at_ms": finished.UnixMilli(),
+			"elapsed_ms": finished.Sub(now).Milliseconds(), "quote_failed": err != nil || len(rows) != 1,
+		}
+		if err == nil && len(rows) == 1 {
+			result["fb_quote"] = rows[0]
+		}
+		w.cooldownProbeMu.Lock()
+		w.cooldownProbes[order.FBIndex] = fbCooldownProbe{started: now, finished: finished, result: result}
+		w.cooldownProbeMu.Unlock()
+		logger.InfoZ(w.Context(), "strategy_entry-fb-poly-cooldown-probe", zap.String("map_key", w.MapKey), zap.Any("probe", result))
+	}()
 }
 
 // fbPolyRESTCheck 并行重新读取 FB 实时报价和 Poly REST 盘口。
@@ -105,7 +165,8 @@ func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck, detail map[st
 	detail["elapsed_ms"] = time.Since(start).Milliseconds()
 	detail["fb_error"] = fbErr != nil
 	detail["poly_error"] = polyErr != nil
-	detail["timeout"] = ctx.Err() != nil
+	detail["timeout"] = ctx.Err() == context.DeadlineExceeded
+	detail["cancelled"] = ctx.Err() == context.Canceled
 	if len(rows) == 1 {
 		detail["fb_quote"] = rows[0]
 	}
@@ -114,12 +175,13 @@ func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck, detail map[st
 		detail["poly_tick_size"] = b.TickSize
 		detail["poly_min_order_size"] = b.MinOrderSize
 	}
-	if ctx.Err() != nil || time.Since(start) > cfg.maxAge || fbErr != nil || polyErr != nil || len(rows) != 1 || b == nil || b.AssetID != token {
-		return "fb_poly_rest_quote_failed"
-	}
-	if rows[0].SaleStatus != 1 {
+	// 即使 Poly 请求失败，已经获得的 FB 封盘报价仍是明确的拦截原因。
+	if fbErr == nil && len(rows) == 1 && rows[0].SaleStatus != 1 {
 		w.notifyPrefireClosed(w.Context(), order.FBIndex, sel, rows[0])
 		return "fb_sale_closed"
+	}
+	if ctx.Err() != nil || time.Since(start) > cfg.maxAge || fbErr != nil || polyErr != nil || len(rows) != 1 || b == nil || b.AssetID != token {
+		return "fb_poly_rest_quote_failed"
 	}
 	w.clearPrefireClosed(sel)
 	best := 1.0
@@ -161,7 +223,7 @@ func checkFBPolyRESTOrderDetail(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQ
 		return "fb_poly_rest_stale_book"
 	}
 	odds := 1 / o.FBPrice
-	minOdds := math.Floor(odds*0.98*100) / 100
+	minOdds := yesno.FBPolyMinOdds(o.FBPrice)
 	detail["fb_min_odds"] = minOdds
 	if minOdds <= 1 || fb.Odds+1e-6 < minOdds {
 		return "fb_poly_rest_fb_odds_changed"
@@ -180,15 +242,11 @@ func checkFBPolyRESTOrderDetail(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQ
 	if slip <= 0 {
 		slip = defaultPredictSlippage
 	}
-	limit := broker.LimitPriceWithAbsSlip(o.PolyPrice, slip)
-	qty := decimal.RequireFromString(strconv.FormatFloat(o.Qty, 'f', 4, 64)).Truncate(2)
-	px := decimal.RequireFromString(strconv.FormatFloat(limit, 'f', 4, 64))
+	limit, shares, notional := yesno.FBPolySignedBuy(o.PolyPrice, o.Qty, slip)
 	tick := number(b.TickSize)
-	if !(tick > 0 && tick < 1) || math.Abs(px.InexactFloat64()/tick-math.Round(px.InexactFloat64()/tick)) > 1e-7 {
+	if !(tick > 0 && tick < 1) || math.Abs(limit/tick-math.Round(limit/tick)) > 1e-7 {
 		return "fb_poly_rest_poly_tick_changed"
 	}
-	notional := qty.Mul(px).Truncate(2).InexactFloat64()
-	shares := qty.InexactFloat64()
 	if !(shares > 0 && notional >= 1) || number(b.MinOrderSize) <= 0 || shares < number(b.MinOrderSize) {
 		return "fb_poly_rest_poly_min_order"
 	}
@@ -218,13 +276,10 @@ func checkFBPolyRESTOrderDetail(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQ
 		return "fb_poly_rest_qty_limit"
 	}
 	// 以最差可能兑付为分母；手续费使用限价范围内最大值（p*(1-p)）。
-	payout := min(shares, broker.FBUSDSharesFromCNYPayout(stake*minOdds))
-	if !(payout > 0) || !(o.PolyFee >= 0 && o.PolyFee < 1 && o.FBFee >= 0 && o.FBFee < 1) {
+	cost, payout, fee, ok := yesno.FBPolyWorstCost(o, stake, minOdds, shares, notional)
+	if !ok {
 		return "fb_poly_rest_invalid_fee"
 	}
-	fee := shares*yesno.Fee(min(signedPrice, 0.5), o.PolyFee) +
-		o.Qty*yesno.Fee(1/minOdds, o.FBFee)
-	cost := (stakeUSD + notional + fee) / payout
 	detail["rechecked_cost"] = cost
 	detail["rechecked_payout"] = payout
 	detail["rechecked_fee"] = fee

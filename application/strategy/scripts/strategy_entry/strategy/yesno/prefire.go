@@ -26,6 +26,11 @@ func FBPolyPrefireCheck(ops *watchgroup.Ops, pick FilledPick, maxCost float64, d
 	restEnabled := ops.FBPolyRESTEnabled != nil && ops.FBPolyRESTEnabled()
 	detail["jump_enabled"] = jumpEnabled
 	detail["rest_enabled"] = restEnabled
+	order := watchgroup.FBPolyOrderCheck{
+		FBIndex: fb.Index, PolyIndex: poly.Index, PolyBuyYes: polyYes,
+		FBPrice: SidePx(fb.Side, fbYes), PolyPrice: SidePx(poly.Side, polyYes), Qty: pick.Qty,
+		FBFee: fb.Fee, PolyFee: poly.Fee, MaxCost: maxCost,
+	}
 	if jumpEnabled {
 		detail["stage"] = "initial_jump"
 		if ops.FBPolyJumpCheck == nil {
@@ -34,21 +39,33 @@ func FBPolyPrefireCheck(ops *watchgroup.Ops, pick FilledPick, maxCost float64, d
 		jump := map[string]any{}
 		detail["initial_jump"] = jump
 		if reason := ops.FBPolyJumpCheck(poly.Index, polyYes, jump); reason != "" {
+			if restEnabled && ops.FBPolyCooldownProbe != nil &&
+				(reason == "fb_poly_jump_short_window" || reason == "fb_poly_jump_long_window") {
+				probe := map[string]any{}
+				detail["cooldown_probe"] = probe
+				ops.FBPolyCooldownProbe(order, probe)
+			}
 			return reason
 		}
 	}
 	if restEnabled {
+		if ops.FBPolyPlanSlippage != nil {
+			if slip, enabled := ops.FBPolyPlanSlippage(); enabled {
+				detail["stage"] = "plan"
+				plan := map[string]any{}
+				detail["plan"] = plan
+				if reason := FBPolyPlanCostCheck(order, slip, plan); reason != "" {
+					return reason
+				}
+			}
+		}
 		detail["stage"] = "rest"
 		if ops.FBPolyRESTCheck == nil {
 			return "fb_poly_rest_unavailable"
 		}
 		rest := map[string]any{}
 		detail["rest"] = rest
-		if reason := ops.FBPolyRESTCheck(watchgroup.FBPolyOrderCheck{
-			FBIndex: fb.Index, PolyIndex: poly.Index, PolyBuyYes: polyYes,
-			FBPrice: SidePx(fb.Side, fbYes), PolyPrice: SidePx(poly.Side, polyYes), Qty: pick.Qty,
-			FBFee: fb.Fee, PolyFee: poly.Fee, MaxCost: maxCost,
-		}, rest); reason != "" {
+		if reason := ops.FBPolyRESTCheck(order, rest); reason != "" {
 			return reason
 		}
 	} else if reason := FBSaleCheck(ops, detail, pick.Yes, pick.No); reason != "" {

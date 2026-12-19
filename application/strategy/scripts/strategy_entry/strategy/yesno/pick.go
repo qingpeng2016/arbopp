@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
@@ -80,10 +81,10 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 			}
 			// 成本门槛通过即记入候选；份额是否可下由 CheckOrderSize 判定。
 			sizeInput := OrderSizeCheckInput{
-				Platforms: []string{yes.Platform, no.Platform},
-				BestAsks:  []float64{yesAsk, noAsk},
-				AskSizes:  []float64{yesTopSz, noTopSz},
-				MaxOrderQty: lim.MaxOrderQty,
+				Platforms:    []string{yes.Platform, no.Platform},
+				BestAsks:     []float64{yesAsk, noAsk},
+				AskSizes:     []float64{yesTopSz, noTopSz},
+				MaxOrderQty:  lim.MaxOrderQty,
 				AmountLimits: lim.AmountLimits,
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
@@ -95,6 +96,21 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				}
 			}
 			chk := CheckOrderSize(sizeInput)
+			if chk.OK && yes.Platform == appcommon.PlatformFB && no.Platform == appcommon.PlatformPolymarket && r.w.Ops.FBPolyPlanSlippage != nil {
+				if slip, enabled := r.w.Ops.FBPolyPlanSlippage(); enabled {
+					chk = capFBPolyPlanQty(chk, noAsk, slip, lim.AmountLimits.MaxOrderAmount)
+					if chk.OK {
+						// 保存发现机会时的最差签名成本。即使随后因跳价被拦截，
+						// 也能分析原始卖一收益与实际发单成本的差异。
+						plan := map[string]any{}
+						plan["skip_reason"] = FBPolyPlanCostCheck(watchgroup.FBPolyOrderCheck{
+							FBPrice: yesAsk, PolyPrice: noAsk, Qty: chk.Qty,
+							FBFee: yes.Fee, PolyFee: no.Fee, MaxCost: lim.MaxCost,
+						}, slip, plan)
+						chk.Snapshot["fb_poly_plan_cost"] = plan
+					}
+				}
+			}
 			if chk.OK {
 				chk = ApplyLegOrderGates(chk, yes, no, true, false, lim.AmountLimits)
 			}

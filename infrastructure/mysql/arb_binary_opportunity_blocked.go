@@ -2,21 +2,29 @@ package mysql
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"gorm.io/gorm"
 )
 
-// blockedOpportunity identifies a recorded skip, excluding candidates that were never selected.
+// blockedOpportunity 只收录已经进入实际发单预检的风控拦截。
+// 历史行没有 selected_for_order 时，以预检原因确认是否已选中。
 func blockedOpportunity(row *entity.ArbBinaryOpportunity) bool {
 	if row == nil || row.ExtData == nil {
 		return false
 	}
 	var ext struct {
-		Ordered *bool  `json:"ordered"`
-		Reason  string `json:"skip_order_reason"`
+		Ordered          *bool  `json:"ordered"`
+		SelectedForOrder *bool  `json:"selected_for_order"`
+		Reason           string `json:"skip_order_reason"`
 	}
-	return json.Unmarshal([]byte(*row.ExtData), &ext) == nil && ext.Ordered != nil && !*ext.Ordered && ext.Reason != "" && ext.Reason != "not_selected_for_order"
+	if json.Unmarshal([]byte(*row.ExtData), &ext) != nil || ext.Ordered == nil || *ext.Ordered ||
+		(ext.SelectedForOrder != nil && !*ext.SelectedForOrder) {
+		return false
+	}
+	return ext.Reason == "fb_sale_check_failed" || ext.Reason == "fb_sale_closed" ||
+		strings.HasPrefix(ext.Reason, "fb_poly_jump_") || strings.HasPrefix(ext.Reason, "fb_poly_rest_")
 }
 
 // persistBlockedOpportunities copies the stored discovery snapshot atomically with its source row.
@@ -56,6 +64,8 @@ FROM arb_binary_opportunity o
 WHERE o.id IN ?
   AND JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) NOT IN ('', 'not_selected_for_order')
+      AND (JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed')
+           OR LEFT(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')), 13) IN ('fb_poly_jump_', 'fb_poly_rest_'))
+      AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id`, ids).Error
 }
