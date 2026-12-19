@@ -32,6 +32,10 @@ go.work.sum
 !deployment.yaml
 !service.yaml
 conf/local.conf.yaml
+conf/id_rsa
+conf/id_rsa.pub
+id_rsa
+id_rsa.pub
 deploy/.deploy.env
 conf/dev.conf-test.yaml
 .idea
