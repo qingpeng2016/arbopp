@@ -31,11 +31,12 @@ emit_section() {
 
 {
   emit_header
-  emit_section "1/5 schema + 全局种子" "$ROOT/docs/sql/rebuild_database_full.sql"
-  emit_section "2/5 market_category 联赛" "$ROOT/docs/sql/config_market_category_install.sql"
-  emit_section "3/5 config_strategy_fee" "$ROOT/docs/sql/config_strategy_fee.sql"
-  emit_section "4/5 predict_market_sync" "$ROOT/docs/sql/predict_market_sync.sql"
-  emit_section "5/5 predict 全联赛对齐" "$ROOT/docs/sql/migration_predict_all_league_align.sql"
+  emit_section "1/6 schema + 全局种子" "$ROOT/docs/sql/rebuild_database_full.sql"
+  emit_section "2/6 market_category 联赛" "$ROOT/docs/sql/config_market_category_install.sql"
+  emit_section "3/6 config_strategy_fee" "$ROOT/docs/sql/config_strategy_fee.sql"
+  emit_section "4/6 predict_market_sync" "$ROOT/docs/sql/predict_market_sync.sql"
+  emit_section "5/6 predict 全联赛对齐" "$ROOT/docs/sql/migration_predict_all_league_align.sql"
+  emit_section "6/6 下单前拦截审计" "$ROOT/docs/sql/migration_arb_binary_opportunity_blocked.sql"
   echo "SET FOREIGN_KEY_CHECKS = 1;"
   echo "-- done"
 } > "$OUT"

@@ -60,20 +60,23 @@ func (w *watch) polyRiskToken(index int, buyYes bool) string {
 }
 
 // fbPolyJumpCheck 检查实际买入方向的 Poly token；冷却期间发现机会也不发两腿。
-func (w *watch) fbPolyJumpCheck(index int, buyYes bool) string {
+func (w *watch) fbPolyJumpCheck(index int, buyYes bool, detail map[string]any) string {
 	token := w.polyRiskToken(index, buyYes)
 	if token == "" {
 		return "fb_poly_jump_token_missing"
 	}
-	return w.Books.PolyJumpReason(token, time.Now(), w.entry.Params().jump)
+	return w.Books.PolyJumpAssessment(token, time.Now(), w.entry.Params().jump, detail)
 }
 
 // fbPolyRESTCheck 并行重新读取 FB 实时报价和 Poly REST 盘口。
 // 保持已选定方向、份额和限价不变，按新盘口验证它们仍可执行且有足够收益。
 // 失败整组退出，避免临时改量造成落库、签名或两腿份额不一致。
-func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck) (reason string) {
+func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck, detail map[string]any) (reason string) {
 	p := w.entry.Params()
 	cfg := p.prefireREST
+	detail["timeout_ms"] = cfg.timeout.Milliseconds()
+	detail["max_age_ms"] = cfg.maxAge.Milliseconds()
+	detail["requested"] = order
 	if cfg.timeout <= 0 || cfg.timeout > 5*time.Second || cfg.maxAge <= 0 || cfg.maxAge > 5*time.Second {
 		return "fb_poly_rest_invalid_config"
 	}
@@ -99,6 +102,18 @@ func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck) (reason strin
 	})
 	wg.Go(func() { b, polyErr = w.entry.poly.GetOrderBook(ctx, httpentity.GetOrderBookRequest{TokenID: token}) })
 	wg.Wait()
+	detail["elapsed_ms"] = time.Since(start).Milliseconds()
+	detail["fb_error"] = fbErr != nil
+	detail["poly_error"] = polyErr != nil
+	detail["timeout"] = ctx.Err() != nil
+	if len(rows) == 1 {
+		detail["fb_quote"] = rows[0]
+	}
+	if b != nil {
+		detail["poly_book_at_ms"] = b.Timestamp
+		detail["poly_tick_size"] = b.TickSize
+		detail["poly_min_order_size"] = b.MinOrderSize
+	}
 	if ctx.Err() != nil || time.Since(start) > cfg.maxAge || fbErr != nil || polyErr != nil || len(rows) != 1 || b == nil || b.AssetID != token {
 		return "fb_poly_rest_quote_failed"
 	}
@@ -113,6 +128,7 @@ func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck) (reason strin
 			best = min(best, price)
 		}
 	}
+	detail["poly_best_ask"] = best
 	defer func() {
 		logger.InfoZ(w.Context(), "strategy_entry-fb-poly-prefire-rest",
 			zap.String("map_key", w.MapKey), zap.String("token", token),
@@ -124,27 +140,34 @@ func (w *watch) fbPolyRESTCheck(order watchgroup.FBPolyOrderCheck) (reason strin
 	if p.jump.Enabled && book.ValidPrice(best) && math.Abs(best-order.PolyPrice)+1e-9 >= min(p.jump.ShortDelta, p.jump.LongDelta) {
 		return "fb_poly_jump_rest_difference"
 	}
-	return checkFBPolyRESTOrder(order, rows[0], b, p, time.Now())
+	return checkFBPolyRESTOrderDetail(order, rows[0], b, p, time.Now(), detail)
 }
 
 // checkFBPolyRESTOrder 纯计算：按新赔率、有效深度、实际签名金额和最差允许赔率重算成本。
 // FB 本金按原订单赔率计算；Poly 限价包含发单滑点及签名层的分/份向下取整。
 func checkFBPolyRESTOrder(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQuote, b *httpentity.OrderBookResponse, p Params, now time.Time) string {
+	return checkFBPolyRESTOrderDetail(o, fb, b, p, now, map[string]any{})
+}
+
+func checkFBPolyRESTOrderDetail(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQuote, b *httpentity.OrderBookResponse, p Params, now time.Time, detail map[string]any) string {
 	if b == nil || !book.ValidPrice(o.FBPrice) || !book.ValidPrice(o.PolyPrice) || !(o.Qty > 0) ||
 		!(o.MaxCost > 0) || !(fb.Odds > 1) || math.IsInf(fb.Odds, 0) || fb.SaleStatus != 1 {
 		return "fb_poly_rest_invalid_quote"
 	}
 	ts, err := strconv.ParseInt(b.Timestamp, 10, 64)
 	age := now.Sub(time.UnixMilli(ts))
+	detail["book_age_ms"] = age.Milliseconds()
 	if err != nil || age < -time.Second || age > p.prefireREST.maxAge {
 		return "fb_poly_rest_stale_book"
 	}
 	odds := 1 / o.FBPrice
 	minOdds := math.Floor(odds*0.98*100) / 100
+	detail["fb_min_odds"] = minOdds
 	if minOdds <= 1 || fb.Odds+1e-6 < minOdds {
 		return "fb_poly_rest_fb_odds_changed"
 	}
 	stake := broker.FBStakeForShares(o.Qty, odds)
+	detail["fb_stake_cny"] = stake
 	configMin := p.FBMinStake
 	if configMin <= 0 {
 		configMin = 10
@@ -170,6 +193,9 @@ func checkFBPolyRESTOrder(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQuote, 
 		return "fb_poly_rest_poly_min_order"
 	}
 	signedPrice := notional / shares
+	detail["poly_signed_price"] = signedPrice
+	detail["poly_signed_qty"] = shares
+	detail["poly_notional_usd"] = notional
 	if !book.ValidPrice(signedPrice) {
 		return "fb_poly_rest_poly_price_invalid"
 	}
@@ -180,6 +206,7 @@ func checkFBPolyRESTOrder(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQuote, 
 			depth += size
 		}
 	}
+	detail["poly_depth_at_limit"] = depth
 	if depth+1e-9 < shares {
 		return "fb_poly_rest_poly_depth"
 	}
@@ -198,6 +225,10 @@ func checkFBPolyRESTOrder(o watchgroup.FBPolyOrderCheck, fb broker.FBLiveQuote, 
 	fee := shares*yesno.Fee(min(signedPrice, 0.5), o.PolyFee) +
 		o.Qty*yesno.Fee(1/minOdds, o.FBFee)
 	cost := (stakeUSD + notional + fee) / payout
+	detail["rechecked_cost"] = cost
+	detail["rechecked_payout"] = payout
+	detail["rechecked_fee"] = fee
+	detail["cost_limit"] = min(o.MaxCost, p.MaxCost, 1)
 	if !(cost < min(o.MaxCost, p.MaxCost, 1)) {
 		return "fb_poly_rest_cost_limit"
 	}

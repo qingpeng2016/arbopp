@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -168,18 +169,20 @@ func (r *fbMarketSnapshotRepo) AssignFixtureMap(ctx context.Context, fixture *en
 				Where("id = ? AND platform = ?", fixture.ID, appcommon.PlatformFB).Take(&current).Error; err != nil {
 				return err
 			}
-			if !sameFBFixtureIdentity(&current, fixture) {
+			if !sameFBFixtureIdentity(&current, fixture) || !reflect.DeepEqual(current.MapKey, fixture.MapKey) || current.MapVerified != fixture.MapVerified {
 				return nil
 			}
 			verified := 0
 			if mapKey != nil {
 				verified = 1
 			}
-			if err := r.market.Update(ctx, tx, map[string]interface{}{"id = ?": current.ID},
-				map[string]interface{}{"map_key": mapKey, "map_verified": verified}); err != nil {
-				return err
+			if !reflect.DeepEqual(current.MapKey, mapKey) || current.MapVerified != verified {
+				if err := r.market.Update(ctx, tx, map[string]interface{}{"id = ?": current.ID},
+					map[string]interface{}{"map_key": mapKey, "map_verified": verified}); err != nil {
+					return err
+				}
 			}
-			if err := r.outcome.Update(ctx, tx, map[string]interface{}{"market_row_id = ?": current.ID},
+			if err := r.outcome.Update(ctx, tx, map[string]interface{}{"market_row_id = ?": current.ID, "NOT (map_key <=> ?)": mapKey},
 				map[string]interface{}{"map_key": mapKey}); err != nil {
 				return err
 			}

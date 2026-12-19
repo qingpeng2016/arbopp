@@ -115,3 +115,25 @@ func TestFBStrategyOutcomeKeyRejectsWrongSide(t *testing.T) {
 		t.Fatalf("Fenerbahce away key = %q", got)
 	}
 }
+
+func TestFBStrategyOutcomeKeyLeagueAlias(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	const key = "v1|阿联酋超|uae-hat-dub-2026-12-19"
+	peers := []entity.MarketOutcome{
+		{Platform: "POLYMARKET", OutcomeType: "moneyline",
+			OutcomeName: ptr("Will Hatta SC win on 2026-12-19?"), Slug: ptr("uae-hat-dub-2026-12-19-hat"),
+			Competition: ptr("阿联酋超"), CompetitionEn: ptr("UAE Pro League")},
+		{Platform: "POLYMARKET", OutcomeType: "moneyline",
+			OutcomeName: ptr("Will Dubai United FC win on 2026-12-19?"), Slug: ptr("uae-hat-dub-2026-12-19-dub"),
+			Competition: ptr("阿联酋超"), CompetitionEn: ptr("UAE Pro League")},
+	}
+	home := FBStrategyOutcomeKey("Hatta SC vs United FC", key, 1, peers)
+	away := FBStrategyOutcomeKey("Hatta SC vs United FC", key, 2, peers)
+	if home != key+"|hatta" || away != key+"|dubai_united" {
+		t.Fatalf("home=%q away=%q", home, away)
+	}
+	peers[1].CompetitionEn = ptr("Premier League")
+	if got := FBStrategyOutcomeKey("Hatta SC vs United FC", key, 2, peers); got != "" {
+		t.Fatalf("alias must not leak across leagues: %s", got)
+	}
+}

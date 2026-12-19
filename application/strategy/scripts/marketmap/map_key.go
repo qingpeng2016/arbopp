@@ -70,6 +70,7 @@ func BuildOutcomeGroupKeyFromMapKey(mapKey, outcomeNorm string) string {
 }
 
 type fixtureGroupKey struct {
+	scope         string
 	competition   string
 	competitionEn string
 	fixtureID     string

@@ -122,7 +122,7 @@ func fbQuoteUpdatesClosed(updates []fbQuoteUpdate) bool {
 }
 
 // fbSaleOpenForFire 下单前打一次报价。只有 ss==1 才允许随后并发发两腿。
-func (w *watch) fbSaleOpenForFire(outcomeIndex int) (bool, error) {
+func (w *watch) fbSaleOpenForFire(outcomeIndex int, detail map[string]any) (bool, error) {
 	if w == nil || w.entry == nil || outcomeIndex < 0 || outcomeIndex >= len(w.Outcomes) {
 		return false, fmt.Errorf("fb sale check unavailable")
 	}
@@ -130,6 +130,8 @@ func (w *watch) fbSaleOpenForFire(outcomeIndex int) (bool, error) {
 	if !ok {
 		return false, fmt.Errorf("fb selection missing")
 	}
+	detail["market_id"] = sel.MarketID
+	detail["selection"] = sel.Type
 	sess := w.entry.FBUserSession()
 	if !sess.Ready() {
 		return false, fmt.Errorf("fb user token is not ready")
@@ -142,7 +144,12 @@ func (w *watch) fbSaleOpenForFire(outcomeIndex int) (bool, error) {
 	defer cancel()
 	start := time.Now()
 	rows, err := broker.FBUserSelectionQuotes(cctx, sess.APIBase, sess.Token, []httpentity.FBSelection{sel})
-	open := err == nil
+	detail["elapsed_ms"] = time.Since(start).Milliseconds()
+	detail["quote_count"] = len(rows)
+	if len(rows) == 1 {
+		detail["quote"] = rows[0]
+	}
+	open := err == nil && len(rows) == 1
 	var closed broker.FBLiveQuote
 	if err == nil {
 		for _, row := range rows {

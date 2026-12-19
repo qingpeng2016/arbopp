@@ -126,7 +126,7 @@ func (r *MarketOutcomeImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list [
 				"market_row_id", "platform_market_id", "outcome_name", "market_name", "desc", "market_address", "market_url",
 				"yes_token_id", "no_token_id", "selection_id",
 				"market_start_time", "market_end_time", "outcome_type",
-				"volume_total", "volume24hr", "slug", "competition", "competition_en", "config",
+				"volume_total", "volume24hr", "slug", "competition", "competition_en", "config", "map_key",
 			}),
 		}).CreateInBatches(list, 100).Error
 	}
@@ -134,7 +134,15 @@ func (r *MarketOutcomeImpl) BatchUpsert(ctx context.Context, tx *gorm.DB, list [
 		// Retry the enclosing transaction if MySQL rolls it back on a deadlock.
 		return upsert(tx)
 	}
-	return withDeadlockRetry(func() error { return upsert(r.db) })
+	// 非 FB 同步任务在父场次锁内读取最新 map_key，和 market_map 串行化。
+	return withDeadlockRetry(func() error {
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := inheritOutcomeMapKeys(tx, list); err != nil {
+				return err
+			}
+			return upsert(tx)
+		})
+	})
 }
 
 func sortMarketOutcomesForUpsert(list []*entity.MarketOutcome) {
@@ -155,4 +163,34 @@ func marketOutcomeUpsertLockKey(m *entity.MarketOutcome) string {
 		sub = *m.SubCategory
 	}
 	return m.Platform + "\x00" + m.PlatformMarketOutcomeID + "\x00" + cat + "\x00" + sub
+}
+
+// inheritOutcomeMapKeys 使用数据库当前父场次的 key，不能使用同步前的旧快照。
+func inheritOutcomeMapKeys(tx *gorm.DB, outcomes []*entity.MarketOutcome) error {
+	ids := make([]uint, 0)
+	keys := make(map[uint]*string)
+	for _, o := range outcomes {
+		if o.MarketRowID == 0 {
+			return fmt.Errorf("missing parent market for outcome %s", o.PlatformMarketOutcomeID)
+		}
+		if _, seen := keys[o.MarketRowID]; !seen {
+			ids = append(ids, o.MarketRowID)
+			keys[o.MarketRowID] = nil
+		}
+	}
+	var parents []entity.Market
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "map_key").
+		Where("id IN ?", ids).Order("id ASC").Find(&parents).Error; err != nil {
+		return err
+	}
+	if len(parents) != len(ids) {
+		return fmt.Errorf("missing market rows while inheriting outcome map keys")
+	}
+	for _, parent := range parents {
+		keys[parent.ID] = parent.MapKey
+	}
+	for _, o := range outcomes {
+		o.MapKey = keys[o.MarketRowID]
+	}
+	return nil
 }

@@ -37,9 +37,13 @@ func FBStrategyOutcomeKey(fixtureName, mapKey string, selection int, peers []per
 		if !p.ParseOK || p.OutcomeNorm == "draw" {
 			continue
 		}
-		polyName := fbTeamName(foldFixtureName(p.OutcomeTeam))
-		matchWanted := fbOutcomeSideMatch(wanted, wantedNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
-		matchOther := fbOutcomeSideMatch(other, otherNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
+		competition := ""
+		if peer.CompetitionEn != nil {
+			competition = *peer.CompetitionEn
+		}
+		polyName := fbScopedTeamName(fbTeamName(foldFixtureName(p.OutcomeTeam)), competition)
+		matchWanted := fbOutcomeSideMatch(fbScopedTeamName(wanted, competition), wantedNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
+		matchOther := fbOutcomeSideMatch(fbScopedTeamName(other, competition), otherNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
 		if matchWanted && matchOther {
 			return ""
 		}

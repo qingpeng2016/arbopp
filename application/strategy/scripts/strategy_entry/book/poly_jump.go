@@ -60,14 +60,36 @@ func (s *Store) recordPolyAsk(b *Book, at time.Time) {
 // PolyJumpReason 检查短、长两个窗口内是否出现过突变，并在最后一次突变后等待冷却。
 // 历史缺失、盘口断开时暂停开仓，直到积累完整有效窗口。
 func (s *Store) PolyJumpReason(token string, now time.Time, l PolyJumpLimits) string {
+	return s.PolyJumpAssessment(token, now, l, nil)
+}
+
+// PolyJumpAssessment 同一次检查记录阈值、历史范围和触发冷却的价格证据。
+func (s *Store) PolyJumpAssessment(token string, now time.Time, l PolyJumpLimits, detail map[string]any) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if detail != nil {
+		detail["token_id"] = token
+		detail["checked_at_ms"] = now.UnixMilli()
+		detail["short_window_ms"] = l.ShortWindow.Milliseconds()
+		detail["long_window_ms"] = l.LongWindow.Milliseconds()
+		detail["cooldown_ms"] = l.Cooldown.Milliseconds()
+		detail["short_delta"] = l.ShortDelta
+		detail["long_delta"] = l.LongDelta
+	}
 	if l.ShortWindow <= 0 || l.LongWindow < l.ShortWindow || l.Cooldown <= 0 ||
 		l.LongWindow+l.Cooldown > polyAskRetention || !(l.ShortDelta > 0 && l.ShortDelta < 1) ||
 		!(l.LongDelta > 0 && l.LongDelta < 1) {
 		return "fb_poly_jump_invalid_config"
 	}
 	h := s.polyAsks[token]
+	if detail != nil {
+		detail["sample_count"] = len(h)
+		if len(h) > 0 {
+			detail["first_sample_at_ms"] = h[0].at.UnixMilli()
+			detail["last_sample_at_ms"] = h[len(h)-1].at.UnixMilli()
+			detail["last_ask"] = h[len(h)-1].price
+		}
+	}
 	if len(h) == 0 || h[0].at.After(now.Add(-max(l.LongWindow, l.Cooldown))) {
 		return "fb_poly_jump_warming_up"
 	}
@@ -77,10 +99,10 @@ func (s *Store) PolyJumpReason(token string, now time.Time, l PolyJumpLimits) st
 	if h[len(h)-1].price <= 0 {
 		return "fb_poly_jump_book_unavailable"
 	}
-	if jumpWithin(h, now, l.ShortWindow, l.Cooldown, l.ShortDelta) {
+	if jumpWithin(h, now, l.ShortWindow, l.Cooldown, l.ShortDelta, detail) {
 		return "fb_poly_jump_short_window"
 	}
-	if jumpWithin(h, now, l.LongWindow, l.Cooldown, l.LongDelta) {
+	if jumpWithin(h, now, l.LongWindow, l.Cooldown, l.LongDelta, detail) {
 		return "fb_poly_jump_long_window"
 	}
 	return ""
@@ -88,7 +110,8 @@ func (s *Store) PolyJumpReason(token string, now time.Time, l PolyJumpLimits) st
 
 // 滑动窗口使用单调队列维护极值，每条历史最多进出队列一次。
 // 旧价格持续到下一次变价，窗口边界保留该价格作为基准。
-func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration, delta float64) bool {
+func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration, delta float64, detail map[string]any) bool {
+	lastTrigger, triggerLow, triggerHigh := -1, 0, 0
 	var low, high []int
 	start := 0
 	for i, sample := range h {
@@ -112,13 +135,34 @@ func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration
 		high = append(high, i)
 		if !sample.at.Before(now.Add(-cooldown)) &&
 			(h[low[0]].price <= 0 || h[high[0]].price-h[low[0]].price+1e-9 >= delta) {
-			return true
+			if detail == nil {
+				return true
+			}
+			// 后续仍满足突变条件的样本会延长冷却，记录最后一个触发样本。
+			lastTrigger, triggerLow, triggerHigh = i, low[0], high[0]
 		}
+	}
+	if lastTrigger >= 0 {
+		sample, lowSample, highSample := h[lastTrigger], h[triggerLow], h[triggerHigh]
+		detail["trigger"] = map[string]any{
+			"at_ms": sample.at.UnixMilli(), "window_ms": window.Milliseconds(),
+			"min_ask": lowSample.price, "max_ask": highSample.price,
+			"min_at_ms": lowSample.at.UnixMilli(), "max_at_ms": highSample.at.UnixMilli(),
+			"delta": highSample.price - lowSample.price, "threshold": delta,
+			"book_gap":              lowSample.price <= 0,
+			"cooldown_until_ms":     sample.at.Add(cooldown).UnixMilli(),
+			"cooldown_remaining_ms": max(int64(0), sample.at.Add(cooldown).Sub(now).Milliseconds()),
+		}
+		return true
 	}
 	// 即使没有新变价，也必须等待断流后的完整历史窗口。
 	for i := len(h) - 1; i >= 0; i-- {
 		if h[i].price <= 0 {
-			return i+1 == len(h) || h[i+1].at.After(now.Add(-window))
+			blocked := i+1 == len(h) || h[i+1].at.After(now.Add(-window))
+			if blocked && detail != nil {
+				detail["trigger"] = map[string]any{"book_gap": true, "gap_at_ms": h[i].at.UnixMilli(), "window_ms": window.Milliseconds()}
+			}
+			return blocked
 		}
 		if h[i].at.Before(now.Add(-window)) {
 			break

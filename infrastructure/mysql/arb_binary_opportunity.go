@@ -43,6 +43,17 @@ func (r *ArbBinaryOpportunityImpl) BatchCreate(ctx context.Context, tx *gorm.DB,
 	if len(list) == 0 {
 		return nil
 	}
+	for _, row := range list {
+		if blockedOpportunity(row) {
+			// A risk block must retain both the source opportunity and audit snapshot.
+			return tx.WithContext(ctx).Transaction(func(t *gorm.DB) error {
+				if err := t.CreateInBatches(list, 100).Error; err != nil {
+					return err
+				}
+				return persistBlockedOpportunities(t, list)
+			})
+		}
+	}
 	return tx.WithContext(ctx).CreateInBatches(list, 100).Error
 }
 
@@ -54,7 +65,7 @@ func (r *ArbBinaryOpportunityImpl) Save(ctx context.Context, tx *gorm.DB, row *e
 		tx = r.db
 	}
 	if row.ID == 0 {
-		return tx.WithContext(ctx).Create(row).Error
+		return r.BatchCreate(ctx, tx, []*entity.ArbBinaryOpportunity{row})
 	}
 	return tx.WithContext(ctx).Save(row).Error
 }

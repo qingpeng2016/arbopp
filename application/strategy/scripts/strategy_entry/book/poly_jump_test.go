@@ -49,3 +49,28 @@ func TestPolyBatchJumpUsesFinalBook(t *testing.T) {
 		t.Fatalf("unexpected history %+v", h)
 	}
 }
+
+func TestPolyJumpAssessmentEvidence(t *testing.T) {
+	l := PolyJumpLimits{Enabled: true, ShortWindow: 2 * time.Second, LongWindow: 5 * time.Second,
+		Cooldown: 5 * time.Second, ShortDelta: .05, LongDelta: .10}
+	now := time.UnixMilli(1797665040892)
+	s := NewStore()
+	s.EnablePolyAskHistory()
+	s.polyAsks["token"] = []polyAskSample{
+		{now.Add(-time.Minute), .62},
+		{now.Add(-1087 * time.Millisecond), .61},
+		{now.Add(-415 * time.Millisecond), .34},
+	}
+	detail := map[string]any{}
+	if got := s.PolyJumpAssessment("token", now, l, detail); got != "fb_poly_jump_short_window" {
+		t.Fatal(got)
+	}
+	trigger := detail["trigger"].(map[string]any)
+	if trigger["at_ms"] != now.Add(-415*time.Millisecond).UnixMilli() || trigger["min_ask"] != .34 ||
+		trigger["max_ask"] != .62 || trigger["cooldown_remaining_ms"] != int64(4585) {
+		t.Fatalf("incorrect trigger evidence: %+v", trigger)
+	}
+	if got := s.PolyJumpAssessment("token", now.Add(5*time.Second), l, map[string]any{}); got != "" {
+		t.Fatal(got)
+	}
+}

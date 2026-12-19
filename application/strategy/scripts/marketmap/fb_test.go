@@ -128,21 +128,29 @@ func TestFBSameFixtureLooseNames(t *testing.T) {
 	}
 }
 
-func TestMatchFBFixturesAcrossLeagueNames(t *testing.T) {
+func TestMatchFBFixturesWithinAlignedLeague(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	start := "2026-12-15 20:00:00"
-	poly := entity.Market{ID: 1, Platform: "POLYMARKET", Name: ptr("Manchester City FC vs. Bradford City AFC"), EventStartTime: ptr(start)}
-	fb := entity.Market{ID: 3, Platform: "FB", Name: ptr("Manchester City FC vs Bradford City"), EventStartTime: ptr(start)}
-	other := entity.Market{ID: 2, Platform: "POLYMARKET", Name: ptr("Leeds United vs Arsenal FC"), EventStartTime: ptr(start)}
+	poly := entity.Market{ID: 1, Platform: "POLYMARKET", Name: ptr("Manchester City FC vs. Bradford City AFC"),
+		EventStartTime: ptr(start), Category: ptr("Sports"), SubCategory: ptr("Football"), CompetitionEn: ptr("EFL CUP")}
+	fb := poly
+	fb.ID, fb.Platform, fb.Name = 3, "FB", ptr("Manchester City FC vs Bradford City")
+	other := poly
+	other.ID, other.CompetitionEn = 2, ptr("England League Cup")
 	efl := fixtureGroupKey{competition: "英格兰联赛杯", competitionEn: "EFL CUP", fixtureID: "efl-mac-bra"}
 	otherLeague := fixtureGroupKey{competition: "England League Cup", competitionEn: "England League Cup", fixtureID: "other"}
 	rows := []entity.Market{poly, other, fb}
-	got := matchFBFixtures(rows, []int{2}, map[fixtureGroupKey][]mapMember{
+	groups := map[fixtureGroupKey][]mapMember{
 		efl:         {{id: 1, platform: "POLYMARKET"}},
 		otherLeague: {{id: 2, platform: "POLYMARKET"}},
-	})
+	}
+	got := matchFBFixtures(rows, []int{2}, groups)
 	if got[efl].id != fb.ID || len(got) != 1 {
 		t.Fatalf("matchFBFixtures = %v", got)
+	}
+	delete(groups, efl)
+	if got := matchFBFixtures(rows, []int{2}, groups); len(got) != 0 {
+		t.Fatalf("different league must not match: %v", got)
 	}
 }
 
@@ -153,6 +161,9 @@ func TestMatchFBFixtures(t *testing.T) {
 	sx := entity.Market{ID: 2, Platform: "SXBET", Name: ptr("Arsenal vs Brentford"), EventStartTime: ptr("2026-12-02T15:15:00-05:00")}
 	group := fixtureGroupKey{competition: "英超", competitionEn: "Premier League", fixtureID: "epl-bre-ars-2026-12-02"}
 	other := fixtureGroupKey{competition: "英超", competitionEn: "Premier League", fixtureID: "other"}
+	for _, row := range []*entity.Market{&fb, &poly, &sx} {
+		row.Category, row.SubCategory, row.CompetitionEn = ptr("Sports"), ptr("Football"), ptr("Premier League")
+	}
 	polyMember, sxMember := mapMember{1, "POLYMARKET"}, mapMember{2, "SXBET"}
 	for _, tc := range []struct {
 		name      string
@@ -192,5 +203,51 @@ func TestMatchFBFixtures(t *testing.T) {
 				t.Fatalf("matchFBFixtures = %v, want successful match: %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFBConfirmedLeagueAliases(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	cases := []struct{ league, fb, poly string }{
+		{"Saudi Pro League", "Al Ittihad Jeddah vs AL Shabab FC (KSA)", "Al Ittihad Saudi Club vs. Al Shabab Saudi Club"},
+		{"Coupe de France", "US Cosne vs AJ Auxerre", "Cosne USC Football vs. AJ Auxerre"},
+		{"Coupe de France", "Limonest FC vs Annecy FC", "FC Limonest Saint-Didier vs. FC Annecy"},
+		{"Coupe de France", "RC Lens vs US Reipertswille", "Racing Club de Lens vs. US Reipertswiller"},
+		{"Coupe de France", "Sable sur Sarthe vs Stade Rennes", "Sablé FC vs. Stade Rennais FC 1901"},
+		{"Coupe de France", "US Saint Omer vs Racing Besancon", "US Pays de Saint-Omer vs. Racing Besançon"},
+		{"Coupe de France", "St Pryve St Hilaire FC vs US Orleans", "Saint-Pryvé Saint-Hilaire FC vs. US Orléans Loiret"},
+		{"Coupe de France", "CO Les Ulis vs St Ouen L Aumone AS", "CO Les Ulis vs. AS Saint-Ouen-l'Aumône"},
+		{"LaLiga", "Athletic Bilbao vs Real Betis", "Athletic Club vs. Real Betis Balompié"},
+		{"Serie C", "SSD Citta Di Campobasso vs AC Reggiana", "Campobasso FC vs. Reggiana 1919"},
+		{"Serie C", "Desenzano Calvina vs AS Cittadella", "Calcio Desenzano vs. AS Cittadella"},
+		{"Women's Super League 2", "Sheffield United FC (w) vs Sunderland AFC (w)", "Sheffield United LFC vs. Sunderland AFC"},
+		{"LaLiga2", "Celta Fortuna B vs Club Deportivo Eldense", "Celta Fortuna vs. CD Eldense"},
+		{"Liga Portugal 2", "FC Porto B vs Sporting Lisbon B", "FC Porto B vs. Sporting CP B"},
+		{"Egyptian Premier League", "Abu Qair Semads vs Wadi Degla SC", "Abo Qir Semad SC vs. Wadi Degla SC"},
+		{"Liga Portugal 2", "Portimonense SC vs Lusitania FC Lourosa", "Portimonense SAD vs. Lusitania FC Lourosa"},
+		{"UAE Pro League", "Hatta SC vs United FC", "Hatta SC vs. Dubai United FC"},
+		{"Egyptian Premier League", "Asyut Petroleum vs Enppi Club", "Asyut Petroleum SC vs. Sharkia ENPPI"},
+		{"UAE Pro League", "Al Nasr Dubai SC vs Khor Fakkan Club", "Al-Nasr Dubai CSC vs. Khor Fakkan Club"},
+		{"Indonesia Liga 1", "PSIM Yogyakarta vs Garudayaksa FC", "Psim Yogyakarta vs. Garuda Yaksa"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.fb, func(t *testing.T) {
+			row := func(name, league string) *entity.Market {
+				return &entity.Market{Name: ptr(name), EventStartTime: ptr("2026-12-19 20:00:00"),
+					Category: ptr("Sports"), SubCategory: ptr("Football"), CompetitionEn: ptr(league)}
+			}
+			if !fbSameFixture(row(tc.fb, tc.league), row(tc.poly, tc.league)) {
+				t.Fatalf("confirmed fixture did not match: %s", tc.poly)
+			}
+			if fbSameFixture(row(tc.fb, tc.league), row(tc.poly, "different league")) {
+				t.Fatal("matched across different leagues")
+			}
+		})
+	}
+	if got := fbScopedTeamName("celta fortuna b", "LaLiga"); got != "celta fortuna b" {
+		t.Fatalf("reserve alias leaked across leagues: %s", got)
+	}
+	if got := fbScopedTeamName("united", "Premier League"); got != "united" {
+		t.Fatalf("United alias leaked across leagues: %s", got)
 	}
 }

@@ -118,6 +118,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	globalFireBlocked := false
 	fireIntervalBlocked := false
 	fbSaleSkip := ""
+	prefireDetail := map[string]any{}
+	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -131,8 +133,9 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if skip := yesno.FBSaleSkipReason(&r.w.Ops, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); skip != "" {
+				if skip := yesno.FBSaleCheck(&r.w.Ops, prefireDetail, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); skip != "" {
 					fbSaleSkip = skip
+					blockedAt = time.Now()
 					if tradeMock {
 						r.w.ReleaseMockFire()
 					} else {
@@ -194,7 +197,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
 	for _, p := range all {
-		isTrade := ordered && sameTriple(p, tradePick)
+		selected := tradeOK && sameTriple(p, tradePick)
+		isTrade := ordered && selected
 		predOK, predSnap := predictTripleBookDetail(p)
 		if isTrade {
 			hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim}
@@ -247,7 +251,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
-		case fbSaleSkip != "" && sameTriple(p, tradePick):
+		case fbSaleSkip != "" && selected:
 			reason = fbSaleSkip
 		default:
 			reason = "not_selected_for_order"
@@ -256,15 +260,24 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
 			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty, SkipReason: reason,
 		}
-		if !r.recent[key].IsZero() {
+		actualPrefireBlock := selected && fbSaleSkip != "" && reason == fbSaleSkip
+		if !r.recent[key].IsZero() && !actualPrefireBlock {
 			continue
 		}
 		r.recent[key] = p.At
 		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, SkipOrderReason: reason}
-		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, map[string]any{
+		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
 			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
-		})
+			"selected_for_order": selected, "order_qty": p.Qty,
+			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
+			"trigger_at_ms": start.UnixMilli(),
+		}
+		if actualPrefireBlock {
+			audit["risk_detail"] = prefireDetail
+			audit["blocked_at_ms"] = blockedAt.UnixMilli()
+		}
+		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, audit)
 		SaveGrabHitAsync(deps, mapKey, hit)
 	}
 }

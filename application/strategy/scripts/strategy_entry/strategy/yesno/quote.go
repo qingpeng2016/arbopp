@@ -24,8 +24,8 @@ func QuoteExecSide(w *watchgroup.Watch, view book.Snapshot, index int) (ExecSide
 	rate := TradeFeeRate(platform, deref(oc.Category), deref(oc.SubCategory), oc.Config, w.Ops.TradeFee)
 	side := ExecSide{Side: Side{Index: index, Fee: rate}, OutcomeID: oc.ID, Platform: platform,
 		MarketID: oc.PlatformMarketOutcomeID, YesToken: oc.YesTokenID, NoToken: oc.NoTokenID,
-		MatchName: deref(oc.MarketName),
-		yesQuote:  w.Quote(view, index, true), noQuote: w.Quote(view, index, false)}
+		MatchName: deref(oc.MarketName), Board: deref(oc.OutcomeName),
+		yesQuote: w.Quote(view, index, true), noQuote: w.Quote(view, index, false)}
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
 		if cfg, err := broker.ParseFBOutcomeConfig(oc); err == nil {
 			side.Board = broker.FBBoardLabel(cfg, side.MatchName, deref(oc.OutcomeName), 0)

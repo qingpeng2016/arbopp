@@ -72,11 +72,11 @@ type Ops struct {
 	SendOnOutcome      LegSender
 	SendMockOnOutcome  LegSender
 	// FBSaleOpen 下单前确认这个 FB outcome 仍开盘。false 或 error 时两边都不发。
-	FBSaleOpen        func(outcomeIndex int) (open bool, err error)
+	FBSaleOpen        func(outcomeIndex int, detail map[string]any) (open bool, err error)
 	FBPolyJumpEnabled func() bool
-	FBPolyJumpCheck   func(polyIndex int, buyYes bool) string
+	FBPolyJumpCheck   func(polyIndex int, buyYes bool, detail map[string]any) string
 	FBPolyRESTEnabled func() bool
-	FBPolyRESTCheck   func(FBPolyOrderCheck) string
+	FBPolyRESTCheck   func(FBPolyOrderCheck, map[string]any) string
 	// NotifyPrefireBlocked 向 Lark 订单通知群发送已发现机会但被下单前风控拦截的通知。
 	NotifyPrefireBlocked func(context.Context, string, []notification.FieldPair) error
 	FlattenOnOutcome     func(outcomeIndex int, boughtYes bool, mine, other float64)

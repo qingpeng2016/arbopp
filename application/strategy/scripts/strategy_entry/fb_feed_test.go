@@ -187,13 +187,16 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				e.fbUserBox.Store(FBUserSession{Token: "test-token", APIBase: "https://api.example"})
 				w := newWatch(t.Context(), e, g)
 				// synctest 内不能访问真实网络；模拟报价与发单之间的开盘检查也要隔离。
-				w.Ops.FBSaleOpen = func(int) (bool, error) { return true, nil }
+				w.Ops.FBSaleOpen = func(int, map[string]any) (bool, error) { return true, nil }
 				var notices [][]notification.FieldPair
 				if tc.block != "" {
 					w.Ops.FBPolyJumpEnabled = func() bool { return strings.HasPrefix(tc.block, "fb_poly_jump_") }
 					w.Ops.FBPolyRESTEnabled = func() bool { return strings.HasPrefix(tc.block, "fb_poly_rest_") }
-					w.Ops.FBPolyJumpCheck = func(int, bool) string { return tc.block }
-					w.Ops.FBPolyRESTCheck = func(watchgroup.FBPolyOrderCheck) string { return tc.block }
+					w.Ops.FBPolyJumpCheck = func(_ int, _ bool, detail map[string]any) string { detail["delta"] = .27; return tc.block }
+					w.Ops.FBPolyRESTCheck = func(_ watchgroup.FBPolyOrderCheck, detail map[string]any) string {
+						detail["rechecked_cost"] = .98
+						return tc.block
+					}
 					w.Ops.NotifyPrefireBlocked = func(_ context.Context, _ string, fields []notification.FieldPair) error {
 						notices = append(notices, fields)
 						return nil
@@ -243,6 +246,13 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					for _, opp := range opps.rows {
 						if opp.ExtData != nil && strings.Contains(*opp.ExtData, tc.block) {
 							found = true
+							var data map[string]any
+							if err := json.Unmarshal([]byte(*opp.ExtData), &data); err != nil {
+								t.Fatal(err)
+							}
+							if data["selected_for_order"] != true || data["ordered"] != false || data["risk_detail"] == nil || data["blocked_at_ms"] == nil || data["order_qty"] == nil {
+								t.Fatalf("incomplete block audit: %v", data)
+							}
 						}
 					}
 					if !found {

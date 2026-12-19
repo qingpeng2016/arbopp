@@ -5,7 +5,7 @@
 | 阶段 | 任务名 | 建议周期 | 功能 | 主要读写 |
 |------|--------|----------|------|----------|
 | 二 | market_sync | 5–30m | 各平台拉**体育单场**：场次写 `market`，盘口写 `market_outcome`；盘口类型由 `sync_outcome_types` 按运动分组（足球：`moneyline` / `handicap` / `total`） | `market`、`market_outcome`、`config_strategy` |
-| 二 | market_map | 定时 | 跨平台匹配成功写 `map_key` 并 **`map_verified=1`**（仅处理 `map_verified=0`） | `market_outcome` |
+| 二 | market_map | 定时 | 重新核对全部活跃场次，跨平台匹配成功写 `map_key` 并 **`map_verified=1`**，同步子盘口 | `market`、`market_outcome` |
 | 二 | orderbook_sync | 10–60s | `config_strategy.strategy_entry.watch_map_keys` 指定场次；`orderbook_fetch` 控制每批条数与批间并发（默认 Poly 500×3、Kalshi 100×3、Predict 100×1），**BatchUpsert** `market_order_book` | `market`、`market_outcome`、`market_order_book`、`config_strategy` |
 | 二 | history_data_sync | 按需 | `ingest_source=pmdata`：**只看 `params`**（必填 `fixture_slug`、`utc_dates` 等）；`map_key` 留空；用 `market.slug=fixture_slug` 找平台 | 同上 + **`data_history_market_event`**（PMData 原始 WS 行：Poly book+price_change，Predict orderbook）；**`data_history_order_book`** 仍为降采样全簿（回测用） |
 | 二 | synthetic_history_sync | 按需 | `ingest_source=synthetic`：**只看 `map_key`**（`v1|联赛|场次`） | `data_task`、`data_platform(synthetic)`、`data_history_order_book` |
@@ -21,11 +21,12 @@
 
 ### market_map 规则（自动）
 
-1. 扫描 `status=ACTIVE` 且 `map_verified=0` 的行（`competition` 非空）。
-2. 先按 **`competition` 相同**。
-3. **同一逻辑盘**：`competition` 相同 + slug 对齐场次（Poly `epl-ast-sun-2026-11-21-*` ↔ Kalshi `kxeplgame-26nov21avlsun`）+ 标题解析 **胜出方**（`Will X win` / `X wins` / 平局）。
-4. 生成 `map_key`：`v1|{联赛}|{场次slug}|{球队slug}`；slug/队名匹配后，若两边均有 **`event_start_time`**，须 **UTC 同日** 且相差 ≤18h 才成对；仅 **≥2 平台** 时写入并 **`map_verified=1`**。
-5. 已是 `map_verified=1` 的行不参与扫描；错配需人工改回 `0` 后重跑。
+1. 扫描全部 `status=ACTIVE` 的场次，包括已核对的场次。
+2. 按 `category + sub_category + competition_en` 分组；FB 联赛名称由 `market_category.config_json.league_aliases` 统一。
+3. 非 FB 平台沿用场次 slug、队名及开赛时间匹配；FB 在相同联赛内核对两支球队和开赛时间（误差最多 5 分钟），完整队名别名限定在已核对的联赛内。
+4. 每个场次组至少两个平台、每个平台最多一条场次，且同一 `map_key` 只能属于一个场次组。存在歧义时跳过匹配。
+5. 生成父场次 `v1|{联赛}|{场次slug}` 映射，同一事务内写 `market.map_key`、`map_verified=1` 及全部子盘口的 `market_outcome.map_key`。后续同步的盘口继承父场次当前的映射。
+6. 重核时解除冲突或失效的活跃映射，保留另一平台已经结束的单场历史映射。已核对的有效场次也检查并修复子盘口。
 
 ### 空库重建（含配置）
 

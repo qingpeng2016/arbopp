@@ -36,18 +36,6 @@ func (s *crossPlatformGroupStats) add(platformCount int) {
 	s.byPlatformCount[platformCount]++
 }
 
-func (s *crossPlatformGroupStats) merge(other crossPlatformGroupStats) {
-	if len(other.byPlatformCount) == 0 {
-		return
-	}
-	if s.byPlatformCount == nil {
-		s.byPlatformCount = make(map[int]int)
-	}
-	for n, c := range other.byPlatformCount {
-		s.byPlatformCount[n] += c
-	}
-}
-
 func (s crossPlatformGroupStats) total() int {
 	n := 0
 	for _, c := range s.byPlatformCount {
@@ -87,19 +75,17 @@ func (s crossPlatformGroupStats) notificationFields() []notification.FieldPair {
 }
 
 // MarketMap 按 category+sub_category+competition_en 归桶，在同桶内跨 Poly / Kalshi / Predict / SXBET 对齐场次。
-// FB 在全部桶里按开赛时间和队名接入，英文联赛名不一致时仍可配上；写 map_key 并置 map_verified=1。
+// FB 在相同运动、联赛内按开赛时间和队名接入；写 map_key 并置 map_verified=1。
 type MarketMap struct {
-	marketRepo  persistentrepo.MarketRepo
-	outcomeRepo persistentrepo.MarketOutcomeRepo
-	fbRepo      persistentrepo.FBMarketSnapshotRepo
+	marketRepo persistentrepo.MarketRepo
+	fbRepo     persistentrepo.FBMarketSnapshotRepo
 }
 
-func NewMarketMap(marketRepo persistentrepo.MarketRepo, outcomeRepo persistentrepo.MarketOutcomeRepo, fbRepo persistentrepo.FBMarketSnapshotRepo) *MarketMap {
-	return &MarketMap{marketRepo: marketRepo, outcomeRepo: outcomeRepo, fbRepo: fbRepo}
+func NewMarketMap(marketRepo persistentrepo.MarketRepo, _ persistentrepo.MarketOutcomeRepo, fbRepo persistentrepo.FBMarketSnapshotRepo) *MarketMap {
+	return &MarketMap{marketRepo: marketRepo, fbRepo: fbRepo}
 }
 
-// Run 发现仍有 map_verified=0 的联赛后，拉取该联赛下全部 ACTIVE 场次做跨平台对齐（含已核对 Poly/Kalshi），
-// 同组内统一 map_key；未核对行另置 map_verified=1。
+// Run 每轮重新核对全部 ACTIVE 场次，检查已映射场次和新盘口，避免已核对联赛永久跳过。
 func (j *MarketMap) Run(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -113,32 +99,25 @@ func (j *MarketMap) Run(ctx context.Context) {
 		return
 	}
 
-	_, pending, err := j.marketRepo.List(ctx, nil, map[string]interface{}{
-		"status = ?":       string(cryptoPredictionEnum.MarketStatusActive),
-		"map_verified = ?": 0,
+	_, rows, err := j.marketRepo.List(ctx, nil, map[string]interface{}{
+		"status = ?": string(cryptoPredictionEnum.MarketStatusActive),
 	}, "competition asc, id asc", "")
 	if err != nil {
 		notification.SendErrorLog(ctx, "market_map-ListFailed", zap.Error(err))
 		return
 	}
-	if len(pending) == 0 {
-		logger.InfoZ(ctx, "market_map-Completed", zap.Int("scanned", 0))
-		return
-	}
-	scopes := distinctMapMatchScopes(pending)
-	rows, err := j.listActiveMarketsInScopes(ctx, scopes)
-	if err != nil {
-		notification.SendErrorLog(ctx, "market_map-ListLeagueFailed", zap.Error(err))
-		return
+	pending := 0
+	for i := range rows {
+		if rows[i].MapVerified == 0 {
+			pending++
+		}
 	}
 
 	leagues := groupMarketsByLeague(rows)
-	groupedByLeague := make([]map[fixtureGroupKey][]mapMember, len(leagues))
 	allGrouped := make(map[fixtureGroupKey][]mapMember)
 	var fbIdxs []int
-	for i, lg := range leagues {
-		groupedByLeague[i] = leagueFixtureGroups(rows, lg)
-		for gk, members := range groupedByLeague[i] {
+	for _, lg := range leagues {
+		for gk, members := range leagueFixtureGroups(rows, lg) {
 			allGrouped[gk] = members
 		}
 		fbIdxs = append(fbIdxs, lg.fbIdxs...)
@@ -147,18 +126,27 @@ func (j *MarketMap) Run(ctx context.Context) {
 	if j.fbRepo != nil {
 		fbMatches = matchFBFixtures(rows, fbIdxs, allGrouped)
 	}
-	var updated, skippedVerified int
-	var groupStats crossPlatformGroupStats
-	for i, lg := range leagues {
-		leagueStats, leagueUpdated, leagueSkipped := j.mapLeague(ctx, rows, lg, groupedByLeague[i], fbMatches)
-		groupStats.merge(leagueStats)
-		updated += leagueUpdated
-		skippedVerified += leagueSkipped
+	desired, groupStats := planMapAssignments(rows, allGrouped, fbMatches)
+	updated, skippedVerified, updatedByID := j.applyMapAssignments(ctx, rows, desired)
+	for _, lg := range leagues {
+		groupSizes := make(map[string]int)
+		leagueUpdated := 0
+		for _, idx := range append(append([]int(nil), lg.idxs...), lg.fbIdxs...) {
+			id := rows[idx].ID
+			if key := desired[id]; key != "" {
+				groupSizes[key]++
+			}
+			leagueUpdated += updatedByID[id]
+		}
+		var leagueStats crossPlatformGroupStats
+		for _, size := range groupSizes {
+			leagueStats.add(size)
+		}
 		notifyMarketMapLeagueDone(ctx, lg, leagueStats, leagueUpdated)
 	}
 
 	logger.InfoZ(ctx, "market_map-Completed",
-		zap.Int("pending", len(pending)),
+		zap.Int("pending", pending),
 		zap.Int("league_rows", len(rows)),
 		zap.Int("groups_2_platform", groupStats.countFor(2)),
 		zap.Int("groups_3_platform", groupStats.countFor(3)),
@@ -168,18 +156,12 @@ func (j *MarketMap) Run(ctx context.Context) {
 		zap.Int("skipped_verified", skippedVerified))
 
 	alertFields := []notification.FieldPair{
-		{Key: "待核对", Value: strconv.Itoa(len(pending))},
+		{Key: "待核对", Value: strconv.Itoa(pending)},
 		{Key: "联赛行数", Value: strconv.Itoa(len(rows))},
 	}
 	alertFields = append(alertFields, groupStats.notificationFields()...)
 	alertFields = append(alertFields, notification.FieldPair{Key: "更新 map_key", Value: strconv.Itoa(updated)})
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "market_map 完成", alertFields)
-}
-
-type mapMatchScope struct {
-	category      string
-	subCategory   string
-	competitionEn string
 }
 
 type leagueMarkets struct {
@@ -292,7 +274,7 @@ func leagueFixtureGroups(rows []persistententity.Market, lg leagueMarkets) map[f
 		if comp == "" && m.Competition != nil {
 			comp = strings.TrimSpace(*m.Competition)
 		}
-		gk := fixtureGroupKey{competition: comp, competitionEn: lg.competitionEn, fixtureID: cf}
+		gk := fixtureGroupKey{scope: lg.scopeKey, competition: comp, competitionEn: lg.competitionEn, fixtureID: cf}
 		grouped[gk] = append(grouped[gk], mapMember{
 			id:       m.ID,
 			platform: strings.ToUpper(strings.TrimSpace(m.Platform)),
@@ -301,78 +283,106 @@ func leagueFixtureGroups(rows []persistententity.Market, lg leagueMarkets) map[f
 	return grouped
 }
 
-func (j *MarketMap) mapLeague(ctx context.Context, rows []persistententity.Market, lg leagueMarkets, grouped map[fixtureGroupKey][]mapMember, fbMatches map[fixtureGroupKey]mapMember) (stats crossPlatformGroupStats, updated, skippedVerified int) {
+// planMapAssignments 统一计算候选组，再检查最终 map_key 冲突。
+// 同一个 key 只能对应一个场次组，每个平台只能有一条场次。
+func planMapAssignments(rows []persistententity.Market, grouped map[fixtureGroupKey][]mapMember, fbMatches map[fixtureGroupKey]mapMember) (map[uint]string, crossPlatformGroupStats) {
+	byKey := make(map[string][][]mapMember)
 	for gk, members := range grouped {
-		members, dropped := pickOneMarketPerPlatform(rows, members, gk.fixtureID)
-		for _, d := range dropped {
-			if err := j.clearMapAssignment(ctx, d.id); err != nil {
-				notification.SendErrorLog(ctx, "market_map-ClearDupPlatformFailed",
-					zap.Uint("id", d.id), zap.String("platform", d.platform), zap.Error(err))
-			}
+		if len(distinctPlatforms(members)) != len(members) {
+			continue
 		}
-		mapKey := buildFixtureMapKey(gk.competition, gk.fixtureID)
+		key := buildFixtureMapKey(gk.competition, gk.fixtureID)
 		if fb, ok := fbMatches[gk]; ok {
 			if len(members) == 1 {
 				legacy := findMarket(rows, members[0].id)
-				if legacy.MapVerified != 0 && legacy.MapKey != nil && strings.TrimSpace(*legacy.MapKey) != "" {
-					mapKey = *legacy.MapKey
+				if legacy != nil && legacy.MapVerified != 0 && legacy.MapKey != nil && strings.TrimSpace(*legacy.MapKey) != "" {
+					key = *legacy.MapKey
 				}
 			}
-			members = append(members, fb)
+			members = append(append([]mapMember(nil), members...), fb)
 		}
-		plats := distinctPlatforms(members)
-		if len(plats) < 2 {
+		if len(members) < 2 || key == "" {
 			continue
 		}
-		if mapKey == "" {
+		byKey[key] = append(byKey[key], members)
+	}
+	desired := make(map[uint]string)
+	var stats crossPlatformGroupStats
+	for key, groups := range byKey {
+		if len(groups) != 1 {
 			continue
 		}
-		stats.add(len(plats))
-		for _, mem := range members {
-			row := findMarket(rows, mem.id)
-			if row == nil {
-				continue
-			}
-			needsKey, needsVerify := marketRowNeedsUpdate(row, mapKey)
-			if !needsKey && !needsVerify {
-				if row.MapVerified != 0 {
-					skippedVerified++
-				}
-				continue
-			}
-			applied := true
-			var err error
-			if mem.platform == appcommon.PlatformFB {
-				applied, err = j.fbRepo.AssignFixtureMap(ctx, row, &mapKey)
-			} else {
-				err = j.applyMapKeyVerified(ctx, mem.id, row, mapKey)
-			}
-			if err != nil {
-				notification.SendErrorLog(ctx, "market_map-UpdateFailed",
-					zap.Uint("id", mem.id), zap.String("map_key", mapKey), zap.Error(err))
-				continue
-			}
-			if applied {
+		for _, member := range groups[0] {
+			desired[member.id] = key
+		}
+		stats.add(len(groups[0]))
+	}
+	return desired, stats
+}
+
+// applyMapAssignments 先清理失效的活跃映射，再写入本轮通过核验的映射。
+// 单个活跃场次的历史 key 保留（另一平台可能已经结束）；有其他活跃场次
+// 共用 key 或 key 已被有效场次占用时，失效行必须先解除映射。
+func (j *MarketMap) applyMapAssignments(ctx context.Context, rows []persistententity.Market, desired map[uint]string) (updated, skippedVerified int, updatedByID map[uint]int) {
+	updatedByID = make(map[uint]int)
+	activeCounts := make(map[string]int)
+	claimed := make(map[string]bool)
+	for _, key := range desired {
+		claimed[key] = true
+	}
+	for i := range rows {
+		if key := rows[i].MapKey; key != nil {
+			activeCounts[*key]++
+		}
+	}
+	for i := range rows {
+		row := &rows[i]
+		if row.MapKey == nil || desired[row.ID] == *row.MapKey {
+			continue
+		}
+		if desired[row.ID] == "" && activeCounts[*row.MapKey] < 2 && !claimed[*row.MapKey] {
+			continue
+		}
+		applied, err := j.assignFixtureMap(ctx, row, nil)
+		if err != nil || !applied {
+			notification.SendErrorLog(ctx, "market_map-ClearAssignmentFailed", zap.Uint("id", row.ID), zap.Error(err))
+			return
+		}
+		row.MapKey = nil
+		row.MapVerified = 0
+		updated++
+		updatedByID[row.ID]++
+	}
+	for i := range rows {
+		row := &rows[i]
+		key := desired[row.ID]
+		if key == "" {
+			continue
+		}
+		needsKey, needsVerify := marketRowNeedsUpdate(row, key)
+		// 已核对的场次也修复后续新增的子盘口，数据库只更新 key 不一致的行。
+		applied, err := j.assignFixtureMap(ctx, row, &key)
+		if err != nil {
+			notification.SendErrorLog(ctx, "market_map-UpdateFailed", zap.Uint("id", row.ID), zap.String("map_key", key), zap.Error(err))
+			continue
+		}
+		if applied {
+			if needsKey || needsVerify {
 				updated++
+				updatedByID[row.ID]++
+			} else {
+				skippedVerified++
 			}
 		}
 	}
-	if j.fbRepo != nil {
-		matched := make(map[uint]bool, len(fbMatches))
-		for _, m := range fbMatches {
-			matched[m.id] = true
-		}
-		for _, idx := range lg.fbIdxs {
-			m := &rows[idx]
-			if m.MapKey == nil || matched[m.ID] {
-				continue
-			}
-			if _, err := j.fbRepo.AssignFixtureMap(ctx, m, nil); err != nil {
-				notification.SendErrorLog(ctx, "market_map-ClearFBAssignmentFailed", zap.Uint("id", m.ID), zap.Error(err))
-			}
-		}
+	return
+}
+
+func (j *MarketMap) assignFixtureMap(ctx context.Context, row *persistententity.Market, key *string) (bool, error) {
+	if row.Platform == appcommon.PlatformFB && j.fbRepo != nil {
+		return j.fbRepo.AssignFixtureMap(ctx, row, key)
 	}
-	return stats, updated, skippedVerified
+	return j.marketRepo.AssignFixtureMap(ctx, row, key)
 }
 
 // marketRowNeedsUpdate 返回 (需改 map_key, 需置 map_verified)。
@@ -390,46 +400,6 @@ func marketRowNeedsUpdate(row *persistententity.Market, mapKey string) (needsKey
 	return needsKey, needsVerify
 }
 
-func (j *MarketMap) applyMapKeyVerified(ctx context.Context, id uint, row *persistententity.Market, mapKey string) error {
-	if row == nil {
-		return nil
-	}
-	needsKey, needsVerify := marketRowNeedsUpdate(row, mapKey)
-	if !needsKey && !needsVerify {
-		return nil
-	}
-	upd := map[string]interface{}{}
-	if needsKey {
-		upd["map_key"] = mapKey
-	}
-	if needsVerify {
-		upd["map_verified"] = 1
-	}
-	if err := j.marketRepo.Update(ctx, nil, map[string]interface{}{"id = ?": id}, upd); err != nil {
-		return err
-	}
-	if strings.TrimSpace(mapKey) != "" {
-		return j.propagateOutcomeMapKey(ctx, id, mapKey)
-	}
-	return nil
-}
-
-// propagateOutcomeMapKey 将该场次 map_key 写到其下全部 market_outcome（与 market 场次键一致）。
-func (j *MarketMap) propagateOutcomeMapKey(ctx context.Context, marketRowID uint, mapKey string) error {
-	if j == nil || j.outcomeRepo == nil || marketRowID == 0 {
-		return nil
-	}
-	mapKey = strings.TrimSpace(mapKey)
-	if mapKey == "" {
-		return nil
-	}
-	return j.outcomeRepo.Update(ctx, nil, map[string]interface{}{
-		"market_row_id = ?": marketRowID,
-	}, map[string]interface{}{
-		"map_key": mapKey,
-	})
-}
-
 func marketCategorySub(m *persistententity.Market) (category, subCategory string) {
 	if m == nil {
 		return "", ""
@@ -441,60 +411,6 @@ func marketCategorySub(m *persistententity.Market) (category, subCategory string
 		subCategory = strings.TrimSpace(*m.SubCategory)
 	}
 	return category, subCategory
-}
-
-func distinctMapMatchScopes(rows []persistententity.Market) []mapMatchScope {
-	seen := make(map[string]struct{})
-	var out []mapMatchScope
-	for i := range rows {
-		cat, sub := marketCategorySub(&rows[i])
-		if rows[i].CompetitionEn == nil ||
-			(rows[i].Platform == appcommon.PlatformFB && !rows[i].HasAlignedFBLeague()) {
-			continue
-		}
-		en := strings.TrimSpace(*rows[i].CompetitionEn)
-		key := leagueBucketKey(cat, sub, en)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, mapMatchScope{category: cat, subCategory: sub, competitionEn: en})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.category != b.category {
-			return a.category < b.category
-		}
-		if a.subCategory != b.subCategory {
-			return a.subCategory < b.subCategory
-		}
-		return a.competitionEn < b.competitionEn
-	})
-	return out
-}
-
-func (j *MarketMap) listActiveMarketsInScopes(ctx context.Context, scopes []mapMatchScope) ([]persistententity.Market, error) {
-	if len(scopes) == 0 {
-		return nil, nil
-	}
-	active := string(cryptoPredictionEnum.MarketStatusActive)
-	var rows []persistententity.Market
-	for _, sc := range scopes {
-		_, part, err := j.marketRepo.List(ctx, nil, map[string]interface{}{
-			"status = ?":         active,
-			"category = ?":       sc.category,
-			"sub_category = ?":   sc.subCategory,
-			"competition_en = ?": sc.competitionEn,
-		}, "id asc", "")
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, part...)
-	}
-	return rows, nil
 }
 
 func findMarket(rows []persistententity.Market, id uint) *persistententity.Market {
@@ -515,74 +431,4 @@ func distinctPlatforms(members []mapMember) map[string]struct{} {
 		out[m.platform] = struct{}{}
 	}
 	return out
-}
-
-// pickOneMarketPerPlatform 同组内每平台只保留 slug 最贴 canonical 的一场；其余从本组剔除并清空 map_key。
-func pickOneMarketPerPlatform(rows []persistententity.Market, members []mapMember, canonicalFixture string) (keep, dropped []mapMember) {
-	if len(members) == 0 {
-		return nil, nil
-	}
-	canonicalFixture = strings.ToLower(strings.TrimSpace(canonicalFixture))
-	byPlat := make(map[string][]mapMember)
-	for _, m := range members {
-		byPlat[m.platform] = append(byPlat[m.platform], m)
-	}
-	keep = make([]mapMember, 0, len(byPlat))
-	for _, list := range byPlat {
-		if len(list) == 1 {
-			keep = append(keep, list[0])
-			continue
-		}
-		best := list[0]
-		bestScore := fixtureSlugMatchScore(rows, best.id, canonicalFixture)
-		for _, m := range list[1:] {
-			if sc := fixtureSlugMatchScore(rows, m.id, canonicalFixture); sc > bestScore {
-				bestScore = sc
-				best = m
-			}
-		}
-		keep = append(keep, best)
-		for _, m := range list {
-			if m.id != best.id {
-				dropped = append(dropped, m)
-			}
-		}
-	}
-	return keep, dropped
-}
-
-func fixtureSlugMatchScore(rows []persistententity.Market, id uint, canonical string) int {
-	row := findMarket(rows, id)
-	if row == nil || row.Slug == nil {
-		return 0
-	}
-	slug := strings.ToLower(strings.TrimSpace(*row.Slug))
-	base := polySlugFixtureBase(slug)
-	if base == canonical {
-		return 3
-	}
-	if sportSlugPrefix(slug) == sportSlugPrefix(canonical) {
-		return 1
-	}
-	return 0
-}
-
-func (j *MarketMap) clearMapAssignment(ctx context.Context, id uint) error {
-	if j == nil || j.marketRepo == nil || id == 0 {
-		return nil
-	}
-	if err := j.marketRepo.Update(ctx, nil, map[string]interface{}{"id = ?": id}, map[string]interface{}{
-		"map_key":      nil,
-		"map_verified": 0,
-	}); err != nil {
-		return err
-	}
-	if j.outcomeRepo != nil {
-		_ = j.outcomeRepo.Update(ctx, nil, map[string]interface{}{
-			"market_row_id = ?": id,
-		}, map[string]interface{}{
-			"map_key": nil,
-		})
-	}
-	return nil
 }

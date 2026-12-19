@@ -26,7 +26,7 @@
 -- league_aliases 统一已核对联赛的中英文名，同时保留全量足球同步。
 -- items 可选，配置后只同步所列联赛。改完本配置后依次运行 market_sync 和 market_map。
 -- 部署支持 league_aliases 的版本后执行，对既有行只更新 league_aliases。
--- 116 当前 items 为空，表示同步全部足球；不要把本文件的 items 覆盖到那台库。
+-- items 为空表示同步全部足球；重复执行时保留数据库原有 items 配置。
 
 SET @fb_football_league_aliases = '[
   {"league_id":11062,"name":"英超","name_en":"Premier League"},
@@ -81,21 +81,19 @@ SET @fb_football_league_aliases = '[
   {"league_id":11128,"name":"比甲","name_en":"Belgium Pro League"},
   {"league_id":11107,"name":"阿根廷全国联赛","name_en":"Primera Nacional"},
   {"league_id":11137,"name":"俱乐部友谊赛","name_en":"Club Friendlies"},
-  {"league_id":11190,"name":"英格兰女足超","name_en":"Women's Super League"}
+  {"league_id":11190,"name":"英格兰女足超","name_en":"Women''s Super League"},
+  {"league_id":11138,"name":"埃及超","name_en":"Egyptian Premier League"},
+  {"league_id":16222,"name":"英格兰女足甲级","name_en":"Women''s Super League 2"}
 ]';
 
 INSERT INTO market_category
   (sport_cn, sub_category, platform, concurrency, config_json, outcome_types_json, sort_no, is_enabled)
 VALUES
   ('足球', 'Football', 'FB', 1,
-   JSON_SET(
-     JSON_SET('{"sport_id":1,"match_types":[3,4]}',
-              '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
-     '$.items', CAST(@fb_football_league_aliases AS JSON)),
+   JSON_SET('{"sport_id":1,"match_types":[3,4],"items":[]}',
+            '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
    '[]', 1, 1)
 ON DUPLICATE KEY UPDATE
   concurrency = 1,
-  config_json = JSON_SET(
-    JSON_SET(COALESCE(NULLIF(config_json, ''), '{"sport_id":1,"match_types":[3,4]}'),
-             '$.league_aliases', CAST(@fb_football_league_aliases AS JSON)),
-    '$.items', CAST(@fb_football_league_aliases AS JSON));
+  config_json = JSON_SET(COALESCE(NULLIF(config_json, ''), '{"sport_id":1,"match_types":[3,4],"items":[]}'),
+             '$.league_aliases', CAST(@fb_football_league_aliases AS JSON));

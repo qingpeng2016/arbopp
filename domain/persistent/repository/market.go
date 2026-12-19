@@ -16,6 +16,8 @@ type MarketRepo interface {
 	BatchCreate(ctx context.Context, tx *gorm.DB, list []*entity.Market) error
 	// BatchUpsert 按 uk_platform_market_sub；不覆盖 map_key、map_verified
 	BatchUpsert(ctx context.Context, tx *gorm.DB, list []*entity.Market) error
+	// AssignFixtureMap 核验场次快照并原子同步父子 map_key。
+	AssignFixtureMap(ctx context.Context, fixture *entity.Market, mapKey *string) (bool, error)
 	// ListEventStartWithinUTC 开赛时间在 (now, now+hours] 的 ACTIVE 场次（全平台、全运动）。
 	ListEventStartWithinUTC(ctx context.Context, hours float64) ([]entity.Market, error)
 }

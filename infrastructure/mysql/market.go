@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"time"
 
@@ -200,4 +201,49 @@ ORDER BY (
     )
   ) ASC, m.id ASC`, int64(hours*float64(time.Hour)/float64(time.Second))).Scan(&list).Error
 	return list, err
+}
+
+// AssignFixtureMap 与子盘口写入使用相同的父场次行锁，避免新增盘口遗漏映射。
+func (r *MarketImpl) AssignFixtureMap(ctx context.Context, fixture *entity.Market, mapKey *string) (bool, error) {
+	if fixture == nil || fixture.ID == 0 {
+		return false, fmt.Errorf("invalid fixture for map assignment")
+	}
+	applied := false
+	err := withDeadlockRetry(func() error {
+		applied = false
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var current entity.Market
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", fixture.ID).Take(&current).Error; err != nil {
+				return err
+			}
+			if !sameMarketMapIdentity(&current, fixture) || !reflect.DeepEqual(current.MapKey, fixture.MapKey) || current.MapVerified != fixture.MapVerified {
+				return nil
+			}
+			verified := 0
+			if mapKey != nil {
+				verified = 1
+			}
+			if !reflect.DeepEqual(current.MapKey, mapKey) || current.MapVerified != verified {
+				if err := r.Update(ctx, tx, map[string]interface{}{"id = ?": current.ID}, map[string]interface{}{
+					"map_key": mapKey, "map_verified": verified,
+				}); err != nil {
+					return err
+				}
+			}
+			if err := tx.Model(&entity.MarketOutcome{}).Where("market_row_id = ? AND NOT (map_key <=> ?)", current.ID, mapKey).Update("map_key", mapKey).Error; err != nil {
+				return err
+			}
+			applied = true
+			return nil
+		})
+	})
+	return applied && err == nil, err
+}
+
+func sameMarketMapIdentity(a, b *entity.Market) bool {
+	return a.Platform == b.Platform && a.PlatformMarketID == b.PlatformMarketID && a.Status == b.Status &&
+		reflect.DeepEqual(a.Category, b.Category) && reflect.DeepEqual(a.SubCategory, b.SubCategory) &&
+		reflect.DeepEqual(a.Name, b.Name) && reflect.DeepEqual(a.Slug, b.Slug) &&
+		reflect.DeepEqual(a.EventStartTime, b.EventStartTime) &&
+		reflect.DeepEqual(a.Competition, b.Competition) && reflect.DeepEqual(a.CompetitionEn, b.CompetitionEn)
 }

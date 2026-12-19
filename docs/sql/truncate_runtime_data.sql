@@ -21,6 +21,7 @@ TRUNCATE TABLE `backtest_task`;
 
 -- 实盘机会与下单
 TRUNCATE TABLE `orders`;
+TRUNCATE TABLE `arb_binary_opportunity_blocked`;
 TRUNCATE TABLE `arb_binary_opportunity`;
 
 -- 实时订单簿

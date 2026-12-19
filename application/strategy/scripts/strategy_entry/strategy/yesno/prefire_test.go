@@ -15,7 +15,7 @@ func TestFBPolyPrefireSwitches(t *testing.T) {
 	ops := &watchgroup.Ops{
 		FBPolyJumpEnabled: func() bool { return jumpOn },
 		FBPolyRESTEnabled: func() bool { return restOn },
-		FBPolyJumpCheck: func(index int, yes bool) string {
+		FBPolyJumpCheck: func(index int, yes bool, detail map[string]any) string {
 			jump++
 			if index != 2 || yes {
 				t.Fatal("wrong token direction")
@@ -25,14 +25,14 @@ func TestFBPolyPrefireSwitches(t *testing.T) {
 			}
 			return ""
 		},
-		FBPolyRESTCheck: func(o watchgroup.FBPolyOrderCheck) string {
+		FBPolyRESTCheck: func(o watchgroup.FBPolyOrderCheck, detail map[string]any) string {
 			rest++
 			if o.Qty != 30 || o.FBIndex != 1 || o.PolyIndex != 2 {
 				t.Fatal(o)
 			}
 			return ""
 		},
-		FBSaleOpen: func(int) (bool, error) { sale++; return true, nil },
+		FBSaleOpen: func(int, map[string]any) (bool, error) { sale++; return true, nil },
 	}
 	if got := FBPolyPrefireSkipReason(ops, p, .95); got != "" || jump != 0 || rest != 0 || sale != 1 {
 		t.Fatal(got, jump, rest, sale)

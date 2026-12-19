@@ -123,15 +123,15 @@ func TestFBSaleSkipReason(t *testing.T) {
 	if got := FBSaleSkipReason(&watchgroup.Ops{}, fb, poly); got != "" {
 		t.Fatalf("missing check should not block, got %s", got)
 	}
-	ops := &watchgroup.Ops{FBSaleOpen: func(int) (bool, error) { return true, nil }}
+	ops := &watchgroup.Ops{FBSaleOpen: func(int, map[string]any) (bool, error) { return true, nil }}
 	if got := FBSaleSkipReason(ops, fb, poly); got != "" {
 		t.Fatalf("open market should pass, got %s", got)
 	}
-	ops.FBSaleOpen = func(int) (bool, error) { return false, nil }
+	ops.FBSaleOpen = func(int, map[string]any) (bool, error) { return false, nil }
 	if got := FBSaleSkipReason(ops, poly, fb); got != "fb_sale_closed" {
 		t.Fatalf("closed=%s", got)
 	}
-	ops.FBSaleOpen = func(int) (bool, error) { return false, errors.New("down") }
+	ops.FBSaleOpen = func(int, map[string]any) (bool, error) { return false, errors.New("down") }
 	if got := FBSaleSkipReason(ops, fb); got != "fb_sale_check_failed" {
 		t.Fatalf("error=%s", got)
 	}

@@ -199,6 +199,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	globalFireBlocked := false
 	fireIntervalBlocked := false
 	prefireSkip := ""
+	prefireDetail := map[string]any{}
+	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -212,8 +214,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if skip := FBPolyPrefireSkipReason(&r.w.Ops, tradePick, lim.MaxCost); skip != "" {
+				if skip := FBPolyPrefireCheck(&r.w.Ops, tradePick, lim.MaxCost, prefireDetail); skip != "" {
 					prefireSkip = skip
+					blockedAt = time.Now()
 					if tradeMock {
 						r.w.ReleaseMockFire()
 					} else {
@@ -277,8 +280,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
 
 	for _, fp := range all {
-		isTradeLeg := ordered && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
+		selected := tradeOK && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
 			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes
+		isTradeLeg := ordered && selected
 
 		yesFit, yesNeed, yesHave := fp.Yes.PredictFeeSharesFitBook(fp.YesBuyYes, fp.Qty)
 		noFit, noNeed, noHave := fp.No.PredictFeeSharesFitBook(fp.NoBuyYes, fp.Qty)
@@ -342,8 +346,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
-		case prefireSkip != "" && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
-			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes:
+		case prefireSkip != "" && selected:
 			reason = prefireSkip
 		default:
 			reason = "not_selected_for_order"
@@ -354,16 +357,25 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			Depths: [3]float64{fp.TopSizes[0], fp.TopSizes[1]},
 			Cost:   fp.Per, Quantity: fp.Qty, SkipReason: reason,
 		}
-		if !r.recent[key].IsZero() {
+		actualPrefireBlock := selected && prefireSkip != "" && reason == prefireSkip
+		if !r.recent[key].IsZero() && !actualPrefireBlock {
 			continue
 		}
 		r.recent[key] = fp.At
 		hit := r.buildGrabHit(fp, lim)
 		hit.SkipOrderReason = reason
-		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, map[string]any{
+		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
 			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
-		})
+			"selected_for_order": selected, "order_qty": fp.Qty,
+			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
+			"trigger_at_ms": start.UnixMilli(),
+		}
+		if actualPrefireBlock {
+			audit["risk_detail"] = prefireDetail
+			audit["blocked_at_ms"] = blockedAt.UnixMilli()
+		}
+		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, audit)
 		SaveGrabHitAsync(persist, mapKey, hit)
 	}
 }
@@ -372,14 +384,28 @@ type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }
 
 // FBSaleSkipReason 有 FB 腿且注入了下单前检测时，未确认开盘就返回跳过原因。
 func FBSaleSkipReason(ops *watchgroup.Ops, legs ...ExecSide) string {
+	return FBSaleCheck(ops, map[string]any{}, legs...)
+}
+
+// FBSaleCheck 记录逐腿实时报价的检查结果与耗时。
+func FBSaleCheck(ops *watchgroup.Ops, detail map[string]any, legs ...ExecSide) string {
 	if ops == nil || ops.FBSaleOpen == nil {
 		return ""
 	}
+	var checks []map[string]any
 	for _, leg := range legs {
 		if !strings.EqualFold(leg.Platform, appcommon.PlatformFB) {
 			continue
 		}
-		open, err := ops.FBSaleOpen(leg.Index)
+		detail["stage"] = "fb_sale"
+		check := map[string]any{"outcome_index": leg.Index}
+		start := time.Now()
+		open, err := ops.FBSaleOpen(leg.Index, check)
+		check["open"] = open
+		check["error"] = err != nil
+		check["elapsed_ms"] = time.Since(start).Milliseconds()
+		checks = append(checks, check)
+		detail["fb_sale"] = checks
 		if err != nil {
 			return "fb_sale_check_failed"
 		}

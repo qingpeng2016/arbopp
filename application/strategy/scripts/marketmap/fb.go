@@ -14,6 +14,7 @@ import (
 const fbKickoffSkew = 5 * time.Minute
 
 type fbFixtureMatchKey struct {
+	scope string
 	start int64
 	teams [2]string
 }
@@ -22,7 +23,7 @@ type fbFixtureMatchKey struct {
 // Kickoff must fall within fbKickoffSkew. Team names match after folding and dropping
 // club words, so "Celta Vigo" and "RC Celta de Vigo" are the same side.
 // A fixture is kept only when exactly one FB row and exactly one group agree.
-// groups may span competition_en buckets; the caller passes every league together.
+// 只在已统一的运动和联赛范围内匹配，避免同名球队跨联赛、年龄组或男女组误配。
 func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fixtureGroupKey][]mapMember) map[fixtureGroupKey]mapMember {
 	if len(fbIdxs) == 0 || len(groups) == 0 {
 		return nil
@@ -34,11 +35,10 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 	byStart := make(map[int64][]fbLegacyCandidate)
 	exactLegacy := make(map[fbFixtureMatchKey]map[fixtureGroupKey]struct{})
 	for group, members := range groups {
-		kept, _ := pickOneMarketPerPlatform(rows, members, group.fixtureID)
-		for _, legacy := range kept {
+		for _, legacy := range members {
 			row := rowsByID[legacy.id]
 			key, ok := fbMatchKey(row)
-			if !ok {
+			if !ok || key.scope == "" {
 				continue
 			}
 			byStart[key.start] = append(byStart[key.start], fbLegacyCandidate{group: group, row: row})
@@ -56,7 +56,7 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 	for _, idx := range fbIdxs {
 		row := &rows[idx]
 		key, ok := fbMatchKey(row)
-		if !ok {
+		if !ok || key.scope == "" {
 			continue
 		}
 		for group := range exactLegacy[key] {
@@ -66,7 +66,7 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 	for group, list := range exactCandidates {
 		fb := list[0]
 		key, _ := fbMatchKey(rowsByID[fb.id])
-		if len(list) != 1 || len(exactLegacy[key]) != 1 {
+		if len(list) != 1 || len(exactLegacy[key]) != 1 || len(distinctPlatforms(groups[group])) != len(groups[group]) {
 			continue
 		}
 		out[group] = fb
@@ -80,8 +80,8 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 			continue
 		}
 		key, ok := fbMatchKey(row)
-		if !ok {
-			continue
+		if !ok || key.scope == "" || len(exactLegacy[key]) > 0 {
+			continue // 有精确候选却未通过唯一性核验时，禁止降级匹配。
 		}
 		seen := make(map[fixtureGroupKey]struct{})
 		for start, legs := range byStart {
@@ -89,9 +89,6 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 				continue
 			}
 			for _, leg := range legs {
-				if _, taken := matchedGroup[leg.group]; taken {
-					continue
-				}
 				if !fbSameFixture(row, leg.row) {
 					continue
 				}
@@ -110,7 +107,7 @@ func matchFBFixtures(rows []persistententity.Market, fbIdxs []int, groups map[fi
 		groupFBs[group][row.ID] = struct{}{}
 	}
 	for group, ids := range groupFBs {
-		if len(ids) != 1 {
+		if _, taken := matchedGroup[group]; taken || len(ids) != 1 || len(distinctPlatforms(groups[group])) != len(groups[group]) {
 			continue
 		}
 		var id uint
@@ -139,8 +136,14 @@ func fbMatchKey(m *persistententity.Market) (fbFixtureMatchKey, bool) {
 	if len(parts) != 2 {
 		return key, false
 	}
+	cat, sub := marketCategorySub(m)
+	competition := ""
+	if m.CompetitionEn != nil {
+		competition = *m.CompetitionEn
+	}
+	key.scope = leagueBucketKey(cat, sub, competition)
 	key.start = start.UnixNano()
-	key.teams = [2]string{fbTeamName(parts[0]), fbTeamName(parts[1])}
+	key.teams = [2]string{fbScopedTeamName(fbTeamName(parts[0]), competition), fbScopedTeamName(fbTeamName(parts[1]), competition)}
 	if key.teams[0] == "" || key.teams[1] == "" || key.teams[0] == key.teams[1] {
 		return key, false
 	}
@@ -151,7 +154,7 @@ func fbMatchKey(m *persistententity.Market) (fbFixtureMatchKey, bool) {
 func fbSameFixture(a, b *persistententity.Market) bool {
 	ka, oka := fbMatchKey(a)
 	kb, okb := fbMatchKey(b)
-	if !oka || !okb || !fbKickoffClose(ka.start, kb.start) {
+	if !oka || !okb || ka.scope != kb.scope || !fbKickoffClose(ka.start, kb.start) {
 		return false
 	}
 	direct := fbSideCompatible(ka.teams[0], kb.teams[0]) && fbSideCompatible(ka.teams[1], kb.teams[1])
@@ -427,4 +430,61 @@ func collapseInitials(words []string) []string {
 	}
 	flush()
 	return out
+}
+
+// fbScopedTeamName 只替换已核对联赛内的完整队名，保留其他联赛和梯队的名称区别。
+func fbScopedTeamName(name, competition string) string {
+	if canonical, ok := fbLeagueTeamAliases[strings.ToLower(strings.TrimSpace(competition))][name]; ok {
+		return canonical
+	}
+	return name
+}
+
+var fbLeagueTeamAliases = map[string]map[string]string{
+	"saudi pro league": {
+		"al shabab ksa": "al shabab",
+	},
+	"coupe de france": {
+		"cosne usc football":    "us cosne",
+		"limonest saint didier": "limonest",
+		"racing de lens":        "rc lens",
+		"us reipertswille":      "us reipertswiller",
+		"sable sur sarthe":      "sable",
+		"stade rennais 1901":    "stade rennes",
+		"us pays de saint omer": "us saint omer",
+		"st pryve st hilaire":   "saint pryve saint hilaire",
+		"us orleans":            "orleans",
+		"st ouen l aumone as":   "as saint ouen l aumone",
+	},
+	"laliga": {
+		"athletic":            "athletic bilbao",
+		"real betis balompie": "real betis",
+	},
+	"serie c": {
+		"ssd citta di campobasso": "campobasso",
+		"reggiana 1919":           "reggiana",
+		"calcio desenzano":        "desenzano calvina",
+	},
+	"laliga2": {
+		"celta fortuna b": "celta fortuna",
+	},
+	"liga portugal 2": {
+		"sporting lisbon b": "sporting cp b",
+		"portimonense sad":  "portimonense",
+	},
+	"uae pro league": {
+		"united":            "dubai united",
+		"al nasr dubai csc": "al nasr dubai",
+	},
+	"indonesia liga 1": {
+		"garudayaksa": "garuda yaksa",
+	},
+	"egyptian premier league": {
+		"sharkia enppi": "enppi",
+		"abo qir semad": "abu qair semads",
+	},
+	"women's super league 2": {
+		"sheffield united lfc": "sheffield united w",
+		"sunderland":           "sunderland w",
+	},
 }
