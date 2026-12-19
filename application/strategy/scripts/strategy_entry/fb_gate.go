@@ -189,7 +189,7 @@ func (w *watch) notifyPrefireClosed(ctx context.Context, outcomeIndex int, sel h
 		zap.Int64("market_id", sel.MarketID),
 		zap.Int("selection", sel.Type),
 		zap.Int("sale_status", row.SaleStatus))
-	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, "FB 下单前已封盘", []notification.FieldPair{
+	_ = notification.GetGlobalNotificationManager().SendOrderAlert(ctx, "FB 下单前已封盘", []notification.FieldPair{
 		{Key: "map_key", Value: w.MapKey},
 		{Key: "match", Value: match},
 		{Key: "market", Value: fmt.Sprintf("%d", sel.MarketID)},

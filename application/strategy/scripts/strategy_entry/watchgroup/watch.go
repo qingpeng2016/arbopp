@@ -77,7 +77,7 @@ type Ops struct {
 	FBPolyJumpCheck   func(polyIndex int, buyYes bool) string
 	FBPolyRESTEnabled func() bool
 	FBPolyRESTCheck   func(FBPolyOrderCheck) string
-	// NotifyPrefireBlocked 向 Lark 发送已发现机会但被下单前风控拦截的通知。
+	// NotifyPrefireBlocked 向 Lark 订单通知群发送已发现机会但被下单前风控拦截的通知。
 	NotifyPrefireBlocked func(context.Context, string, []notification.FieldPair) error
 	FlattenOnOutcome     func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。

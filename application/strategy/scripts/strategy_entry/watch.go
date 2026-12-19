@@ -169,7 +169,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		FBPolyRESTEnabled: func() bool { return w.entry != nil && w.entry.Params().prefireREST.enabled },
 		FBPolyRESTCheck:   w.fbPolyRESTCheck,
 		NotifyPrefireBlocked: func(ctx context.Context, title string, fields []notification.FieldPair) error {
-			return notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
+			return notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields)
 		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {
