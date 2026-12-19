@@ -12,12 +12,21 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
 )
+
+func initRepairTestLogger(t *testing.T) {
+	t.Helper()
+	if logger.GetLogger() == nil {
+		logger.NewLogger("repair-test", t.TempDir(), zap.ErrorLevel)
+	}
+}
 
 func repairBook() *httpentity.OrderBookResponse {
 	return &httpentity.OrderBookResponse{
@@ -101,7 +110,11 @@ func (s *repairStore) MarkNotifySentByArbOppNo(context.Context, string) error {
 
 type repairPoly struct {
 	httprepo.PolymarketRepo
+	mu                   sync.Mutex
 	buy, conflict, stale bool
+	posDelay             int
+	posHeld              float64
+	posCalls             int
 	placed               []httpentity.PlaceOrderReq
 }
 
@@ -136,10 +149,21 @@ func (*repairPoly) GetPolymarketFeeRate(context.Context, string, httpentity.Poly
 }
 func (*repairPoly) MarketProtocol(context.Context, string) (string, error) { return "v2", nil }
 func (p *repairPoly) GetPositionsV2(context.Context, string, string) (*httpentity.GetMagicAccountPositionsResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.posCalls++
 	r := &httpentity.GetMagicAccountPositionsResponse{Success: true}
-	if !p.buy {
-		r.Positions = []httpentity.Position{{TokenID: "token", ConditionID: "market", BalanceFloat: 6}}
+	if p.buy {
+		return r, nil
 	}
+	held := 6.0
+	if p.posHeld > 0 {
+		held = p.posHeld
+	}
+	if p.posDelay > 0 && p.posCalls <= p.posDelay {
+		return r, nil
+	}
+	r.Positions = []httpentity.Position{{TokenID: "token", ConditionID: "market", BalanceFloat: held}}
 	return r, nil
 }
 func TestRepairPositionMismatch(t *testing.T) {
@@ -152,13 +176,26 @@ func TestRepairPositionMismatch(t *testing.T) {
 	if positionMatches(nil, "token", "market", 0) {
 		t.Fatal("nil inventory")
 	}
+	rounded := &httpentity.GetMagicAccountPositionsResponse{Success: true, Positions: []httpentity.Position{{TokenID: "token", ConditionID: "market", BalanceFloat: 16.6552}}}
+	if !positionMatches(rounded, "token", "market", 16.655239) {
+		t.Fatal("rounded data-api size rejected")
+	}
+	if !positionConflict(r, "token", "market", 4) {
+		t.Fatal("extra inventory not treated as conflict")
+	}
+	if positionConflict(&httpentity.GetMagicAccountPositionsResponse{Success: true}, "token", "market", 6) {
+		t.Fatal("missing sync treated as conflict")
+	}
 }
 func (p *repairPoly) PlaceOrder(_ context.Context, r httpentity.PlaceOrderReq, _ httpentity.PolymarketAccount) (*httpentity.PlaceOrderResp, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.placed = append(p.placed, r)
 	return &httpentity.PlaceOrderResp{OrderID: "new"}, nil
 }
 
 func TestRepairExecution(t *testing.T) {
+	initRepairTestLogger(t)
 	for _, tc := range []struct {
 		direction, price string
 		stale, conflict  bool
@@ -229,5 +266,25 @@ func TestRepairExecution(t *testing.T) {
 				t.Fatal(r)
 			}
 		})
+	}
+}
+
+func TestRepairDelayedPosition(t *testing.T) {
+	initRepairTestLogger(t)
+	p := &repairPoly{posDelay: 2, posHeld: 6.004}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":0,"data":{"records":[{"id":"fb","st":2,"sat":19.8,"od":2}]}}`)
+	}))
+	defer srv.Close()
+	store := &repairStore{}
+	e := &Entry{orderRepo: store, poly: p}
+	l := repairLimits{0.6, 0.04, 4}
+	e.paramBox.Store(Params{repair: l})
+	fb := entity.ArbBinaryOrder{ID: 1, SideNo: 1, MapKey: "match", ArbOppNo: "pair", Platform: "FB", PlatformOrderID: "fb", Action: "BUY", StrategyType: "BINARY_YES_NO", StrategyMode: entity.StrategyModeWSTaker, OrderTrigger: "LOCAL", Status: "ERROR", SentAt: time.Now()}
+	poly := fb
+	poly.ID, poly.SideNo, poly.Platform, poly.PlatformOrderID, poly.TokenID, poly.Price, poly.Status, poly.TradeQty = 2, 2, "POLYMARKET", "old", "token", decimal.NewFromFloat(0.40), "FILLED", decimal.NewFromInt(6)
+	e.runRepair(&fb, &poly, l, FBUserSession{Token: "test", APIBase: srv.URL}, broker.PolyCreds{OK: true, Account: httpentity.PolymarketAccount{ProxyAddress: "wallet"}}, func(msg string) { t.Log(msg) })
+	if p.posCalls < 3 || len(p.placed) != 1 || store.row == nil || store.row.Action != "SELL" {
+		t.Fatal(p.posCalls, p.placed, store.row)
 	}
 }

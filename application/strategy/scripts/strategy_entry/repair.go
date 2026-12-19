@@ -23,6 +23,10 @@ import (
 // from the periodic fill sync: an operator may already have closed it.
 const repairWindow = 25 * time.Second
 
+// Data API sizes are rounded (observed 4 d.p.). Sell size is truncated to 0.01,
+// so a 0.01 share tolerance still rejects unrelated inventory.
+const repairPosTol = 0.01
+
 type repairLimits struct {
 	lossUSD, slip, notionalUSD float64
 }
@@ -314,9 +318,14 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 		alert("账户地址为空，未操作")
 		return
 	}
-	positions, posErr := e.poly.GetPositionsV2(ctx, wallet, o.Market)
-	if posErr != nil || !positionMatches(positions, poly.TokenID, o.Market, fill) {
-		alert("实际持仓与原单不符或尚未同步，未操作")
+	if err := e.waitRepairPosition(ctx, wallet, poly.TokenID, o.Market, fill); err != nil {
+		alert(err.Error())
+		return
+	}
+	// Position sync can take seconds; the earlier snapshot is no longer safe to price.
+	b, bookErr = e.poly.GetOrderBook(ctx, httpentity.GetOrderBookRequest{TokenID: poly.TokenID})
+	if bookErr != nil || b == nil || b.AssetID != poly.TokenID || b.Market == "" || b.Market != o.Market {
+		alert("盘口或费率不可用")
 		return
 	}
 	ts, _ := strconv.ParseInt(b.Timestamp, 10, 64)
@@ -456,19 +465,50 @@ func deliveryKnown(trades []httpentity.Trade, id string) bool {
 	return found
 }
 
-func positionMatches(resp *httpentity.GetMagicAccountPositionsResponse, token, market string, fill float64) bool {
-	if resp == nil || !resp.Success {
-		return false
+func (e *Entry) waitRepairPosition(ctx context.Context, wallet, token, market string, fill float64) error {
+	for {
+		positions, err := e.poly.GetPositionsV2(ctx, wallet, market)
+		if err == nil && positionMatches(positions, token, market, fill) {
+			return nil
+		}
+		if err == nil && positionConflict(positions, token, market, fill) {
+			return fmt.Errorf("实际持仓与原单不符或尚未同步，未操作")
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("实际持仓与原单不符或尚未同步，未操作")
+		case <-time.After(400 * time.Millisecond):
+		}
 	}
-	var held float64
+}
+
+func positionHeld(resp *httpentity.GetMagicAccountPositionsResponse, token, market string) (held float64, ok bool) {
+	if resp == nil || !resp.Success {
+		return 0, false
+	}
 	for _, pos := range resp.Positions {
 		if pos.TokenID != token {
 			continue
 		}
 		if pos.ConditionID != market || pos.Redeemable || pos.BalanceFloat < 0 {
-			return false
+			return 0, false
 		}
 		held += pos.BalanceFloat
 	}
-	return math.Abs(held-fill) < 1e-6
+	return held, true
+}
+
+func positionMatches(resp *httpentity.GetMagicAccountPositionsResponse, token, market string, fill float64) bool {
+	held, ok := positionHeld(resp, token, market)
+	return ok && math.Abs(held-fill) <= repairPosTol
+}
+
+// Extra or unrelated inventory must not be sold or added to. A short balance
+// can still be Data API lag and is retried until the repair window ends.
+func positionConflict(resp *httpentity.GetMagicAccountPositionsResponse, token, market string, fill float64) bool {
+	held, ok := positionHeld(resp, token, market)
+	if !ok {
+		return true
+	}
+	return held > fill+repairPosTol
 }
