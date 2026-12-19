@@ -1,6 +1,10 @@
 package book
 
-import "time"
+import (
+	"time"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+)
 
 // PolyJumpLimits 用绝对价格差判断突变，例如 0.88 → 0.73 的差值为 0.15。
 type PolyJumpLimits struct {
@@ -87,7 +91,11 @@ func (s *Store) PolyJumpAssessment(token string, now time.Time, l PolyJumpLimits
 		if len(h) > 0 {
 			detail["first_sample_at_ms"] = h[0].at.UnixMilli()
 			detail["last_sample_at_ms"] = h[len(h)-1].at.UnixMilli()
+			detail["last_sample_at_ns"] = h[len(h)-1].at.UnixNano()
 			detail["last_ask"] = h[len(h)-1].price
+		}
+		if b := s.books[key(appcommon.PlatformPolymarket, token)]; b != nil && b.Live && !b.ExchangeTS.IsZero() {
+			detail["book_exchange_at_ms"] = b.ExchangeTS.UnixMilli()
 		}
 	}
 	if len(h) == 0 || h[0].at.After(now.Add(-max(l.LongWindow, l.Cooldown))) {
@@ -100,18 +108,54 @@ func (s *Store) PolyJumpAssessment(token string, now time.Time, l PolyJumpLimits
 		return "fb_poly_jump_book_unavailable"
 	}
 	if jumpWithin(h, now, l.ShortWindow, l.Cooldown, l.ShortDelta, detail) {
+		if detail != nil {
+			// 短窗口优先用于原始拦截原因，但提前复核必须同时满足长窗口。
+			long := map[string]any{}
+			longBlocked := jumpWithin(h, now, l.LongWindow, l.Cooldown, l.LongDelta, long)
+			detail["cooldown_recheck_eligible"] = downwardCooldown(detail, h, now, l) &&
+				(!longBlocked || downwardCooldown(long, h, now, l))
+			if longBlocked {
+				detail["long_trigger"] = long["trigger"]
+			}
+		}
 		return "fb_poly_jump_short_window"
 	}
 	if jumpWithin(h, now, l.LongWindow, l.Cooldown, l.LongDelta, detail) {
+		if detail != nil {
+			detail["cooldown_recheck_eligible"] = downwardCooldown(detail, h, now, l)
+		}
 		return "fb_poly_jump_long_window"
 	}
 	return ""
+}
+
+// downwardCooldown 只允许尝试复核卖一向下突变且尚未反弹的机会。
+// 最近有断流或空簿时，仍需等待完整历史窗口和冷却时间。
+func downwardCooldown(detail map[string]any, h []polyAskSample, now time.Time, l PolyJumpLimits) bool {
+	tr, ok := detail["trigger"].(map[string]any)
+	if !ok || detail["cooldown_downward_only"] != true {
+		return false
+	}
+	minAsk, ok := tr["min_ask"].(float64)
+	if !ok || !ValidPrice(minAsk) || h[len(h)-1].price > minAsk+1e-9 {
+		return false
+	}
+	for i := len(h) - 1; i >= 0; i-- {
+		if h[i].price <= 0 {
+			return false
+		}
+		if h[i].at.Before(now.Add(-l.LongWindow - l.Cooldown)) {
+			break
+		}
+	}
+	return true
 }
 
 // 滑动窗口使用单调队列维护极值，每条历史最多进出队列一次。
 // 旧价格持续到下一次变价，窗口边界保留该价格作为基准。
 func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration, delta float64, detail map[string]any) bool {
 	lastTrigger, triggerLow, triggerHigh := -1, 0, 0
+	downwardOnly := true
 	var low, high []int
 	start := 0
 	for i, sample := range h {
@@ -139,6 +183,8 @@ func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration
 					return true
 				}
 				lastTrigger, triggerLow, triggerHigh = i, low[0], high[0]
+				// 冷却尚未结束的上涨或断流，即使后续再次下跌，也必须继续拦截。
+				downwardOnly = downwardOnly && triggerLow == i && h[triggerLow].price > 0
 			}
 			// 本次突变已计入冷却，从触发价重新累计新的波幅。
 			// 避免旧极值使后续一分钱的波动反复重置冷却，同时保留新一轮
@@ -152,6 +198,7 @@ func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration
 	}
 	if lastTrigger >= 0 {
 		sample, lowSample, highSample := h[lastTrigger], h[triggerLow], h[triggerHigh]
+		detail["cooldown_downward_only"] = downwardOnly
 		detail["trigger"] = map[string]any{
 			"at_ms": sample.at.UnixMilli(), "window_ms": window.Milliseconds(),
 			"min_ask": lowSample.price, "max_ask": highSample.price,

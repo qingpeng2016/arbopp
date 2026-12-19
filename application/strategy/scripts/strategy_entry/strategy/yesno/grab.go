@@ -306,6 +306,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				"ordered": true, "order_qty": fp.Qty, "fill_yes": yesFill, "fill_no": noFill,
 				"order_count": placedN, "max_order_count": maxN,
 			}
+			if len(prefireDetail) > 0 {
+				execution["risk_detail"] = prefireDetail
+			}
 			orderPersist := persist
 			if simOn {
 				orderPersist.SimOrders = true

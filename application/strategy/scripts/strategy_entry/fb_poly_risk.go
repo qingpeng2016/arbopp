@@ -19,9 +19,10 @@ import (
 )
 
 type prefireRESTParams struct {
-	enabled               bool
-	timeout, maxAge       time.Duration
-	cooldownProbeInterval time.Duration
+	enabled                bool
+	timeout, maxAge        time.Duration
+	cooldownProbeInterval  time.Duration
+	cooldownRecheckEnabled bool
 }
 
 func (e *Entry) loadFBPolyRiskParams(ctx context.Context) (book.PolyJumpLimits, prefireRESTParams) {
@@ -44,6 +45,7 @@ func (e *Entry) loadFBPolyRiskParams(ctx context.Context) (book.PolyJumpLimits, 
 	if rest.enabled {
 		rest.timeout = ms("fb_poly_prefire_rest_timeout_ms")
 		rest.maxAge = ms("fb_poly_prefire_rest_max_age_ms")
+		rest.cooldownRecheckEnabled = jump.Enabled && e.threshold(ctx, "fb_poly_jump_recheck_enabled") == 1
 		if jump.Enabled && e.threshold(ctx, "fb_poly_jump_probe_enabled") == 1 {
 			rest.cooldownProbeInterval = ms("fb_poly_jump_probe_interval_ms")
 		}
@@ -62,7 +64,7 @@ func (w *watch) polyRiskToken(index int, buyYes bool) string {
 	return strings.TrimSpace(oc.NoTokenID)
 }
 
-// fbPolyJumpCheck 检查实际买入方向的 Poly token；冷却期间发现机会也不发两腿。
+// fbPolyJumpCheck 检查实际买入方向的 Poly token。
 func (w *watch) fbPolyJumpCheck(index int, buyYes bool, detail map[string]any) string {
 	token := w.polyRiskToken(index, buyYes)
 	if token == "" {
@@ -74,6 +76,29 @@ func (w *watch) fbPolyJumpCheck(index int, buyYes bool, detail map[string]any) s
 type fbCooldownProbe struct {
 	started, finished time.Time
 	result            map[string]any
+}
+
+const cooldownRecheckInterval = 500 * time.Millisecond
+
+func (w *watch) fbPolyCooldownRecheckAllowed(order watchgroup.FBPolyOrderCheck, detail map[string]any) bool {
+	p := w.entry.Params()
+	if !p.jump.Enabled || !p.prefireREST.enabled || !p.prefireREST.cooldownRecheckEnabled {
+		detail["status"] = "disabled"
+		return false
+	}
+	now := time.Now()
+	w.cooldownProbeMu.Lock()
+	defer w.cooldownProbeMu.Unlock()
+	if now.Sub(w.cooldownRechecks[order.FBIndex]) < cooldownRecheckInterval {
+		detail["status"] = "rate_limited"
+		return false
+	}
+	if w.cooldownRechecks == nil {
+		w.cooldownRechecks = make(map[int]time.Time)
+	}
+	w.cooldownRechecks[order.FBIndex] = now
+	detail["status"] = "checking"
+	return true
 }
 
 // fbPolyCooldownProbe 异步采集本次突变期间 FB 是否仍开盘及实时赔率。
@@ -94,6 +119,11 @@ func (w *watch) fbPolyCooldownProbe(order watchgroup.FBPolyOrderCheck, detail ma
 	}
 	now := time.Now()
 	w.cooldownProbeMu.Lock()
+	if now.Sub(w.cooldownRechecks[order.FBIndex]) < interval {
+		w.cooldownProbeMu.Unlock()
+		detail["status"] = "rate_limited"
+		return
+	}
 	if w.cooldownProbes == nil {
 		w.cooldownProbes = make(map[int]fbCooldownProbe)
 	}

@@ -56,6 +56,8 @@ func TestPolyJumpAssessmentEvidence(t *testing.T) {
 	now := time.UnixMilli(1797665040892)
 	s := NewStore()
 	s.EnablePolyAskHistory()
+	exchangeAt := now.Add(-400 * time.Millisecond)
+	s.ApplyPolyBook("token", nil, []Level{{Price: .34, Size: 100}}, .01, 5, exchangeAt)
 	s.polyAsks["token"] = []polyAskSample{
 		{now.Add(-time.Minute), .62},
 		{now.Add(-1087 * time.Millisecond), .61},
@@ -69,6 +71,11 @@ func TestPolyJumpAssessmentEvidence(t *testing.T) {
 	if trigger["at_ms"] != now.Add(-415*time.Millisecond).UnixMilli() || trigger["min_ask"] != .34 ||
 		trigger["max_ask"] != .62 || trigger["cooldown_remaining_ms"] != int64(4585) {
 		t.Fatalf("incorrect trigger evidence: %+v", trigger)
+	}
+	if detail["book_exchange_at_ms"] != exchangeAt.UnixMilli() ||
+		detail["last_sample_at_ns"] != now.Add(-415*time.Millisecond).UnixNano() ||
+		detail["cooldown_recheck_eligible"] != true {
+		t.Fatalf("incorrect cooldown recheck evidence: %+v", detail)
 	}
 	if got := s.PolyJumpAssessment("token", now.Add(5*time.Second), l, map[string]any{}); got != "" {
 		t.Fatal(got)
@@ -101,5 +108,40 @@ func TestPolyJumpSmallMovesDoNotRenewCooldown(t *testing.T) {
 	s.polyAsks["token"] = append(s.polyAsks["token"], polyAskSample{start.Add(2100 * time.Millisecond), .40}, polyAskSample{start.Add(2200 * time.Millisecond), .38})
 	if got := s.PolyJumpReason("token", start.Add(2300*time.Millisecond), l); got != "fb_poly_jump_short_window" {
 		t.Fatalf("second genuine jump missed: %s", got)
+	}
+}
+
+func TestPolyJumpCooldownRecheckEligibility(t *testing.T) {
+	l := PolyJumpLimits{Enabled: true, ShortWindow: 2 * time.Second, LongWindow: 5 * time.Second,
+		Cooldown: 2 * time.Second, ShortDelta: .05, LongDelta: .10}
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		samples []polyAskSample
+		want    bool
+	}{
+		{"downward", []polyAskSample{{now.Add(-time.Minute), .16}, {now.Add(-time.Second), .09}}, true},
+		{"long_downward", []polyAskSample{{now.Add(-time.Minute), .50}, {now.Add(-4500 * time.Millisecond), .46},
+			{now.Add(-2500 * time.Millisecond), .42}, {now.Add(-500 * time.Millisecond), .38}}, true},
+		{"upward", []polyAskSample{{now.Add(-time.Minute), .09}, {now.Add(-time.Second), .16}}, false},
+		{"rebound", []polyAskSample{{now.Add(-time.Minute), .16}, {now.Add(-time.Second), .09}, {now.Add(-500 * time.Millisecond), .10}}, false},
+		{"whipsaw", []polyAskSample{{now.Add(-time.Minute), .09}, {now.Add(-1500 * time.Millisecond), .16}, {now.Add(-time.Second), .09}}, false},
+		{"long_upward_short_downward", []polyAskSample{{now.Add(-time.Minute), .10}, {now.Add(-4 * time.Second), .14},
+			{now.Add(-2500 * time.Millisecond), .18}, {now.Add(-1500 * time.Millisecond), .22}, {now.Add(-time.Second), .16}}, false},
+		{"recent_gap", []polyAskSample{{now.Add(-time.Minute), .16}, {now.Add(-3 * time.Second), 0},
+			{now.Add(-2500 * time.Millisecond), .16}, {now.Add(-time.Second), .09}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStore()
+			s.EnablePolyAskHistory()
+			s.polyAsks["token"] = tc.samples
+			detail := map[string]any{}
+			if got := s.PolyJumpAssessment("token", now, l, detail); got == "" {
+				t.Fatal("expected an active cooldown")
+			}
+			if got := detail["cooldown_recheck_eligible"]; got != tc.want {
+				t.Fatalf("got %v want %v: %+v", got, tc.want, detail)
+			}
+		})
 	}
 }

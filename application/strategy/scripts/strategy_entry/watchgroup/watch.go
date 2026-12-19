@@ -77,8 +77,10 @@ type Ops struct {
 	FBPolyJumpCheck   func(polyIndex int, buyYes bool, detail map[string]any) string
 	// FBPolyCooldownProbe 仅采集冷却期间的 FB 行情证据，不改变拦截结果。
 	FBPolyCooldownProbe func(FBPolyOrderCheck, map[string]any)
-	FBPolyRESTEnabled   func() bool
-	FBPolyRESTCheck     func(FBPolyOrderCheck, map[string]any) string
+	// FBPolyCooldownRecheckAllowed 控制冷却期间完整双腿 REST 复核的开关和限频。
+	FBPolyCooldownRecheckAllowed func(FBPolyOrderCheck, map[string]any) bool
+	FBPolyRESTEnabled            func() bool
+	FBPolyRESTCheck              func(FBPolyOrderCheck, map[string]any) string
 	// FBPolyPlanSlippage 返回 REST 复核启用时，机会试算使用的实际发单滑点。
 	FBPolyPlanSlippage func() (slippage float64, enabled bool)
 	// NotifyPrefireBlocked 向 Lark 订单通知群发送已发现机会但被下单前风控拦截的通知。

@@ -84,3 +84,29 @@ func TestFBPolyCooldownProbeRateLimit(t *testing.T) {
 		t.Fatalf("probe should be disabled: %+v", detail)
 	}
 }
+
+func TestFBPolyCooldownRecheckRateLimit(t *testing.T) {
+	p := defaultParams()
+	p.jump.Enabled = true
+	p.prefireREST = prefireRESTParams{enabled: true, cooldownRecheckEnabled: true}
+	e := &Entry{}
+	e.paramBox.Store(p)
+	w := &watch{entry: e}
+	order := watchgroup.FBPolyOrderCheck{FBIndex: 0}
+	if !w.fbPolyCooldownRecheckAllowed(order, map[string]any{}) {
+		t.Fatal("first request should be allowed")
+	}
+	detail := map[string]any{}
+	if w.fbPolyCooldownRecheckAllowed(order, detail) || detail["status"] != "rate_limited" {
+		t.Fatalf("duplicate request was not limited: %+v", detail)
+	}
+	w.cooldownRechecks[0] = time.Now().Add(-cooldownRecheckInterval)
+	if !w.fbPolyCooldownRecheckAllowed(order, map[string]any{}) {
+		t.Fatal("request should be allowed after limit expires")
+	}
+	p.prefireREST.cooldownRecheckEnabled = false
+	e.paramBox.Store(p)
+	if w.fbPolyCooldownRecheckAllowed(watchgroup.FBPolyOrderCheck{FBIndex: 1}, map[string]any{}) {
+		t.Fatal("disabled recheck allowed request")
+	}
+}
