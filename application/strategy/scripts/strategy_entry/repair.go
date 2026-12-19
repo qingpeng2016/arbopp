@@ -156,6 +156,9 @@ func (e *Entry) repairPair(rows []*entity.ArbBinaryOrder) {
 	}
 	session, c := e.FBUserSession(), e.credsNow()
 	if !session.Ready() || !c.polyOK {
+		trace := e.newRepairAudit(fb, poly)
+		trace.step("failed", map[string]any{"reason": "凭据不可用"})
+		trace.finish()
 		alert("凭据不可用")
 		return
 	}
@@ -164,6 +167,14 @@ func (e *Entry) repairPair(rows []*entity.ArbBinaryOrder) {
 }
 
 func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, session FBUserSession, cred broker.PolyCreds, alert func(string)) {
+	audit := e.newRepairAudit(fb, poly)
+	defer audit.finish()
+	report := alert
+	alert = func(reason string) {
+		audit.step("failed", map[string]any{"reason": reason})
+		report(reason)
+	}
+	audit.step("confirm_original_orders", nil)
 	ctx, cancel := context.WithDeadline(context.Background(), fb.SentAt.Add(repairWindow))
 	defer cancel()
 	var b *httpentity.OrderBookResponse
@@ -226,12 +237,17 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 	o := original.Order
 	fill := number(o.SizeMatched)
 	buy := hit.Status == 4 || hit.Status == 5
+	audit.step("original_orders_confirmed", map[string]any{
+		"fb_status": hit.Status, "fb_odds": hit.Odds, "fb_stake_cny": hit.Stake,
+		"poly_status": string(o.Status), "poly_fill": fill,
+	})
 	if o.ID != poly.PlatformOrderID || o.AssetID != poly.TokenID || !strings.EqualFold(o.Side, "BUY") || fill < 0 ||
 		(fill == 0 && (poly.TradeQty.IsPositive() || len(o.AssociateTrades) > 0)) || (!buy && fb.TradeQty.IsPositive()) {
 		alert("原单回报冲突，未操作")
 		return
 	}
 	if buy == (fill > 0) {
+		audit.step("no_single_leg", nil)
 		return
 	}
 	if protocolErr != nil || (version != "v1" && version != "v2") {
@@ -257,8 +273,9 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 	// A matched order may not have delivered sellable tokens yet. Read again,
 	// never retry a POST: an early sale can otherwise consume unrelated inventory.
 	if !buy {
+		audit.step("wait_delivery", nil)
 		waited := false
-		for tradeErr == nil && trades != nil && !deliveryKnown(trades.Trades, o.ID) {
+		for tradeErr != nil || trades == nil || !deliveryKnown(trades.Trades, o.ID) {
 			waited = true
 			select {
 			case <-ctx.Done():
@@ -318,7 +335,13 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 		alert("账户地址为空，未操作")
 		return
 	}
-	if err := e.waitRepairPosition(ctx, wallet, poly.TokenID, o.Market, fill); err != nil {
+	audit.step("wait_position", map[string]any{"expected_shares": fill})
+	position, err := e.waitRepairPosition(ctx, wallet, poly.TokenID, o.Market, fill)
+	audit.step("position_checked", map[string]any{
+		"expected_shares": fill, "held_shares": position.held, "valid_snapshot": position.valid,
+		"attempts": position.attempts, "elapsed_ms": position.elapsed.Milliseconds(),
+	})
+	if err != nil {
 		alert(err.Error())
 		return
 	}
@@ -343,7 +366,18 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 	if feeBPS >= 0 {
 		feeBPS = max(feeBPS, defaultPolySports*10000)
 	}
-	plan, err := planRepair(b, buy, shares, cost, reference, feeBPS, limits)
+	// Data API 可能将持仓四舍五入；SELL 数量以确认可卖量和原成交量中较小者为准。
+	// 原始亏损成本仍完整计入，审计与通知仍保留初始目标及剩余敞口。
+	repairQty := shares
+	if !buy {
+		repairQty = min(shares, position.held)
+	}
+	plan, err := planRepair(b, buy, repairQty, cost, reference, feeBPS, limits)
+	audit.step("repair_plan", map[string]any{
+		"buy": buy, "target_shares": shares, "qty": plan.qty, "reference": reference,
+		"price": plan.price, "signed_price": plan.signedPrice, "estimated_loss_usd": plan.loss,
+		"max_loss_usd": limits.lossUSD, "max_slip": limits.slip, "max_notional_usd": limits.notionalUSD,
+	})
 	if err != nil {
 		alert(err.Error())
 		return
@@ -373,9 +407,11 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 		alert("原单已被处理或状态变化，未再次发单")
 		return
 	}
+	audit.step("repair_claimed", map[string]any{"repair_order_id": row.ID, "repair_arb_opp_no": key})
 	var qty float64
 	status, msg, oid := "ERROR", "盘口过期，未发单", ""
 	if fresh() {
+		audit.step("submit_repair", map[string]any{"action": action, "qty": plan.qty})
 		res, sendErr := broker.SendProtectedPoly(e.poly, cred, poly.TokenID, plan.price, plan.qty, buy, b.NegRisk, version, until)
 		qty, oid = res.Fill, res.PlatformOrderID
 		if oid == "" {
@@ -389,10 +425,17 @@ func (e *Entry) runRepair(fb, poly *entity.ArbBinaryOrder, limits repairLimits, 
 	if qty > 0 {
 		tradePrice = plan.signedPrice
 	}
+	audit.step("repair_ack_received", map[string]any{
+		"status": status, "reason": msg, "platform_order_id": oid, "fill": qty,
+	})
 	if err := e.orderRepo.UpdateFromHedgeAck(save, row.ID, qty, 0, tradePrice, status, msg, oid, key); err != nil {
 		alert("回报写库失败，请人工核查 " + key + " " + oid)
 		return
 	}
+	audit.step("repair_result", map[string]any{
+		"status": status, "reason": msg, "platform_order_id": oid, "fill": qty,
+		"target_shares": shares, "residual_shares": max(0, shares-qty),
+	})
 	pending := status == "PENDING"
 	success := status == "FILLED" && qty > 0 && qty+1e-6 >= plan.qty
 	note := orderfillsync.RepairNotify{
@@ -465,21 +508,40 @@ func deliveryKnown(trades []httpentity.Trade, id string) bool {
 	return found
 }
 
-func (e *Entry) waitRepairPosition(ctx context.Context, wallet, token, market string, fill float64) error {
-	for {
-		positions, err := e.poly.GetPositionsV2(ctx, wallet, market)
-		if err == nil && positionMatches(positions, token, market, fill) {
-			return nil
-		}
-		if err == nil && positionConflict(positions, token, market, fill) {
-			return fmt.Errorf("实际持仓与原单不符或尚未同步，未操作")
+type repairPositionCheck struct {
+	held     float64
+	valid    bool
+	attempts int
+	elapsed  time.Duration
+}
+
+// waitRepairPosition 等待 Data API 持仓同步。接口失败、缺少份额可重试；
+// 明确存在多余仓位或标的不一致则立即退出，防止卖掉其它订单的持仓。
+func (e *Entry) waitRepairPosition(ctx context.Context, wallet, token, market string, fill float64) (repairPositionCheck, error) {
+	start := time.Now()
+	result := repairPositionCheck{}
+	for ctx.Err() == nil {
+		result.attempts++
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		positions, err := e.poly.GetPositionsV2(qctx, wallet, market)
+		cancel()
+		result.elapsed = time.Since(start)
+		if err == nil && positions != nil && positions.Success {
+			result.held, result.valid = positionHeld(positions, token, market)
+			if positionMatches(positions, token, market, fill) {
+				return result, nil
+			}
+			if positionConflict(positions, token, market, fill) {
+				return result, fmt.Errorf("实际持仓冲突，目标 %.6f，已查 %.6f，未操作", fill, result.held)
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("实际持仓与原单不符或尚未同步，未操作")
 		case <-time.After(400 * time.Millisecond):
 		}
 	}
+	result.elapsed = time.Since(start)
+	return result, fmt.Errorf("持仓同步超时，目标 %.6f，已查 %.6f，查询 %d 次，未操作", fill, result.held, result.attempts)
 }
 
 func positionHeld(resp *httpentity.GetMagicAccountPositionsResponse, token, market string) (held float64, ok bool) {
@@ -490,7 +552,7 @@ func positionHeld(resp *httpentity.GetMagicAccountPositionsResponse, token, mark
 		if pos.TokenID != token {
 			continue
 		}
-		if pos.ConditionID != market || pos.Redeemable || pos.BalanceFloat < 0 {
+		if pos.ConditionID != market || pos.Redeemable || pos.BalanceFloat < 0 || math.IsNaN(pos.BalanceFloat) || math.IsInf(pos.BalanceFloat, 0) {
 			return 0, false
 		}
 		held += pos.BalanceFloat

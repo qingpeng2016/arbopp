@@ -198,7 +198,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
-	fbSaleSkip := ""
+	prefireSkip := ""
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
@@ -212,8 +212,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if skip := FBSaleSkipReason(&r.w.Ops, tradePick.Yes, tradePick.No); skip != "" {
-					fbSaleSkip = skip
+				if skip := FBPolyPrefireSkipReason(&r.w.Ops, tradePick, lim.MaxCost); skip != "" {
+					prefireSkip = skip
 					if tradeMock {
 						r.w.ReleaseMockFire()
 					} else {
@@ -268,6 +268,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				lockBlocked = true
 			}
 		}
+	}
+	// 仅通知已选中准备下单的机会，拦截后异步发送，不占用发单锁及下单次数。
+	if prefireSkip != "" {
+		r.notifyPrefireBlocked(tradePick, lim.MaxCost, prefireSkip, time.Now())
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
@@ -338,9 +342,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
-		case fbSaleSkip != "" && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
+		case prefireSkip != "" && fp.Yes.Index == tradePick.Yes.Index && fp.No.Index == tradePick.No.Index &&
 			fp.YesBuyYes == tradePick.YesBuyYes && fp.NoBuyYes == tradePick.NoBuyYes:
-			reason = fbSaleSkip
+			reason = prefireSkip
 		default:
 			reason = "not_selected_for_order"
 		}

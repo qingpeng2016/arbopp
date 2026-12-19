@@ -10,6 +10,7 @@ import (
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -70,6 +71,8 @@ const (
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
 	repair                repairLimits
+	jump                  book.PolyJumpLimits
+	prefireREST           prefireRESTParams
 	MaxCost               float64
 	MaxOrderQty           float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
 	OneX2YesMax           float64
@@ -157,6 +160,7 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 			p.repair.notionalUSD = min(p.repair.notionalUSD, p.MaxOrderAmount)
 		}
 	}
+	p.jump, p.prefireREST = e.loadFBPolyRiskParams(ctx)
 	p.OneX2YesMax = e.threshold(ctx, threshold1X2YesMax)
 	p.OneX2NoMax = e.threshold(ctx, threshold1X2NoMax)
 	if v := e.threshold(ctx, thresholdPredictSlippage); v > 0 {

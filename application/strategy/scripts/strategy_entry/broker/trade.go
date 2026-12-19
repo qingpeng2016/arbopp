@@ -440,6 +440,11 @@ func SendOnOutcome(
 	return SendPoly(poly, polyCred, token, limitPriceWithAbsSlip(price, predictSlip.Abs), qty, true, negRisk)
 }
 
+// LimitPriceWithAbsSlip 返回发单所用的绝对滑点限价，供开仓前风控试算复用。
+func LimitPriceWithAbsSlip(price, abs float64) float64 {
+	return limitPriceWithAbsSlip(price, abs)
+}
+
 // limitPriceWithAbsSlip 买入限价绝对上浮：price+abs，封顶 0.99（Poly / SX 等限价吃单）。
 func limitPriceWithAbsSlip(price, abs float64) float64 {
 	if !(price > 0) {

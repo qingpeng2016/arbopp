@@ -140,6 +140,9 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		}
 		w.negRisk[i] = broker.ReadNegRisk(oc.Config)
 	}
+	if len(w.fbSelections) > 0 && len(w.ByToken) > 0 {
+		w.Books.EnablePolyAskHistory()
+	}
 	w.Ops = watchgroup.Ops{
 		StrategyParams: func() (float64, float64) {
 			if w.entry == nil {
@@ -160,7 +163,14 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().MaxOrderAmount
 		},
-		FBSaleOpen: w.fbSaleOpenForFire,
+		FBSaleOpen:        w.fbSaleOpenForFire,
+		FBPolyJumpEnabled: func() bool { return w.entry != nil && w.entry.Params().jump.Enabled },
+		FBPolyJumpCheck:   w.fbPolyJumpCheck,
+		FBPolyRESTEnabled: func() bool { return w.entry != nil && w.entry.Params().prefireREST.enabled },
+		FBPolyRESTCheck:   w.fbPolyRESTCheck,
+		NotifyPrefireBlocked: func(ctx context.Context, title string, fields []notification.FieldPair) error {
+			return notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
+		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {
 				return 0, 0

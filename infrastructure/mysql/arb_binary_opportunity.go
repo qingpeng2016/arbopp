@@ -106,3 +106,10 @@ func (r *ArbBinaryOpportunityImpl) UpdateArbProfitAmount(ctx context.Context, id
 		Where("id = ?", id).
 		Update("arb_profit_amount", decimal.NewFromFloat(amount).Round(8)).Error
 }
+
+// UpdateRepairAudit 使用 JSON_ARRAY_APPEND 原子追加每次补救审计，避免覆盖其它开仓信息。
+func (r *ArbBinaryOpportunityImpl) UpdateRepairAudit(ctx context.Context, mapKey, arbOppNo, auditJSON string) error {
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOpportunity{}).
+		Where("map_key = ? AND arb_opp_no = ?", mapKey, arbOppNo).
+		Update("ext_data", gorm.Expr("JSON_ARRAY_APPEND(JSON_INSERT(COALESCE(ext_data, '{}'), '$.fb_poly_repair_attempts', JSON_ARRAY()), '$.fb_poly_repair_attempts', JSON_EXTRACT(?, '$'))", auditJSON)).Error
+}

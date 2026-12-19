@@ -1,0 +1,128 @@
+package book
+
+import "time"
+
+// PolyJumpLimits 用绝对价格差判断突变，例如 0.88 → 0.73 的差值为 0.15。
+type PolyJumpLimits struct {
+	Enabled                           bool
+	ShortWindow, LongWindow, Cooldown time.Duration
+	ShortDelta, LongDelta             float64
+}
+
+const polyAskRetention = 2 * time.Minute
+const maxPolyAskSamples = 4096
+
+type polyAskSample struct {
+	at    time.Time
+	price float64
+}
+
+// EnablePolyAskHistory 仅由包含 FB/Poly 的实盘 watch 启用。
+// 风控开关关闭时仍积累这组行情历史，便于参数热更新后立即检查。
+func (s *Store) EnablePolyAskHistory() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.polyAsks == nil {
+		s.polyAsks = make(map[string][]polyAskSample)
+	}
+}
+
+// recordPolyAsk 在 Store 锁内记录每次卖一变动，按本地接收时间计算。
+// 保留窗口开始前的基准价，避免盘口长时间不动后突然跳价却漏检。
+func (s *Store) recordPolyAsk(b *Book, at time.Time) {
+	if s.polyAsks == nil {
+		return
+	}
+	price := 0.0
+	if b.Live && len(b.Asks) > 0 {
+		price = b.Asks[0].Price
+	}
+	history := s.polyAsks[b.ID]
+	if len(history) > 0 && history[len(history)-1].price == price {
+		return
+	}
+	cut := at.Add(-polyAskRetention)
+	first := 0
+	for first+1 < len(history) && history[first+1].at.Before(cut) {
+		first++
+	}
+	if first > 0 {
+		copy(history, history[first:])
+		history = history[:len(history)-first]
+	}
+	if len(history) >= maxPolyAskSamples {
+		copy(history, history[1:])
+		history = history[:len(history)-1]
+	}
+	s.polyAsks[b.ID] = append(history, polyAskSample{at, price})
+}
+
+// PolyJumpReason 检查短、长两个窗口内是否出现过突变，并在最后一次突变后等待冷却。
+// 历史缺失、盘口断开时暂停开仓，直到积累完整有效窗口。
+func (s *Store) PolyJumpReason(token string, now time.Time, l PolyJumpLimits) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l.ShortWindow <= 0 || l.LongWindow < l.ShortWindow || l.Cooldown <= 0 ||
+		l.LongWindow+l.Cooldown > polyAskRetention || !(l.ShortDelta > 0 && l.ShortDelta < 1) ||
+		!(l.LongDelta > 0 && l.LongDelta < 1) {
+		return "fb_poly_jump_invalid_config"
+	}
+	h := s.polyAsks[token]
+	if len(h) == 0 || h[0].at.After(now.Add(-max(l.LongWindow, l.Cooldown))) {
+		return "fb_poly_jump_warming_up"
+	}
+	if len(h) == maxPolyAskSamples && h[0].at.After(now.Add(-l.LongWindow-l.Cooldown)) {
+		return "fb_poly_jump_history_overflow"
+	}
+	if h[len(h)-1].price <= 0 {
+		return "fb_poly_jump_book_unavailable"
+	}
+	if jumpWithin(h, now, l.ShortWindow, l.Cooldown, l.ShortDelta) {
+		return "fb_poly_jump_short_window"
+	}
+	if jumpWithin(h, now, l.LongWindow, l.Cooldown, l.LongDelta) {
+		return "fb_poly_jump_long_window"
+	}
+	return ""
+}
+
+// 滑动窗口使用单调队列维护极值，每条历史最多进出队列一次。
+// 旧价格持续到下一次变价，窗口边界保留该价格作为基准。
+func jumpWithin(h []polyAskSample, now time.Time, window, cooldown time.Duration, delta float64) bool {
+	var low, high []int
+	start := 0
+	for i, sample := range h {
+		cut := sample.at.Add(-window)
+		for start+1 < i && !h[start+1].at.After(cut) {
+			start++
+		}
+		for len(low) > 0 && low[0] < start {
+			low = low[1:]
+		}
+		for len(high) > 0 && high[0] < start {
+			high = high[1:]
+		}
+		for len(low) > 0 && h[low[len(low)-1]].price >= sample.price {
+			low = low[:len(low)-1]
+		}
+		for len(high) > 0 && h[high[len(high)-1]].price <= sample.price {
+			high = high[:len(high)-1]
+		}
+		low = append(low, i)
+		high = append(high, i)
+		if !sample.at.Before(now.Add(-cooldown)) &&
+			(h[low[0]].price <= 0 || h[high[0]].price-h[low[0]].price+1e-9 >= delta) {
+			return true
+		}
+	}
+	// 即使没有新变价，也必须等待断流后的完整历史窗口。
+	for i := len(h) - 1; i >= 0; i-- {
+		if h[i].price <= 0 {
+			return i+1 == len(h) || h[i+1].at.After(now.Add(-window))
+		}
+		if h[i].at.Before(now.Add(-window)) {
+			break
+		}
+	}
+	return false
+}

@@ -1,0 +1,51 @@
+package book
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPolyJumpRisk(t *testing.T) {
+	l := PolyJumpLimits{Enabled: true, ShortWindow: 2 * time.Second, LongWindow: 5 * time.Second,
+		Cooldown: 5 * time.Second, ShortDelta: .05, LongDelta: .10}
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		samples []polyAskSample
+		want    string
+	}{
+		{"sparse_drop", []polyAskSample{{now.Add(-time.Minute), .88}, {now.Add(-time.Second), .73}}, "fb_poly_jump_short_window"},
+		{"sparse_rise", []polyAskSample{{now.Add(-time.Minute), .15}, {now.Add(-time.Second), .27}}, "fb_poly_jump_short_window"},
+		{"long_move", []polyAskSample{{now.Add(-time.Minute), .50}, {now.Add(-4500 * time.Millisecond), .46}, {now.Add(-2500 * time.Millisecond), .42}, {now.Add(-500 * time.Millisecond), .38}}, "fb_poly_jump_long_window"},
+		{"cooled", []polyAskSample{{now.Add(-time.Minute), .88}, {now.Add(-6 * time.Second), .73}}, ""},
+		{"stable", []polyAskSample{{now.Add(-time.Minute), .73}, {now.Add(-time.Second), .71}}, ""},
+		{"disconnect", []polyAskSample{{now.Add(-time.Minute), .73}, {now.Add(-time.Second), 0}}, "fb_poly_jump_book_unavailable"},
+		{"warming_up", []polyAskSample{{now.Add(-time.Second), .73}}, "fb_poly_jump_warming_up"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStore()
+			s.EnablePolyAskHistory()
+			b := &Book{ID: "token", Live: true}
+			for _, sample := range tc.samples {
+				b.Asks = []Level{{Price: sample.price, Size: 20}}
+				s.recordPolyAsk(b, sample.at)
+			}
+			if got := s.PolyJumpReason("token", now, l); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPolyBatchJumpUsesFinalBook(t *testing.T) {
+	s := NewStore()
+	s.EnablePolyAskHistory()
+	now := time.Now()
+	s.ApplyPolyBook("token", nil, []Level{{Price: .73, Size: 100}}, .01, 5, now)
+	// 同一条消息先删再加同价档，不能把中间空簿误判为断流。
+	s.ApplyPolyLevels([]PolyChange{{ID: "token", Side: "SELL", Price: .73, Size: 0},
+		{ID: "token", Side: "SELL", Price: .73, Size: 80}}, now)
+	if h := s.polyAsks["token"]; len(h) != 1 || h[0].price != .73 {
+		t.Fatalf("unexpected history %+v", h)
+	}
+}

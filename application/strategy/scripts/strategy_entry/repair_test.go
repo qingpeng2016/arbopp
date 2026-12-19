@@ -113,6 +113,7 @@ type repairPoly struct {
 	mu                   sync.Mutex
 	buy, conflict, stale bool
 	posDelay             int
+	posUnavailable       int
 	posHeld              float64
 	posCalls             int
 	placed               []httpentity.PlaceOrderReq
@@ -152,6 +153,9 @@ func (p *repairPoly) GetPositionsV2(context.Context, string, string) (*httpentit
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.posCalls++
+	if p.posCalls <= p.posUnavailable {
+		return &httpentity.GetMagicAccountPositionsResponse{Success: false}, nil
+	}
 	r := &httpentity.GetMagicAccountPositionsResponse{Success: true}
 	if p.buy {
 		return r, nil
@@ -271,7 +275,7 @@ func TestRepairExecution(t *testing.T) {
 
 func TestRepairDelayedPosition(t *testing.T) {
 	initRepairTestLogger(t)
-	p := &repairPoly{posDelay: 2, posHeld: 6.004}
+	p := &repairPoly{posDelay: 2, posUnavailable: 1, posHeld: 6.004}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"code":0,"data":{"records":[{"id":"fb","st":2,"sat":19.8,"od":2}]}}`)
 	}))

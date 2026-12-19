@@ -8,6 +8,7 @@ import (
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
@@ -22,6 +23,14 @@ func HasFB(platforms ...string) bool {
 		}
 	}
 	return false
+}
+
+// FBPolyOrderCheck 是已选定的两腿方向、下单限价和份额。
+type FBPolyOrderCheck struct {
+	FBIndex, PolyIndex      int
+	PolyBuyYes              bool
+	FBPrice, PolyPrice, Qty float64
+	FBFee, PolyFee, MaxCost float64
 }
 
 type FireWindow func(arbID, strategyType string, triggerUnixMs int64, fn func())
@@ -63,8 +72,14 @@ type Ops struct {
 	SendOnOutcome      LegSender
 	SendMockOnOutcome  LegSender
 	// FBSaleOpen 下单前确认这个 FB outcome 仍开盘。false 或 error 时两边都不发。
-	FBSaleOpen       func(outcomeIndex int) (open bool, err error)
-	FlattenOnOutcome func(outcomeIndex int, boughtYes bool, mine, other float64)
+	FBSaleOpen        func(outcomeIndex int) (open bool, err error)
+	FBPolyJumpEnabled func() bool
+	FBPolyJumpCheck   func(polyIndex int, buyYes bool) string
+	FBPolyRESTEnabled func() bool
+	FBPolyRESTCheck   func(FBPolyOrderCheck) string
+	// NotifyPrefireBlocked 向 Lark 发送已发现机会但被下单前风控拦截的通知。
+	NotifyPrefireBlocked func(context.Context, string, []notification.FieldPair) error
+	FlattenOnOutcome     func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。
