@@ -88,17 +88,16 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "err_b", Value: errB},
 	}
 	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" || hit.SkipOrderReason == "fb_poly_serial_price_limit" {
-		fields = appendSizeCheckFields(fields, check)
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
-		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 串行下单未完成 POLY：本场已拦截", fields)
+		fields = appendOrderBlockFields(fields, check, hit.SkipOrderReason)
+		alert := "strategy_entry 串行下单未完成 POLY：本场已拦截"
+		if serial, ok := check["serial_execution"].(map[string]any); ok && serial["match_released_after_fb_rejection"] == true {
+			alert = "strategy_entry FB 已拒单，未发 POLY，本次开仓占位已释放"
+		}
+		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, alert, fields)
 		return
 	}
 	if ShouldAlertBlockedReason(hit.SkipOrderReason) {
-		fields = appendSizeCheckFields(fields, check)
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
-		SendBlockedOpportunityAlert(ctx, fields)
+		SendBlockedOpportunityAlert(ctx, appendOrderBlockFields(fields, check, hit.SkipOrderReason))
 		return
 	}
 	if urgent {
@@ -121,7 +120,7 @@ func appendSizeCheckFields(fields []notification.FieldPair, data map[string]any)
 	if len(data) == 0 {
 		return fields
 	}
-	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "platform_min_qty", "qty_rule"} {
+	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "platform_min_qty", "qty_rule", "depth_shortfall_qty", "depth_shortfall_pct", "max_share_mismatch_pct"} {
 		if value, ok := data[key]; ok {
 			fields = append(fields, notification.FieldPair{Key: "size_" + key, Value: formatAlertValue(value)})
 		}
@@ -182,7 +181,34 @@ func ShouldAlertBlockedReason(reason string) bool {
 	}
 }
 
-func BlockedReasonDescription(reason string) string {
+// OrderBlockDetail identifies the specific check behind a top-level reporting category.
+func OrderBlockDetail(reason, sizeFailure, orderSource string) string {
+	switch reason {
+	case "size_check_failed":
+		return sizeFailure
+	case "non_terminal_orders":
+		return orderSource
+	default:
+		return ""
+	}
+}
+
+// SetOrderBlockAudit writes the codes and the explanation reused in alerts.
+func SetOrderBlockAudit(audit map[string]any, reason, detail string) {
+	audit["skip_order_reason"] = reason
+	if !ShouldAlertBlockedReason(reason) {
+		return
+	}
+	audit["skip_order_reason_desc"] = blockedReasonDescription(reason, detail)
+	if detail != "" {
+		audit["skip_order_detail"] = detail
+	}
+}
+
+func blockedReasonDescription(reason, detail string) string {
+	if desc := blockDetailDescriptions[detail]; desc != "" {
+		return desc
+	}
 	switch strings.TrimSpace(reason) {
 	case "fb_sale_check_failed":
 		return "FB 开盘状态检查失败"
@@ -197,7 +223,7 @@ func BlockedReasonDescription(reason string) string {
 	case "predict_fee_shares_gt_book":
 		return "手续费后所需份额超过当前盘口深度"
 	case "non_terminal_orders":
-		return "本场存在未终态订单"
+		return "本场订单保护生效，暂停继续开仓"
 	case "map_key_lock_unavailable":
 		return "本场 map_key 下单锁被占用"
 	case "max_order_count_reached":
@@ -205,6 +231,68 @@ func BlockedReasonDescription(reason string) string {
 	default:
 		return "下单前拦截：" + strings.TrimSpace(reason)
 	}
+}
+
+var blockDetailDescriptions = map[string]string{
+	"database_order_protection":                "本场有数据库订单保护，存在待确认订单、未补齐单腿或尚未终态的补腿单",
+	"in_flight_order":                          "本场已有一次下单在途",
+	"fire_cooldown":                            "本场处于下单后的短冷却",
+	"awaiting_order_sync":                      "本场订单正在落库或等待终态同步",
+	"fb_rejected_zero_fill_released":           "FB 明确拒单且零成交，未下 POLY，本次同场下单占位已释放",
+	"fb_order_rejected_zero_fill":              "FB 明确拒单且零成交，未下 POLY",
+	"fb_order_pending_confirmation":            "FB 订单结果待确认，未下 POLY",
+	"fb_order_filled_below_target":             "FB 已有成交但订单未确认足额完成，未下 POLY",
+	"fb_order_error":                           "FB 下单返回错误，未下 POLY",
+	"fb_order_zero_fill":                       "FB 零成交，未下 POLY",
+	"poly_latest_ask_unavailable":              "FB 已成交，POLY 最新卖一不可用，未下 POLY",
+	"poly_combined_cost_at_or_above_limit":     "FB 成交价加 POLY 最新卖一达到或超过串行成本阈值，未下 POLY",
+	"invalid_legs":                             "下单腿数量与盘口数据不一致",
+	"best_ask_invalid":                         "下单腿卖一价格无效",
+	"ask_size_invalid":                         "下单腿卖一深度无效",
+	"missing_counterparty_depth":               "缺少可用于计算下单量的对手盘深度",
+	"no_qty_satisfies_share_and_amount_limits": "最小下单量高于份额或金额上限",
+	"platform_depth_below_min_qty":             "盘口深度低于最低可下单量，未通过份额差异检查",
+	"net_qty_invalid":                          "计划下单份额无效",
+	"limit_px_invalid":                         "下单限价无效",
+	"fb_buy_no_unsupported":                    "FB 不支持下 NO 方向",
+	"fb_odds_invalid":                          "FB 赔率无效",
+	"below_platform_min_payout_qty":            "计划兑付份额低于平台下限",
+	"fb_stake_zero":                            "FB 本金取整后为零",
+	"fb_stake_below_min":                       "FB 计划本金低于配置下限",
+	"fb_stake_above_max":                       "FB 计划本金超过配置上限",
+	"fb_net_qty_below_min_stake":               "FB 计划份额不足以满足最低本金",
+	"poly_notional_above_max":                  "POLY 计划金额超过配置上限",
+	"poly_notional_below_min":                  "POLY 计划金额低于最低下单金额",
+	"sx_stake_zero":                            "SX Bet 计划投注金额无效",
+	"below_platform_min_order_size":            "计划下单份额低于平台最小订单量",
+}
+
+// AppendOrderBlockAlert preserves the persisted description and evidence in the Lark alert.
+func AppendOrderBlockAlert(fields []notification.FieldPair, extData, reason string) []notification.FieldPair {
+	return appendOrderBlockFields(fields, decodeSizeCheckFields(extData), reason)
+}
+
+func appendOrderBlockFields(fields []notification.FieldPair, data map[string]any, reason string) []notification.FieldPair {
+	fields = appendSizeCheckFields(fields, data)
+	desc, _ := data["skip_order_reason_desc"].(string)
+	if desc == "" {
+		desc = blockedReasonDescription(reason, "")
+	}
+	fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: reason},
+		notification.FieldPair{Key: "skip_order_reason_desc", Value: desc})
+	for _, key := range []string{"skip_order_detail", "order_block_source"} {
+		if value, ok := data[key].(string); ok && value != "" {
+			fields = append(fields, notification.FieldPair{Key: key, Value: value})
+		}
+	}
+	if serial, ok := data["serial_execution"].(map[string]any); ok {
+		for _, key := range []string{"fb_price", "poly_best_ask", "combined_cost", "max_combined_cost"} {
+			if value, ok := serial[key]; ok {
+				fields = append(fields, notification.FieldPair{Key: key, Value: formatAlertValue(value)})
+			}
+		}
+	}
+	return fields
 }
 
 // SendBlockedOpportunityAlert 将真实下单前拦截发送到异常报警机器人。

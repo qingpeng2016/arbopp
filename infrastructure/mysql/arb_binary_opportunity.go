@@ -67,6 +67,14 @@ func (r *ArbBinaryOpportunityImpl) Save(ctx context.Context, tx *gorm.DB, row *e
 	if row.ID == 0 {
 		return r.BatchCreate(ctx, tx, []*entity.ArbBinaryOpportunity{row})
 	}
+	if blockedOpportunity(row) {
+		return tx.WithContext(ctx).Transaction(func(t *gorm.DB) error {
+			if err := t.Save(row).Error; err != nil {
+				return err
+			}
+			return persistBlockedOpportunities(t, []*entity.ArbBinaryOpportunity{row})
+		})
+	}
 	return tx.WithContext(ctx).Save(row).Error
 }
 

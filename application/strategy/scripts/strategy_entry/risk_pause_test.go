@@ -48,3 +48,22 @@ func TestRiskPauseOnlyAffectedMatch(t *testing.T) {
 		t.Fatal("reconciled two-sided result should release the match")
 	}
 }
+
+func TestReleaseMapKeyFirePreservesDatabaseProtection(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		repo := &riskOrders{blocked: blocked}
+		e := &Entry{orderRepo: repo, mapKeyPins: map[string]time.Time{"match": {}}}
+		e.refreshOpenOrderKeys(t.Context())
+		e.ReleaseMapKeyFire("match")
+		want := ""
+		if blocked {
+			want = "database_order_protection"
+		}
+		if got := e.MapKeyOrderBlockSource("match"); got != want {
+			t.Fatalf("db blocked = %t, source = %q, want %q", blocked, got, want)
+		}
+		if acquired := e.TryAcquireMapKeyFire("match"); acquired == blocked {
+			t.Fatalf("db blocked = %t, acquired = %t", blocked, acquired)
+		}
+	}
+}

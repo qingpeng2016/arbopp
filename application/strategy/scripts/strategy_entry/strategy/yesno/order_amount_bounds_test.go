@@ -33,6 +33,16 @@ func TestFBPolyEntryShareMismatch(t *testing.T) {
 			if got.OK && (math.Abs(got.Qty-5.12) > 1e-9 || got.PolyQty != tt.polyDepth) {
 				t.Fatalf("got FB=%g POLY=%g, want FB=5.12 POLY=%g", got.Qty, got.PolyQty, tt.polyDepth)
 			}
+			if tt.name == "over threshold" {
+				audit := map[string]any{}
+				SetOrderBlockAudit(audit, "size_check_failed", got.FailReason)
+				snap := decodeSizeCheckFields(ExtDataJSON(got.Snapshot, audit))
+				pct, _ := snap["depth_shortfall_pct"].(float64)
+				if snap["skip_order_detail"] != "platform_depth_below_min_qty" || pct <= tt.mismatch ||
+					snap["max_share_mismatch_pct"] != tt.mismatch || snap["skip_order_reason_desc"] == "" {
+					t.Fatalf("missing depth shortage evidence: %v", snap)
+				}
+			}
 		})
 	}
 }

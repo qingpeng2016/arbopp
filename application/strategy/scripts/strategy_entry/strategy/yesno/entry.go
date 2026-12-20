@@ -126,9 +126,18 @@ func (r *Runner) sideTop(outcomeIndex int) (Side, bool) {
 	return s.Side, ok
 }
 
-// blockingOpenOrders 该 map_key 仍有未终态单则阻塞新下单（只读内存，不查 DB）。
-func (r *Runner) blockingOpenOrders(mapKey string) bool {
-	return HasBlockingOpenOrders(&r.w.Ops, mapKey)
+// OrderBlockSource reports the current match protection using only the watch's memory.
+func OrderBlockSource(ops *watchgroup.Ops, mapKey string) string {
+	if ops == nil || strings.TrimSpace(mapKey) == "" {
+		return ""
+	}
+	if ops.MapKeyOrderBlockSource != nil {
+		return ops.MapKeyOrderBlockSource(mapKey)
+	}
+	if ops.MapKeyHasOpenOrders != nil && ops.MapKeyHasOpenOrders(mapKey) {
+		return "open_orders"
+	}
+	return ""
 }
 
 // SimOrdersEnabled 是否开启模拟盘（config_strategy_threshold.strategy_sim_orders_enabled）。
@@ -137,14 +146,6 @@ func SimOrdersEnabled(ops *watchgroup.Ops) bool {
 		return false
 	}
 	return ops.SimOrdersEnabled()
-}
-
-// HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。
-func HasBlockingOpenOrders(ops *watchgroup.Ops, mapKey string) bool {
-	if ops == nil || ops.MapKeyHasOpenOrders == nil || strings.TrimSpace(mapKey) == "" {
-		return false
-	}
-	return ops.MapKeyHasOpenOrders(mapKey)
 }
 
 // TryConsumeOrderSlot 实盘 Fire 前占坑；未注入回调时放行（回测等）。
@@ -163,7 +164,7 @@ func TryAcquireMapKeyFire(ops *watchgroup.Ops, mapKey string) bool {
 	return ops.TryAcquireMapKeyFire(mapKey)
 }
 
-// ReleaseMapKeyFire 占 map_key 后未发单时释放。
+// ReleaseMapKeyFire 释放无订单风险的本次 map_key 占位。
 func ReleaseMapKeyFire(ops *watchgroup.Ops, mapKey string) {
 	if ops == nil || ops.ReleaseMapKeyFire == nil {
 		return

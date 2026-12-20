@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,6 +18,9 @@ import (
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
+
+// ErrFBRejected means FB reported a terminal rejection for the bet.
+var ErrFBRejected = errors.New("fb bet rejected")
 
 // SendFBUser 用内存里的 user-token 直接提交下单，不经过下单前报价接口。
 func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity.MarketOutcome, buyYes bool, netQty, impliedProbPx float64, opts FBSendOpts) (watchgroup.SendResult, error) {
@@ -81,10 +85,17 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		out.Pending = true
 		return out, err
 	}
-	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(submitted.reason(), fbCfg, oc, expectedOdds))
-	}
 	orderID, st, acceptedOdds, acceptedStake := submitted.firstOrder()
+	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
+		reason := fbReasonWithBoard(submitted.reason(), fbCfg, oc, expectedOdds)
+		if orderID == "" || st == 2 || st == 3 {
+			out.PlatformOrderID = orderID
+			return out, fmt.Errorf("%w: %s", ErrFBRejected, reason)
+		}
+		out.PlatformOrderID = orderID
+		out.Pending = true
+		return out, fmt.Errorf("fb order pending confirm: %s", reason)
+	}
 	if !(acceptedOdds > 1) {
 		acceptedOdds = expectedOdds
 	}
@@ -118,7 +129,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		out.Fill = fill
 		return out, nil
 	case 2, 3:
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(strings.TrimSpace(fmt.Sprintf("order status %d %s", st, reason)), fbCfg, oc, acceptedOdds))
+		return out, fmt.Errorf("%w: %s", ErrFBRejected, fbReasonWithBoard(strings.TrimSpace(fmt.Sprintf("order status %d %s", st, reason)), fbCfg, oc, acceptedOdds))
 	default:
 		out.Pending = true
 		if orderID != "" {

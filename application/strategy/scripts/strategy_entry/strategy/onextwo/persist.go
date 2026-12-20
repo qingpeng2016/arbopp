@@ -89,9 +89,7 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		)
 	}
 	if yesno.ShouldAlertBlockedReason(hit.SkipOrderReason) {
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
-		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: yesno.BlockedReasonDescription(hit.SkipOrderReason)})
-		yesno.SendBlockedOpportunityAlert(ctx, fields)
+		yesno.SendBlockedOpportunityAlert(ctx, yesno.AppendOrderBlockAlert(fields, hit.ExtData, hit.SkipOrderReason))
 		return
 	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)

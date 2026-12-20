@@ -11,6 +11,7 @@ import (
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -111,6 +112,124 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 					t.Fatalf("saved %d orders for a blocked opportunity", len(orders.rows))
 				}
 			})
+		})
+	}
+}
+
+func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
+	t.Setenv("RUN_NODE", "ALL")
+	logger.NewLogger("strategy-test", t.TempDir(), zap.ErrorLevel)
+	for _, tt := range []struct {
+		name     string
+		result   watchgroup.SendResult
+		err      error
+		released bool
+		detail   string
+	}{
+		{name: "rejected", err: broker.ErrFBRejected, released: true, detail: "fb_rejected_zero_fill_released"},
+		{name: "pending", result: watchgroup.SendResult{Pending: true}, err: context.DeadlineExceeded, detail: "fb_order_pending_confirmation"},
+		{name: "partial fill", result: watchgroup.SendResult{Fill: 2}, detail: "fb_order_filled_below_target"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const fb, poly = appcommon.PlatformFB, appcommon.PlatformPolymarket
+				fixture := "v1|英超|epl-ars-sun-2026-11-21"
+				start := "2026-11-21 16:00:00"
+				ticks := book.NewStore()
+				now := time.Now().UTC()
+				ticks.ApplyFBQuote("fb", []book.Level{{Price: .4, Size: 660}}, 0, false, now)
+				ticks.ApplyPolyBook("pn", nil, []book.Level{{Price: .45, Size: 80}}, .01, 1, now)
+				opps := &captureOpportunityRepo{}
+				orders := &captureRelayOrderRepo{}
+				pinned, attempts, writes := false, 0, 0
+				w := &watchgroup.Watch{
+					Ctx: t.Context(), MapKey: fixture, Books: ticks, OutcomeKeys: map[uint]string{1: "arsenal", 2: "arsenal"},
+					MarketsByRowID: map[uint]entity.Market{
+						1: {EventStartTime: &start}, 2: {EventStartTime: &start},
+					},
+					Outcomes: []entity.MarketOutcome{
+						{ID: 1, MarketRowID: 1, Platform: fb, PlatformMarketOutcomeID: "fb", OutcomeType: "moneyline", MapKey: &fixture},
+						{ID: 2, MarketRowID: 2, Platform: poly, PlatformMarketOutcomeID: "pm", OutcomeType: "moneyline", MapKey: &fixture, NoTokenID: "pn"},
+					},
+					Ops: watchgroup.Ops{
+						StrategyParams: func() (float64, float64) { return .94, 80 },
+						MapKeyOrderBlockSource: func(string) string {
+							if pinned {
+								return "database_order_protection"
+							}
+							return ""
+						},
+						TryAcquireMapKeyFire: func(string) bool {
+							pinned = true
+							return true
+						},
+						ReleaseMapKeyFire:     func(string) { pinned = false },
+						NoteOpenOrdersWritten: func(string) { writes++ },
+						OppRepo:               func() repository.ArbBinaryOpportunityRepo { return opps },
+						OrderRepo:             func() repository.ArbBinaryOrderRepo { return orders },
+						SendOnOutcome: func(index int, _ bool, _, _ float64, _ uint8) (watchgroup.SendResult, error) {
+							if index != 0 {
+								t.Error("POLY order sent after unsuccessful FB order")
+							}
+							attempts++
+							return tt.result, tt.err
+						},
+					},
+				}
+				r := Entry(w)
+				for i := 0; i < 2; i++ {
+					r.OnBookUpdate(2, poly, now)
+					synctest.Wait()
+				}
+				wantAttempts, wantWrites := 1, 1
+				if tt.released {
+					wantAttempts, wantWrites = 2, 0
+				}
+				if attempts != wantAttempts || writes != wantWrites || len(orders.rows) != 2*wantAttempts || pinned == tt.released {
+					t.Fatalf("attempts = %d, write callbacks = %d, order rows = %d, pinned = %t", attempts, writes, len(orders.rows), pinned)
+				}
+				if len(opps.rows) != 2 || opps.rows[0].ExtData == nil || opps.rows[1].ExtData == nil {
+					t.Fatalf("expected two audited opportunities, got %d", len(opps.rows))
+				}
+				first := decodeSizeCheckFields(*opps.rows[0].ExtData)
+				serial, ok := first["serial_execution"].(map[string]any)
+				if !ok || serial["poly_sent"] != false || serial["match_released_after_fb_rejection"] != tt.released {
+					t.Fatalf("unexpected serial audit: %v", first)
+				}
+				if first["skip_order_detail"] != tt.detail || first["skip_order_reason_desc"] != blockDetailDescriptions[tt.detail] {
+					t.Fatalf("unexpected block detail: %v", first)
+				}
+				if !tt.released {
+					second := decodeSizeCheckFields(*opps.rows[1].ExtData)
+					if second["skip_order_reason"] != "non_terminal_orders" || second["skip_order_detail"] != "database_order_protection" ||
+						second["order_block_source"] != "database_order_protection" {
+						t.Fatalf("unexpected blocked audit: %v", second)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSerialPolyBlockAuditDistinguishesMissingAskAndCostLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		ask     float64
+		askErr  error
+		detail  string
+		hasCost bool
+	}{
+		{name: "unavailable", askErr: errors.New("stale poly book"), detail: "poly_latest_ask_unavailable"},
+		{name: "at limit", ask: .61, detail: "poly_combined_cost_at_or_above_limit", hasCost: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			evidence := map[string]any{}
+			check := &polyAskCheckError{fbPrice: .4, ask: tt.ask, limit: 1.01, cause: tt.askErr}
+			reason, detail := serialBlockAudit(watchgroup.SendResult{Fill: 10}, nil, check, false, evidence)
+			_, hasCost := evidence["combined_cost"]
+			if reason != "fb_poly_serial_price_limit" || detail != tt.detail || hasCost != tt.hasCost || evidence["poly_best_ask"] != tt.ask {
+				t.Fatalf("reason = %q, detail = %q, evidence = %v", reason, detail, evidence)
+			}
 		})
 	}
 }

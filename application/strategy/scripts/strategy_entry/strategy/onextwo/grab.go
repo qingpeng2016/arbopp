@@ -82,7 +82,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ctx := r.w.Context()
 	mapKey := r.w.MapKey
 	deps := r.persistDeps()
-	openBlocked := yesno.HasBlockingOpenOrders(&r.w.Ops, mapKey)
+	orderBlockSource := yesno.OrderBlockSource(&r.w.Ops, mapKey)
 	simOn := yesno.SimOrdersEnabled(&r.w.Ops)
 
 	var tradePick TriplePick
@@ -115,7 +115,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked && ctx.Err() == nil {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
 			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
@@ -159,7 +159,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				ordered = true
 			}
 		} else {
-			lockBlocked = true
+			if !tradeMock {
+				orderBlockSource = yesno.OrderBlockSource(&r.w.Ops, mapKey)
+			}
+			lockBlocked = orderBlockSource == ""
 		}
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
@@ -207,7 +210,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "mock_repeat"
 		case !predOK:
 			reason = "predict_fee_shares_gt_book"
-		case openBlocked:
+		case orderBlockSource != "":
 			reason = "non_terminal_orders"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
@@ -216,9 +219,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		default:
 			reason = "not_selected_for_order"
 		}
+		detail := yesno.OrderBlockDetail(reason, p.SizeCheck.FailReason, orderBlockSource)
 		key := watchgroup.HitKey{
 			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
 			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty, SkipReason: reason,
+		}
+		if detail != "" {
+			key.SkipReason += "/" + detail
 		}
 		if !r.recent[key].IsZero() {
 			continue
@@ -227,10 +234,14 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, SkipOrderReason: reason}
 		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
-			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
+			"order_count": placedN, "max_order_count": maxN,
 			"selected_for_order": selected, "order_qty": p.Qty,
 			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
 			"trigger_at_ms": start.UnixMilli(),
+		}
+		yesno.SetOrderBlockAudit(audit, reason, detail)
+		if reason == "non_terminal_orders" {
+			audit["order_block_source"] = orderBlockSource
 		}
 		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, audit)
 		SaveGrabHitAsync(deps, mapKey, hit)

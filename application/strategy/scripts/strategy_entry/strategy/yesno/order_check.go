@@ -128,6 +128,11 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	polyQty := 0.0
 	rule := "use_platform_min_qty"
 	if !bandOK && bandReason == "platform_depth_below_min_qty" {
+		if len(in.Platforms) == 2 && isFBPolyPair(in.Platforms[0], in.Platforms[1]) {
+			extra["depth_shortfall_qty"] = qtyLow - minQtyAtAsk
+			extra["depth_shortfall_pct"] = (qtyLow - minQtyAtAsk) / qtyLow
+			extra["max_share_mismatch_pct"] = in.FBPolyEntryMaxShareMismatchPct
+		}
 		polyQty = fbPolyShortDepthQty(in, qtyLow, minQtyAtAsk)
 		if polyQty > 0 {
 			bandOK = true
@@ -136,7 +141,6 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			extra["fb_order_qty"] = qty
 			extra["poly_order_qty"] = polyQty
 			extra["share_mismatch_pct"] = (qty - polyQty) / qty
-			extra["max_share_mismatch_pct"] = in.FBPolyEntryMaxShareMismatchPct
 		}
 	}
 	if !bandOK {
@@ -212,10 +216,37 @@ func ExtDataJSON(parts ...map[string]any) string {
 		}
 	}
 	b, err := json.Marshal(out)
+	if _, invalidNumber := err.(*json.UnsupportedValueError); invalidNumber {
+		// An unlimited upper bound or an invalid quote must not erase the audit.
+		normalizeAuditNumbers(out)
+		b, err = json.Marshal(out)
+	}
 	if err != nil {
 		return `{"error":"ext_data_marshal_failed"}`
 	}
 	return string(b)
+}
+
+func normalizeAuditNumbers(fields map[string]any) {
+	for key, value := range fields {
+		switch v := value.(type) {
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				fields[key] = nil
+			}
+		case map[string]any:
+			nested := cloneMap(v)
+			normalizeAuditNumbers(nested)
+			fields[key] = nested
+		case []map[string]any:
+			rows := make([]map[string]any, len(v))
+			for i, row := range v {
+				rows[i] = cloneMap(row)
+				normalizeAuditNumbers(rows[i])
+			}
+			fields[key] = rows
+		}
+	}
 }
 
 func cloneMap(in map[string]any) map[string]any {

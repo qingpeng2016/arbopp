@@ -227,13 +227,10 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			return w.entry.Params().Fee(platform, category, sub)
 		},
 		MapKeyHasOpenOrders: func(mapKey string) bool {
-			if w.entry == nil {
-				return false
-			}
-			if w.entry.MapKeyInFireCooldown(mapKey) {
-				return true
-			}
-			return w.entry.MapKeyHasOpenOrders(mapKey)
+			return w.entry.MapKeyOrderBlockSource(mapKey) != ""
+		},
+		MapKeyOrderBlockSource: func(mapKey string) string {
+			return w.entry.MapKeyOrderBlockSource(mapKey)
 		},
 		TryAcquireMapKeyFire: func(mapKey string) bool {
 			if w.entry == nil {

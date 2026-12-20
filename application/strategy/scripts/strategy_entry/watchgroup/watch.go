@@ -47,9 +47,11 @@ type Ops struct {
 	TradeFee             func(platform, category, sub string) float64
 	// MapKeyHasOpenOrders 未终态订单阻塞（内存，reconcile 刷库）。
 	MapKeyHasOpenOrders func(mapKey string) bool
+	// MapKeyOrderBlockSource 返回内存中的同场订单保护来源，空字符串表示放行。
+	MapKeyOrderBlockSource func(mapKey string) string
 	// TryAcquireMapKeyFire Fire 前占 map_key；false=仍有未终态或已被其它协程占用。
 	TryAcquireMapKeyFire func(mapKey string) bool
-	// ReleaseMapKeyFire 占 map_key 后未发单时释放。
+	// ReleaseMapKeyFire 释放无订单风险的本次 map_key 占位。
 	ReleaseMapKeyFire func(mapKey string)
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)

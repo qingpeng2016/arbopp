@@ -59,3 +59,17 @@
 - 19 组串行失败的 `orders.time_list` 为空。现有机会时间只能计算触发到串行拦截的总间隔，失败单的本地处理、网络请求和平台确认耗时仍待分段核实。
 
 本报告记录现有行为和已核对的样本。此次未修改策略、数据库配置或线上部署。
+
+## 查询新版拦截原因
+
+新版机会继续按 `skip_order_reason` 汇总，具体触发条件和中文说明分别保存在 `ext_data.skip_order_detail` 和 `ext_data.skip_order_reason_desc`。拦截明细表保留相同的 JSON。历史行仍可使用原有中文说明。
+
+```sql
+SELECT opportunity_id, map_key, skip_order_reason,
+       ext_data->>'$.skip_order_detail' AS detail,
+       COALESCE(ext_data->>'$.skip_order_reason_desc', skip_order_reason_desc) AS reason,
+       ext_data->>'$.order_block_source' AS order_block_source
+FROM arb_binary_opportunity_blocked
+ORDER BY blocked_at_ms DESC
+LIMIT 100;
+```

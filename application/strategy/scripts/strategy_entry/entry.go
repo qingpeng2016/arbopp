@@ -282,51 +282,27 @@ func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 		}
 	}
 	now := time.Now()
-	var toUnpin []string
 	e.mapKeyPinsMu.Lock()
+	defer e.mapKeyPinsMu.Unlock()
 	for k, since := range e.mapKeyPins {
-		trimmed := strings.TrimSpace(k)
-		if trimmed == "" {
-			delete(e.mapKeyPins, k)
+		if since.IsZero() || now.Sub(since) < openOrderPersistGrace || e.orderRepo == nil {
 			continue
 		}
-		if since.IsZero() || now.Sub(since) < openOrderPersistGrace {
-			out[trimmed] = struct{}{}
-			continue
-		}
-		if e.orderRepo == nil {
-			out[trimmed] = struct{}{}
-			continue
-		}
-		nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, trimmed)
+		nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, k)
 		if err != nil {
-			out[trimmed] = struct{}{}
 			continue
 		}
 		if nt {
-			out[trimmed] = struct{}{}
-		} else {
-			toUnpin = append(toUnpin, k)
-		}
-	}
-	for _, k := range toUnpin {
-		if k != "" {
-			delete(e.mapKeyPins, k)
-		}
-	}
-	e.mapKeyPinsMu.Unlock()
-	e.fireCooldownMu.Lock()
-	for k, until := range e.fireCooldown {
-		k = strings.TrimSpace(k)
-		if k != "" && now.Before(until) {
 			out[k] = struct{}{}
+		} else {
+			delete(e.mapKeyPins, k)
+			delete(out, k)
 		}
 	}
-	e.fireCooldownMu.Unlock()
 	e.openOrderKeysBox.Store(out)
 }
 
-// MapKeyHasOpenOrders 内存判断：该 map_key 是否仍有未终态单（阻塞新开仓）。
+// MapKeyHasOpenOrders 判断该场是否有在途订单或数据库订单保护。
 func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	mapKey = strings.TrimSpace(mapKey)
 	if e == nil || mapKey == "" {
@@ -335,9 +311,33 @@ func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	e.mapKeyPinsMu.Lock()
 	_, pinned := e.mapKeyPins[mapKey]
 	e.mapKeyPinsMu.Unlock()
-	if pinned {
-		return true
+	return pinned || e.hasCachedOpenOrderKey(mapKey)
+}
+
+// MapKeyOrderBlockSource 返回同场开仓保护的来源，热路径只读内存。
+func (e *Entry) MapKeyOrderBlockSource(mapKey string) string {
+	mapKey = strings.TrimSpace(mapKey)
+	if e == nil || mapKey == "" {
+		return ""
 	}
+	e.mapKeyPinsMu.Lock()
+	defer e.mapKeyPinsMu.Unlock()
+	if e.hasCachedOpenOrderKey(mapKey) {
+		return "database_order_protection"
+	}
+	if since, pinned := e.mapKeyPins[mapKey]; pinned && since.IsZero() {
+		return "in_flight_order"
+	}
+	if e.MapKeyInFireCooldown(mapKey) {
+		return "fire_cooldown"
+	}
+	if _, pinned := e.mapKeyPins[mapKey]; pinned {
+		return "awaiting_order_sync"
+	}
+	return ""
+}
+
+func (e *Entry) hasCachedOpenOrderKey(mapKey string) bool {
 	v := e.openOrderKeysBox.Load()
 	if v == nil {
 		return false
@@ -352,47 +352,34 @@ func (e *Entry) TryAcquireMapKeyFire(mapKey string) bool {
 	if e == nil || mapKey == "" {
 		return false
 	}
-	if e.MapKeyInFireCooldown(mapKey) || e.MapKeyHasOpenOrders(mapKey) {
-		return false
-	}
 	e.mapKeyPinsMu.Lock()
 	defer e.mapKeyPinsMu.Unlock()
+	if _, pinned := e.mapKeyPins[mapKey]; pinned || e.hasCachedOpenOrderKey(mapKey) || e.MapKeyInFireCooldown(mapKey) {
+		return false
+	}
 	if e.mapKeyPins == nil {
 		e.mapKeyPins = make(map[string]time.Time)
 	}
-	if _, ok := e.mapKeyPins[mapKey]; ok {
-		return false
-	}
 	// 发单中不能因 5s 落库宽限期已过而解锁；写入回调才开始计时。
 	e.mapKeyPins[mapKey] = time.Time{}
-	e.mergeOpenOrderKey(mapKey)
 	go e.scheduleMapKeyOpenRefresh(mapKey)
 	return true
 }
 
-// ReleaseMapKeyFire 占坑后未真正发单时释放（如已达 max_order_count）。
+// ReleaseMapKeyFire 释放当前发单占位。数据库订单保护独立保留。
 func (e *Entry) ReleaseMapKeyFire(mapKey string) {
 	mapKey = strings.TrimSpace(mapKey)
 	if e == nil || mapKey == "" {
 		return
 	}
 	e.mapKeyPinsMu.Lock()
-	delete(e.mapKeyPins, mapKey)
-	e.mapKeyPinsMu.Unlock()
-	e.removeOpenOrderKey(mapKey)
-}
-
-func (e *Entry) mergeOpenOrderKey(mapKey string) {
-	cur := map[string]struct{}{}
-	if v := e.openOrderKeysBox.Load(); v != nil {
-		for k := range v.(map[string]struct{}) {
-			cur[k] = struct{}{}
-		}
+	if since, ok := e.mapKeyPins[mapKey]; ok && since.IsZero() {
+		delete(e.mapKeyPins, mapKey)
 	}
-	cur[mapKey] = struct{}{}
-	e.openOrderKeysBox.Store(cur)
+	e.mapKeyPinsMu.Unlock()
 }
 
+// removeOpenOrderKey 在持有 mapKeyPinsMu 时更新数据库订单快照。
 func (e *Entry) removeOpenOrderKey(mapKey string) {
 	cur := map[string]struct{}{}
 	if v := e.openOrderKeysBox.Load(); v != nil {
@@ -417,7 +404,6 @@ func (e *Entry) MarkMapKeyOpenOrders(mapKey string) {
 	}
 	e.mapKeyPins[mapKey] = time.Now()
 	e.mapKeyPinsMu.Unlock()
-	e.mergeOpenOrderKey(mapKey)
 }
 
 // scheduleMapKeyOpenRefresh 落库/对端写单后提前刷新内存终态（不等 20s reconcile）。
@@ -464,8 +450,8 @@ func (e *Entry) refreshMapKeyOpenState(ctx context.Context, mapKey string) {
 		return
 	}
 	delete(e.mapKeyPins, mapKey)
-	e.mapKeyPinsMu.Unlock()
 	e.removeOpenOrderKey(mapKey)
+	e.mapKeyPinsMu.Unlock()
 }
 
 // Run 启动监控循环。已经在跑时直接返回。

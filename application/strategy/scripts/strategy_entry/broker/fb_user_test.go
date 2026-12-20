@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -74,7 +75,7 @@ func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"2.50"}`
 	oc := &persistententity.MarketOutcome{Config: &cfg}
 	_, err := SendFBUser(t.Context(), srv.URL, "secret-token", oc, true, 10, 0.4, FBSendOpts{})
-	if err == nil || !strings.Contains(err.Error(), "余额不足") {
+	if !errors.Is(err, ErrFBRejected) || !strings.Contains(err.Error(), "余额不足") {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "secret-token") {
@@ -159,7 +160,7 @@ func TestSendFBUserRejectInSettledList(t *testing.T) {
 	defer srv.Close()
 	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"1.31"}`
 	res, err := SendFBUser(t.Context(), srv.URL, "token", &persistententity.MarketOutcome{Config: &cfg}, true, 6.55, 1/1.31, FBSendOpts{})
-	if err == nil || !strings.Contains(err.Error(), "危险事件") || res.Pending || res.Fill != 0 || bets.Load() != 1 {
+	if !errors.Is(err, ErrFBRejected) || !strings.Contains(err.Error(), "危险事件") || res.Pending || res.Fill != 0 || bets.Load() != 1 {
 		t.Fatalf("res=%+v err=%v bets=%d", res, err, bets.Load())
 	}
 }

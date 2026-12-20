@@ -166,6 +166,7 @@ func (s *Scheduler) Handle() {
 		handleFunc := s.getHandleFunc(config.module, config.taskName)
 		if handleFunc == nil {
 			notification.SendErrorLog(ctx, "scheduler-UnknownTask",
+				zap.String("machine", machineName),
 				zap.String("module", config.module),
 				zap.String("taskName", config.taskName))
 			continue

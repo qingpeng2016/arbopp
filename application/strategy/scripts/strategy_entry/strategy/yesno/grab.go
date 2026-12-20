@@ -8,6 +8,7 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
 )
@@ -42,11 +43,10 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 			rb, errB = fb, fbErr
 		}
 		if !legSucceeded(fb, fbErr, qty) {
-			polyErr := errors.New("fb order did not fully succeed; polymarket order was not sent")
 			if fbFirst {
-				errB = polyErr
+				errB = errFBNotFilled
 			} else {
-				errA = polyErr
+				errA = errFBNotFilled
 			}
 			return
 		}
@@ -64,10 +64,7 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 				fbPrice = SidePx(fbSide.Side, fbBuyYes)
 			}
 			if askErr != nil || ask <= 0 || fbPrice+ask >= maxCombinedCost {
-				polyErr := errPolyAskLimit
-				if askErr != nil {
-					polyErr = errors.Join(errPolyAskLimit, askErr)
-				}
+				polyErr := &polyAskCheckError{fbPrice: fbPrice, ask: ask, limit: maxCombinedCost, cause: askErr}
 				if fbFirst {
 					errB = polyErr
 				} else {
@@ -113,7 +110,30 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 	return ra, rb, errA, errB
 }
 
-var errPolyAskLimit = errors.New("polymarket ask plus fb price exceeds serial threshold; polymarket order was not sent")
+var (
+	errFBNotFilled  = errors.New("fb order did not fully succeed; polymarket order was not sent")
+	errPolyAskLimit = errors.New("polymarket ask plus fb price exceeds serial threshold; polymarket order was not sent")
+)
+
+type polyAskCheckError struct {
+	fbPrice float64
+	ask     float64
+	limit   float64
+	cause   error
+}
+
+func (e *polyAskCheckError) Error() string {
+	if e.cause != nil {
+		return "polymarket latest ask unavailable: " + e.cause.Error()
+	}
+	if e.ask <= 0 {
+		return "polymarket latest ask invalid"
+	}
+	return errPolyAskLimit.Error()
+}
+
+func (e *polyAskCheckError) Is(target error) bool { return target == errPolyAskLimit }
+func (e *polyAskCheckError) Unwrap() error        { return e.cause }
 
 // IsPolyAskLimitError reports whether the serial FB→POLY flow rejected POLY
 // because its latest ask could not satisfy the combined-cost threshold.
@@ -269,7 +289,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	ctx := r.grabContext()
 	mapKey := r.w.MapKey
 	persist := r.grabPersist()
-	openBlocked := r.blockingOpenOrders(mapKey)
+	orderBlockSource := OrderBlockSource(&r.w.Ops, mapKey)
 	simOn := SimOrdersEnabled(&r.w.Ops)
 
 	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、Predict 费后份额盖得住内存簿）
@@ -304,12 +324,14 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	orderCapHit := false
 	lockBlocked := false
 	serialBlockReason := ""
+	serialBlockCode := ""
 	serialBlockDetail := map[string]any{}
+	releaseRejectedFB := false
 	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && !openBlocked && ctx.Err() == nil {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
 			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 				ReleaseMapKeyFire(&r.w.Ops, mapKey)
@@ -339,34 +361,43 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				}
 				fireEnd = time.Now()
 				r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
-				if tradeMock {
-					r.recent[fbMockPairKey(tradePick)] = tradePick.At
-					r.w.ReleaseMockFire()
-				} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
-					(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
-					// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
-					r.w.Ops.NoteOpenOrdersWritten(mapKey)
-				}
 				ordered = true
 				if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
 					fbRes, fbErr := yesRes, yesErr
 					if strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB) {
 						fbRes, fbErr = noRes, noErr
 					}
-					polyAskBlocked := errors.Is(yesErr, errPolyAskLimit) || errors.Is(noErr, errPolyAskLimit)
+					polyErr := polySerialErr(yesErr, noErr, tradePick.Yes.Platform, tradePick.No.Platform)
+					polyAskBlocked := errors.Is(polyErr, errPolyAskLimit)
 					if !legSucceeded(fbRes, fbErr, tradePick.Qty) || polyAskBlocked {
 						ordered = false
-						serialBlockReason = "fb_order_failed_poly_not_sent"
-						if polyAskBlocked {
-							serialBlockReason = "fb_poly_serial_price_limit"
-						}
 						blockedAt = time.Now()
-						serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_error": errorText(polySerialErr(yesErr, noErr, tradePick.No.Platform, tradePick.Yes.Platform)), "poly_sent": false}
+						releaseRejectedFB = !tradeMock && errors.Is(fbErr, broker.ErrFBRejected) &&
+							!fbRes.Pending && !fbRes.RoutedPeer && fbRes.Fill == 0 && errors.Is(polyErr, errFBNotFilled)
+						serialBlockDetail = map[string]any{
+							"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID,
+							"fb_error": errorText(fbErr), "poly_error": errorText(polyErr), "poly_sent": false,
+							"match_released_after_fb_rejection": releaseRejectedFB,
+						}
+						serialBlockReason, serialBlockCode = serialBlockAudit(fbRes, fbErr, polyErr, releaseRejectedFB, serialBlockDetail)
 					}
+				}
+				if tradeMock {
+					r.recent[fbMockPairKey(tradePick)] = tradePick.At
+					r.w.ReleaseMockFire()
+				} else if releaseRejectedFB {
+					ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
+					(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
+					// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
+					r.w.Ops.NoteOpenOrdersWritten(mapKey)
 				}
 			}
 		} else {
-			lockBlocked = true
+			if !tradeMock {
+				orderBlockSource = OrderBlockSource(&r.w.Ops, mapKey)
+			}
+			lockBlocked = orderBlockSource == ""
 		}
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
@@ -427,7 +458,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "mock_repeat"
 		case !yesFit || !noFit:
 			reason = "predict_fee_shares_gt_book"
-		case openBlocked:
+		case orderBlockSource != "":
 			reason = "non_terminal_orders"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
@@ -438,11 +469,19 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		default:
 			reason = "not_selected_for_order"
 		}
+		detail := OrderBlockDetail(reason, fp.SizeCheck.FailReason, orderBlockSource)
+		actualSerialBlock := selected && serialBlockReason != "" && reason == serialBlockReason
+		if actualSerialBlock {
+			detail = serialBlockCode
+		}
 		key := watchgroup.HitKey{
 			Kind: strategyTypeYesNo, Indices: [3]int{fp.Yes.Index, fp.No.Index},
 			Prices: [3]float64{SidePx(fp.Yes.Side, fp.YesBuyYes), SidePx(fp.No.Side, fp.NoBuyYes)},
 			Depths: [3]float64{fp.TopSizes[0], fp.TopSizes[1]},
 			Cost:   fp.Per, Quantity: fp.Qty, SkipReason: reason,
+		}
+		if detail != "" {
+			key.SkipReason += "/" + detail
 		}
 		// Blocked alerts describe a state for this pair and reason. Do not emit
 		// another alert for every small price/depth change inside the repeat
@@ -453,7 +492,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			key.Cost = 0
 			key.Quantity = 0
 		}
-		actualSerialBlock := selected && serialBlockReason != "" && reason == serialBlockReason
 		if !r.recent[key].IsZero() && !actualSerialBlock {
 			continue
 		}
@@ -462,10 +500,14 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		hit.SkipOrderReason = reason
 		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
-			"skip_order_reason": reason, "order_count": placedN, "max_order_count": maxN,
+			"order_count": placedN, "max_order_count": maxN,
 			"selected_for_order": selected, "order_qty": fp.Qty,
 			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
 			"trigger_at_ms": start.UnixMilli(),
+		}
+		SetOrderBlockAudit(audit, reason, detail)
+		if reason == "non_terminal_orders" {
+			audit["order_block_source"] = orderBlockSource
 		}
 		if actualSerialBlock {
 			audit["serial_execution"] = serialBlockDetail
@@ -477,9 +519,13 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			hit.YesSend, hit.NoSend = yesRes, noRes
 			hit.ArbOppNo = arbID
 			hit.DryRun = false
-			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, audit)
+			hit.TimeListJSON = fireTimeListJSON
 			serialPersist := persist
 			serialPersist.SkipUnsentOrders = false
+			if releaseRejectedFB {
+				// The rejected audit rows can land after a new attempt has acquired the match.
+				serialPersist.OnOrdersWritten = nil
+			}
 			SaveGrabHitAsync(serialPersist, mapKey, hit)
 			go NotifyGrab(ctx, mapKey, hit)
 		} else {
@@ -545,4 +591,33 @@ func polySerialErr(yesErr, noErr error, yesPlatform, noPlatform string) error {
 		return noErr
 	}
 	return nil
+}
+
+func serialBlockAudit(fb watchgroup.SendResult, fbErr, polyErr error, released bool, evidence map[string]any) (reason, detail string) {
+	if check, ok := errors.AsType[*polyAskCheckError](polyErr); ok {
+		evidence["fb_price"] = check.fbPrice
+		evidence["poly_best_ask"] = check.ask
+		evidence["max_combined_cost"] = check.limit
+		if check.cause != nil || check.ask <= 0 {
+			return "fb_poly_serial_price_limit", "poly_latest_ask_unavailable"
+		}
+		evidence["combined_cost"] = check.fbPrice + check.ask
+		return "fb_poly_serial_price_limit", "poly_combined_cost_at_or_above_limit"
+	}
+
+	reason = "fb_order_failed_poly_not_sent"
+	switch {
+	case released:
+		return reason, "fb_rejected_zero_fill_released"
+	case fb.Pending || fb.RoutedPeer:
+		return reason, "fb_order_pending_confirmation"
+	case fb.Fill > 0:
+		return reason, "fb_order_filled_below_target"
+	case errors.Is(fbErr, broker.ErrFBRejected):
+		return reason, "fb_order_rejected_zero_fill"
+	case fbErr != nil:
+		return reason, "fb_order_error"
+	default:
+		return reason, "fb_order_zero_fill"
+	}
 }
