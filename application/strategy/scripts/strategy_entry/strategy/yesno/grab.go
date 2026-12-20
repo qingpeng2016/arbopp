@@ -426,6 +426,15 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			Depths: [3]float64{fp.TopSizes[0], fp.TopSizes[1]},
 			Cost:   fp.Per, Quantity: fp.Qty, SkipReason: reason,
 		}
+		// Blocked alerts describe a state for this pair and reason. Do not emit
+		// another alert for every small price/depth change inside the repeat
+		// window. A reason transition still produces a new alert.
+		if ShouldAlertBlockedReason(reason) && reason != "fb_order_failed_poly_not_sent" && reason != "fb_poly_serial_price_limit" {
+			key.Prices = [3]float64{}
+			key.Depths = [3]float64{}
+			key.Cost = 0
+			key.Quantity = 0
+		}
 		actualSerialBlock := selected && serialBlockReason != "" && reason == serialBlockReason
 		if !r.recent[key].IsZero() && !actualSerialBlock {
 			continue

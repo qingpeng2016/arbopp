@@ -52,6 +52,7 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	if hit.YesErr != nil {
 		errA = hit.YesErr.Error()
 	}
+	check := decodeSizeCheckFields(hit.ExtData)
 	if hit.NoErr != nil {
 		errB = hit.NoErr.Error()
 	}
@@ -87,12 +88,14 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "err_b", Value: errB},
 	}
 	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" || hit.SkipOrderReason == "fb_poly_serial_price_limit" {
+		fields = appendSizeCheckFields(fields, check)
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 串行下单未完成 POLY：本场已拦截", fields)
 		return
 	}
 	if ShouldAlertBlockedReason(hit.SkipOrderReason) {
+		fields = appendSizeCheckFields(fields, check)
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
 		SendBlockedOpportunityAlert(ctx, fields)
@@ -102,6 +105,70 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
 	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
+}
+
+// decodeSizeCheckFields extracts the compact diagnostics that are useful in an
+// alert. The full snapshot remains in arb_binary_opportunity.ext_data.
+func decodeSizeCheckFields(extData string) map[string]any {
+	var data map[string]any
+	if strings.TrimSpace(extData) == "" || json.Unmarshal([]byte(extData), &data) != nil {
+		return nil
+	}
+	return data
+}
+
+func appendSizeCheckFields(fields []notification.FieldPair, data map[string]any) []notification.FieldPair {
+	if len(data) == 0 {
+		return fields
+	}
+	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "platform_min_qty", "qty_rule"} {
+		if value, ok := data[key]; ok {
+			fields = append(fields, notification.FieldPair{Key: "size_" + key, Value: formatAlertValue(value)})
+		}
+	}
+	if legs, ok := data["legs"].([]any); ok {
+		parts := make([]string, 0, len(legs))
+		for _, raw := range legs {
+			leg, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			platform := formatAlertValue(leg["platform"])
+			ask := formatAlertValue(leg["best_ask"])
+			if priceOnly, ok := leg["price_only"].(bool); ok && priceOnly {
+				parts = append(parts, platform+" ask="+ask+" price_only=true")
+				continue
+			}
+			parts = append(parts, platform+" ask="+ask+" size="+formatAlertValue(leg["ask_size"]))
+		}
+		if len(parts) > 0 {
+			fields = append(fields, notification.FieldPair{Key: "size_legs", Value: strings.Join(parts, "; ")})
+		}
+	}
+	return fields
+}
+
+func formatAlertValue(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return strings.TrimSpace(string(mustJSON(v)))
+	}
+}
+
+func mustJSON(value any) []byte {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // ShouldAlertBlockedReason 判断是否属于实际下单前拦截。候选未被选中不属于异常。
