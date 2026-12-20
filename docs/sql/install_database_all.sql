@@ -534,6 +534,20 @@ CREATE TABLE IF NOT EXISTS `backtest_orders` (
   KEY `idx_backtest_orders_strategy` (`strategy_type`, `sent_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `backtest_manual_event` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `event_type` varchar(64) NOT NULL,
+  `payload` json NOT NULL,
+  `status` varchar(24) NOT NULL DEFAULT 'PENDING',
+  `result` json DEFAULT NULL,
+  `error_text` varchar(1024) NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_backtest_manual_event_status` (`status`, `id`),
+  KEY `idx_backtest_manual_event_type` (`event_type`, `created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='手动事件触发式回测';
+
 CREATE TABLE IF NOT EXISTS `data_platform` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `code` varchar(64) NOT NULL DEFAULT '',
@@ -701,6 +715,7 @@ INSERT INTO `bot_schedule_config` (`module`, `task_name`, `interval_seconds`, `e
   ('less_one', 'history_data_sync', 3600, 35, 1, 'data_task pending → PMData L2', 0, 1, 0),
   ('less_one', 'synthetic_history_sync', 3600, 36, 1, 'data_task synthetic_l2 伪造秒级簿', 0, 1, 0),
   ('less_one', 'backtest_replay', 3600, 37, 1, 'backtest_task pending 重放历史簿', 0, 1, 0),
+  ('less_one', 'manual_event_replay', 5, 38, 1, '消费 backtest_manual_event，验证策略分支', 1, 1, 0),
   ('less_one', 'strategy_entry', 20, 40, 1, '已核对场次 WebSocket：二元 + 1X2', 1, 1, 0),
   ('less_one', 'order_fill_sync', 30, 45, 1, '回查 Poly/Predict/SX 成交，补全 orders.trade_qty/trade_price/trade_amount/status/fee', 1, 1, 0),
   ('less_one', 'ws_book_flush', 5, 31, 1, 'Redis 队列批量写 market_order_book_ws', 1, 1, 0),

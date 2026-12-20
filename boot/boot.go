@@ -10,6 +10,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/legrepair"
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/manualevent"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook"
@@ -62,6 +63,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(wsbookflush.NewFlush)
 	_ = c.Provide(orderfillsync.NewSync)
 	_ = c.Provide(legrepair.NewSync)
+	_ = c.Provide(manualevent.NewRunner)
 	_ = c.Provide(strategy.NewScheduler)
 	_ = c.Provide(strategy.NewEntry)
 
@@ -91,6 +93,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(mysql.NewHistoryMarketEventImpl)
 	_ = c.Provide(mysql.NewDataTaskImpl)
 	_ = c.Provide(mysql.NewBacktestTaskImpl)
+	_ = c.Provide(mysql.NewBacktestManualEventImpl)
 	_ = c.Provide(mysql.NewBacktestArbBinaryOpportunityImpl)
 	_ = c.Provide(mysql.NewArbBinaryOpportunityImpl)
 	_ = c.Provide(mysql.NewArbBinaryOrderImpl)

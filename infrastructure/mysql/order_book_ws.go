@@ -26,3 +26,8 @@ func (r *OrderBookWSImpl) BatchCreate(ctx context.Context, tx *gorm.DB, list []*
 	}
 	return tx.WithContext(ctx).Model(entity.OrderBookWS{}).CreateInBatches(list, 100).Error
 }
+func (r *OrderBookWSImpl) ListByMapKey(ctx context.Context, mapKey string) ([]entity.OrderBookWS, error) {
+	var rows []entity.OrderBookWS
+	err := r.db.WithContext(ctx).Where("map_key = ? AND snapshot_at_ms > 0", mapKey).Order("snapshot_at_ms asc, id asc").Find(&rows).Error
+	return rows, err
+}

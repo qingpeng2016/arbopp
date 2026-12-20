@@ -119,3 +119,75 @@ func rowsAtTs(rows []persistententity.HistoryDataOrderBook, tsMs int64) []*persi
 	}
 	return out
 }
+func convertWSRows(rows []persistententity.OrderBookWS, outcomes []persistententity.MarketOutcome) []persistententity.HistoryDataOrderBook {
+	out := make([]persistententity.HistoryDataOrderBook, 0, len(rows))
+	for _, row := range rows {
+		oc := matchWSOutcome(row, outcomes)
+		if oc == nil {
+			continue
+		}
+		bids, asks := row.OrderBookBids, row.OrderBookAsks
+		if strings.EqualFold(oc.Platform, appcommon.PlatformPolymarket) && strings.TrimSpace(row.TokenID) == strings.TrimSpace(oc.NoTokenID) {
+			if yesBids, yesAsks, ok := invertPolyBook(bids, asks); ok {
+				bids, asks = yesBids, yesAsks
+			}
+		}
+		ts := row.SnapshotAtMs
+		if ts <= 0 {
+			ts = row.CreatedAt.UnixMilli()
+		}
+		out = append(out, persistententity.HistoryDataOrderBook{
+			MapKey: derefString(oc.MapKey), MarketRowID: oc.MarketRowID, MarketOutcomeID: oc.ID,
+			VenuePlatform: oc.Platform, VendorExchange: oc.Platform, VendorSymbol: oc.PlatformMarketOutcomeID,
+			UTCDate: time.UnixMilli(ts).UTC().Format("2006-01-02"), DataType: "l2", Source: "market_order_book_ws",
+			RecordKind: persistententity.HistoryRecordKindSnapshot, SnapshotAtMs: ts,
+			OrderBookBids: bids, OrderBookAsks: asks, IngestStatus: persistententity.HistoryIngestOK,
+		})
+	}
+	return out
+}
+
+func matchWSOutcome(row persistententity.OrderBookWS, outcomes []persistententity.MarketOutcome) *persistententity.MarketOutcome {
+	for i := range outcomes {
+		o := &outcomes[i]
+		if o.MarketRowID != row.MarketRowID || !strings.EqualFold(o.Platform, row.Platform) {
+			continue
+		}
+		if strings.EqualFold(o.Platform, appcommon.PlatformPolymarket) {
+			if row.TokenID != "" && (row.TokenID == o.YesTokenID || row.TokenID == o.NoTokenID) {
+				return o
+			}
+			continue
+		}
+		if row.PlatformMarketOutcomeID == o.PlatformMarketOutcomeID || (o.SelectionID != nil && row.SelectionID != nil && *o.SelectionID == *row.SelectionID) {
+			return o
+		}
+	}
+	return nil
+}
+
+func invertPolyBook(bidsJSON, asksJSON string) (string, string, bool) {
+	bids, err1 := parseLevelPairs(bidsJSON)
+	asks, err2 := parseLevelPairs(asksJSON)
+	if err1 != nil || err2 != nil {
+		return "", "", false
+	}
+	yesBids, yesAsks := book.NoBookFromYesBook(bids, asks)
+	return marshalLevelPairs(yesBids), marshalLevelPairs(yesAsks), true
+}
+
+func marshalLevelPairs(levels []book.Level) string {
+	pairs := make([][2]float64, 0, len(levels))
+	for _, l := range levels {
+		pairs = append(pairs, [2]float64{l.Price, l.Size})
+	}
+	b, _ := json.Marshal(pairs)
+	return string(b)
+}
+
+func derefString(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}

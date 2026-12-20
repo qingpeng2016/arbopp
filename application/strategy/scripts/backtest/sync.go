@@ -17,10 +17,12 @@ import (
 
 const TaskName = "backtest_replay"
 
-// Replay 消费 backtest_task(pending)，按秒重放 data_history_order_book。
+// Replay 消费 backtest_task(pending)，优先按秒重放 data_history_order_book，
+// 没有历史表快照时回退到 market_order_book_ws。
 type Replay struct {
 	backtestTaskRepo persistentrepo.BacktestTaskRepo
 	historyRepo      persistentrepo.HistoryDataOrderBookRepo
+	orderBookWSRepo  persistentrepo.OrderBookWSRepo
 	marketRepo       persistentrepo.MarketRepo
 	platformRepo     persistentrepo.PlatformRepo
 	outcomeRepo      persistentrepo.MarketOutcomeRepo
@@ -33,6 +35,7 @@ type Replay struct {
 func NewReplay(
 	backtestTaskRepo persistentrepo.BacktestTaskRepo,
 	historyRepo persistentrepo.HistoryDataOrderBookRepo,
+	orderBookWSRepo persistentrepo.OrderBookWSRepo,
 	marketRepo persistentrepo.MarketRepo,
 	platformRepo persistentrepo.PlatformRepo,
 	outcomeRepo persistentrepo.MarketOutcomeRepo,
@@ -44,6 +47,7 @@ func NewReplay(
 	return &Replay{
 		backtestTaskRepo: backtestTaskRepo,
 		historyRepo:      historyRepo,
+		orderBookWSRepo:  orderBookWSRepo,
 		marketRepo:       marketRepo,
 		platformRepo:     platformRepo,
 		outcomeRepo:      outcomeRepo,
@@ -126,13 +130,23 @@ func (j *Replay) runTask(ctx context.Context, task *persistententity.BacktestTas
 	}
 
 	_, snaps, err := j.historyRepo.List(ctx, nil, map[string]interface{}{
-		"map_key = ?":      mapKey,
-		"record_kind = ?":  persistententity.HistoryRecordKindSnapshot,
+		"map_key = ?":        mapKey,
+		"record_kind = ?":    persistententity.HistoryRecordKindSnapshot,
 		"snapshot_at_ms > ?": 0,
 	}, "snapshot_at_ms asc, id asc", "")
 	if err != nil {
 		j.failTask(ctx, task, err)
 		return
+	}
+	source := "data_history_order_book"
+	if len(snaps) == 0 && j.orderBookWSRepo != nil {
+		wsRows, wsErr := j.orderBookWSRepo.ListByMapKey(ctx, mapKey)
+		if wsErr != nil {
+			j.failTask(ctx, task, wsErr)
+			return
+		}
+		snaps = convertWSRows(wsRows, outcomes)
+		source = "market_order_book_ws"
 	}
 	if len(snaps) == 0 {
 		j.failTask(ctx, task, fmt.Errorf("no history snapshots for map_key %q", mapKey))
@@ -195,7 +209,7 @@ func (j *Replay) runTask(ctx context.Context, task *persistententity.BacktestTas
 		prog.advance(ctx)
 	}
 
-	extra := fmt.Sprintf("%d snapshots", len(snaps))
+	extra := fmt.Sprintf("%d snapshots source=%s", len(snaps), source)
 	prog.flushDone(ctx, extra)
 	sum := fmt.Sprintf("progress=100%% replayed=%d/%d; %s", replayed, len(tsList), extra)
 	_ = j.backtestTaskRepo.Update(ctx, nil, map[string]interface{}{"id = ?": task.ID}, map[string]interface{}{

@@ -20,6 +20,7 @@ func main() {
 		fn   func(*gorm.DB) error
 	}{
 		{"backtest_orders", ensureBacktestOrders},
+		{"backtest_manual_event", ensureBacktestManualEvent},
 		{"backtest_task.progress", ensureBacktestTaskProgress},
 		{"backtest_opp_uk", ensureBacktestOppUniqueKey},
 		{"arb_opp_leg_info", ensureArbOppLegInfo},
@@ -50,6 +51,36 @@ func main() {
 		fmt.Printf("OK %s\n", s.name)
 	}
 	fmt.Println("done")
+}
+
+func ensureBacktestManualEvent(db *gorm.DB) error {
+	if !hasTable(db, "backtest_manual_event") {
+		if err := db.Exec(`
+CREATE TABLE IF NOT EXISTS backtest_manual_event (
+  id bigint unsigned NOT NULL AUTO_INCREMENT,
+  event_type varchar(64) NOT NULL,
+  payload json NOT NULL,
+  status varchar(24) NOT NULL DEFAULT 'PENDING',
+  result json DEFAULT NULL,
+  error_text varchar(1024) NOT NULL DEFAULT '',
+  created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_backtest_manual_event_status (status, id),
+  KEY idx_backtest_manual_event_type (event_type, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='手动事件触发式回测'`).Error; err != nil {
+			return err
+		}
+	}
+	return db.Exec(`
+INSERT INTO bot_schedule_config
+  (module, task_name, interval_seconds, exe_sort, concurrency, description, is_enabled, is_strategy_enabled, is_primary_machine_run)
+SELECT 'less_one', 'manual_event_replay', 5, 38, 1,
+       '消费 backtest_manual_event，验证策略分支', 1, 1, 0
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM bot_schedule_config WHERE module = 'less_one' AND task_name = 'manual_event_replay'
+)`).Error
 }
 
 func hasTable(db *gorm.DB, name string) bool {

@@ -12,6 +12,7 @@ import (
 	historysynthetic "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/legrepair"
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/manualevent"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook"
@@ -53,6 +54,7 @@ type Scheduler struct {
 	wsBookFlush          *wsbookflush.Flush
 	orderFillSync        *orderfillsync.Sync
 	legRepair            *legrepair.Sync
+	manualEventReplay    *manualevent.Runner
 	botScheduleRepo      persistentrepo.BotScheduleConfigRepo
 	ns                   *gocron.Scheduler
 	jobMap               map[string]*gocron.Job
@@ -75,6 +77,7 @@ func NewScheduler(
 	wsBookFlush *wsbookflush.Flush,
 	orderFillSync *orderfillsync.Sync,
 	legRepair *legrepair.Sync,
+	manualEventReplay *manualevent.Runner,
 	botScheduleRepo persistentrepo.BotScheduleConfigRepo,
 ) *Scheduler {
 	return &Scheduler{
@@ -91,6 +94,7 @@ func NewScheduler(
 		wsBookFlush:          wsBookFlush,
 		orderFillSync:        orderFillSync,
 		legRepair:            legRepair,
+		manualEventReplay:    manualEventReplay,
 		botScheduleRepo:      botScheduleRepo,
 		ns:                   gocron.NewScheduler(time.Local),
 		jobMap:               make(map[string]*gocron.Job),
@@ -360,6 +364,12 @@ func (s *Scheduler) getHandleFunc(module, taskName string) func() {
 		return func() {
 			if s.legRepair != nil {
 				s.legRepair.Run(context.Background())
+			}
+		}
+	case manualevent.TaskName:
+		return func() {
+			if s.manualEventReplay != nil {
+				s.manualEventReplay.Run(context.Background())
 			}
 		}
 	default:

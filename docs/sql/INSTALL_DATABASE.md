@@ -52,9 +52,12 @@ export MYSQL_PWD='...'
 - `migration_market_order_book_snapshot_ms_only.sql` — 去 `snapshot_second`、加 `snapshot_at_ms`
 - `migration_market_order_book_history.sql` — 指向上面的 DROP 唯一索引说明
 - `migration_bot_schedule_ws_book_flush.sql` — 若无 `ws_book_flush` 任务
+- `migration_backtest_manual_event.sql` — 手动事件触发式回测表与 `manual_event_replay` 调度任务
 
 ## 重新生成单文件
 
 ```bash
 ./docs/sql/generate_install_database_all.sh
 ```
+
+插入一条 `backtest_manual_event` 后，调度任务会在 5 秒内消费它，并把分支、模拟发单调用、错误和补腿挂单价写回 `result`。

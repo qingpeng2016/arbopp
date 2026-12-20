@@ -162,6 +162,11 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		},
 		LatestPolyAsk: func(tokenID string) (float64, error) {
 			if w.entry == nil || w.entry.poly == nil {
+				if w.Books != nil {
+					if px, _, ok := w.Books.Ask(appcommon.PlatformPolymarket, tokenID); ok && px > 0 && px < 1 {
+						return px, nil
+					}
+				}
 				return 0, errors.New("polymarket repo unavailable")
 			}
 			ob, err := w.entry.poly.GetOrderBook(context.Background(), httpentity.GetOrderBookRequest{TokenID: tokenID})

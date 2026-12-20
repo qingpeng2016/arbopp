@@ -94,6 +94,10 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxComb
 
 var errPolyAskLimit = errors.New("polymarket ask plus fb price exceeds serial threshold; polymarket order was not sent")
 
+// IsPolyAskLimitError reports whether the serial FB→POLY flow rejected POLY
+// because its latest ask could not satisfy the combined-cost threshold.
+func IsPolyAskLimitError(err error) bool { return errors.Is(err, errPolyAskLimit) }
+
 func isFBPolyPair(a, b string) bool {
 	return (strings.EqualFold(a, appcommon.PlatformFB) && strings.EqualFold(b, appcommon.PlatformPolymarket)) ||
 		(strings.EqualFold(a, appcommon.PlatformPolymarket) && strings.EqualFold(b, appcommon.PlatformFB))
