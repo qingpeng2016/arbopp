@@ -45,6 +45,9 @@ func (r *ArbBinaryOrderImpl) ClaimRepair(ctx context.Context, source string, fil
 				if !leg.TradeQty.IsZero() || (leg.Status != "PENDING" && leg.Status != "ERROR" && leg.Status != "NO_FILL") {
 					return nil
 				}
+				if leg.Status == "PENDING" && strings.TrimSpace(leg.PlatformOrderID) != "" {
+					return nil
+				}
 			default:
 				return nil
 			}

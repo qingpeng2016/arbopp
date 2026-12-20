@@ -83,7 +83,7 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 		if row.TradeQty.IsPositive() && terminal(row.Status) {
 			filled = row
 		}
-		if row.TradeQty.IsZero() && (row.Status == "NO_FILL" || row.Status == "ERROR" || row.Status == "PENDING") {
+		if row.TradeQty.IsZero() && repairEmptyCandidate(row) {
 			empty = row
 		}
 	}
@@ -122,6 +122,23 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 		return
 	}
 	_ = s.orders.UpdateFromHedgeAck(ctx, repair.ID, 0, 0, price, "PENDING", "", strings.TrimSpace(resp.OrderID), repair.ClientOrderID)
+}
+
+// repairEmptyCandidate excludes an in-flight exchange order from repair. A
+// pending row without a platform order id is still eligible because it can be
+// a local placeholder created before the exchange acknowledgement arrives.
+func repairEmptyCandidate(row *persistententity.ArbBinaryOrder) bool {
+	if row == nil || !row.TradeQty.IsZero() {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(row.Status)) {
+	case "NO_FILL", "ERROR":
+		return true
+	case "PENDING":
+		return strings.TrimSpace(row.PlatformOrderID) == ""
+	default:
+		return false
+	}
 }
 
 func (s *Sync) syncPending(ctx context.Context, cred broker.PolyCreds) {
