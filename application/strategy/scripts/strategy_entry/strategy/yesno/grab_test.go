@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,6 +138,52 @@ func TestFBSaleSkipReason(t *testing.T) {
 	}
 	if got := FBSaleSkipReason(ops, poly); got != "" {
 		t.Fatalf("non-fb=%s", got)
+	}
+}
+
+type serialFireSender struct {
+	calls []string
+	fill  float64
+	err   error
+}
+
+func (s *serialFireSender) Send(side Side, _ bool, _, _ float64) (watchgroup.SendResult, error) {
+	s.calls = append(s.calls, sideName(side))
+	return watchgroup.SendResult{Fill: s.fill}, s.err
+}
+
+func (s *serialFireSender) Flatten(Side, bool, float64, float64) {}
+
+func sideName(side Side) string {
+	if side.Index == 1 {
+		return appcommon.PlatformFB
+	}
+	return appcommon.PlatformPolymarket
+}
+
+func TestFireFBPolySerialSuccess(t *testing.T) {
+	snd := &serialFireSender{fill: 2}
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}}
+	ra, rb, errA, errB := Fire(snd, poly, fb, true, true, 2)
+	if got, want := strings.Join(snd.calls, ","), appcommon.PlatformFB+","+appcommon.PlatformPolymarket; got != want {
+		t.Fatalf("send order = %q, want %q", got, want)
+	}
+	if ra.Fill != 2 || rb.Fill != 2 || errA != nil || errB != nil {
+		t.Fatalf("unexpected serial result: ra=%+v rb=%+v errA=%v errB=%v", ra, rb, errA, errB)
+	}
+}
+
+func TestFireFBPolyFailureSkipsPoly(t *testing.T) {
+	snd := &serialFireSender{fill: 0, err: errors.New("fb rejected")}
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}}
+	ra, rb, errA, errB := Fire(snd, fb, poly, true, true, 2)
+	if got, want := strings.Join(snd.calls, ","), appcommon.PlatformFB; got != want {
+		t.Fatalf("send order = %q, want %q", got, want)
+	}
+	if ra.Fill != 0 || rb.Fill != 0 || errA == nil || errB == nil {
+		t.Fatalf("expected FB failure and synthetic POLY skip error: ra=%+v rb=%+v errA=%v errB=%v", ra, rb, errA, errB)
 	}
 }
 

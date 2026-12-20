@@ -8,7 +8,6 @@ import (
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
@@ -25,14 +24,6 @@ func HasFB(platforms ...string) bool {
 	return false
 }
 
-// FBPolyOrderCheck 是已选定的两腿方向、下单限价和份额。
-type FBPolyOrderCheck struct {
-	FBIndex, PolyIndex      int
-	PolyBuyYes              bool
-	FBPrice, PolyPrice, Qty float64
-	FBFee, PolyFee, MaxCost float64
-}
-
 type FireWindow func(arbID, strategyType string, triggerUnixMs int64, fn func())
 
 type FireOpportunityResolver func(ctx context.Context, mapKey, arbOppNo, extData string, maxWait time.Duration) uint
@@ -43,6 +34,8 @@ type Ops struct {
 	StrategyParams func() (maxCost, maxOrderQty float64)
 	// FBMinStake config_strategy_threshold.fb_min_stake（Poly 最小 $1 为代码常量）。
 	FBMinStake func() float64
+	// FBSaleOpen 检查 FB 盘口对应 outcome 是否仍可下单。
+	FBSaleOpen func(outcomeIndex int, check map[string]any) (bool, error)
 	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
 	MaxOrderAmount func() float64
 	OneX2Limits    func() (yesTripleMax, noTripleMax float64)
@@ -71,21 +64,7 @@ type Ops struct {
 	OrderCountSnapshot func() (placed, max int64)
 	SendOnOutcome      LegSender
 	SendMockOnOutcome  LegSender
-	// FBSaleOpen 下单前确认这个 FB outcome 仍开盘。false 或 error 时两边都不发。
-	FBSaleOpen        func(outcomeIndex int, detail map[string]any) (open bool, err error)
-	FBPolyJumpEnabled func() bool
-	FBPolyJumpCheck   func(polyIndex int, buyYes bool, detail map[string]any) string
-	// FBPolyCooldownProbe 仅采集冷却期间的 FB 行情证据，不改变拦截结果。
-	FBPolyCooldownProbe func(FBPolyOrderCheck, map[string]any)
-	// FBPolyCooldownRecheckAllowed 控制冷却期间完整双腿 REST 复核的开关和限频。
-	FBPolyCooldownRecheckAllowed func(FBPolyOrderCheck, map[string]any) bool
-	FBPolyRESTEnabled            func() bool
-	FBPolyRESTCheck              func(FBPolyOrderCheck, map[string]any) string
-	// FBPolyPlanSlippage 返回 REST 复核启用时，机会试算使用的实际发单滑点。
-	FBPolyPlanSlippage func() (slippage float64, enabled bool)
-	// NotifyPrefireBlocked 向 Lark 订单通知群发送已发现机会但被下单前风控拦截的通知。
-	NotifyPrefireBlocked func(context.Context, string, []notification.FieldPair) error
-	FlattenOnOutcome     func(outcomeIndex int, boughtYes bool, mine, other float64)
+	FlattenOnOutcome   func(outcomeIndex int, boughtYes bool, mine, other float64)
 	// RecordDetectLatency WS收包→下单前 + 纯试算（kind=yesno|onextwo）；均不含发单。
 	RecordDetectLatency func(kind, mapKey, platform string, wsElapsed, computeElapsed time.Duration)
 	// RecordFireLatency 实盘 Fire 墙钟（kind=yesno|onextwo）；platforms=各腿平台。

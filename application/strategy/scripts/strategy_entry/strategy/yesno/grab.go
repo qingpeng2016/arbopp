@@ -1,6 +1,7 @@
 package yesno
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -16,23 +17,79 @@ type Sender interface {
 	Flatten(side Side, boughtYes bool, mine, other float64)
 }
 
-// Fire 并发双腿 LIMIT+FAK（flatten 暂时关闭）。
-func Fire(snd Sender, a, b Side, aBuyYes, bBuyYes bool, qty float64) (ra, rb watchgroup.SendResult, errA, errB error) {
-	pxA, pxB := SidePx(a, aBuyYes), SidePx(b, bBuyYes)
+// Fire 对 FB/Poly 先发 FB，确认成功后再发 Poly，其余组合并发发单。
+func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64) (ra, rb watchgroup.SendResult, errA, errB error) {
+	if isFBPolyPair(a.Platform, b.Platform) {
+		fbSide, fbBuyYes, polySide, polyBuyYes := a, aBuyYes, b, bBuyYes
+		fbFirst := true
+		if strings.EqualFold(b.Platform, appcommon.PlatformFB) {
+			fbSide, fbBuyYes, polySide, polyBuyYes = b, bBuyYes, a, aBuyYes
+			fbFirst = false
+		}
+		fb, fbErr := snd.Send(fbSide.Side, fbBuyYes, SidePx(fbSide.Side, fbBuyYes), qty)
+		if fbFirst {
+			ra, errA = fb, fbErr
+		} else {
+			rb, errB = fb, fbErr
+		}
+		if !legSucceeded(fb, fbErr, qty) {
+			polyErr := errors.New("fb order did not fully succeed; polymarket order was not sent")
+			if fbFirst {
+				errB = polyErr
+			} else {
+				errA = polyErr
+			}
+			return
+		}
+		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, SidePx(polySide.Side, polyBuyYes), qty)
+		if fbFirst {
+			rb, errB = poly, polyErr
+		} else {
+			ra, errA = poly, polyErr
+		}
+		return
+	}
+	pxA, pxB := SidePx(a.Side, aBuyYes), SidePx(b.Side, bBuyYes)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		ra, errA = snd.Send(a, aBuyYes, pxA, qty)
+		ra, errA = snd.Send(a.Side, aBuyYes, pxA, qty)
 	}()
 	go func() {
 		defer wg.Done()
-		rb, errB = snd.Send(b, bBuyYes, pxB, qty)
+		rb, errB = snd.Send(b.Side, bBuyYes, pxB, qty)
 	}()
 	wg.Wait()
 	// snd.Flatten(a, aBuyYes, ra.Fill, rb.Fill)
 	// snd.Flatten(b, bBuyYes, rb.Fill, ra.Fill)
 	return ra, rb, errA, errB
+}
+
+func isFBPolyPair(a, b string) bool {
+	return (strings.EqualFold(a, appcommon.PlatformFB) && strings.EqualFold(b, appcommon.PlatformPolymarket)) ||
+		(strings.EqualFold(a, appcommon.PlatformPolymarket) && strings.EqualFold(b, appcommon.PlatformFB))
+}
+
+func legSucceeded(res watchgroup.SendResult, err error, qty float64) bool {
+	if err != nil || res.Pending {
+		return false
+	}
+	if res.RoutedPeer {
+		return true
+	}
+	target := qty
+	if res.OrderedQty > 0 {
+		target = res.OrderedQty
+	}
+	return res.Fill > 0 && res.Fill+1e-8 >= target
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // GrabHit 一次抢单结果。
@@ -198,8 +255,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	lockBlocked := false
 	globalFireBlocked := false
 	fireIntervalBlocked := false
-	prefireSkip := ""
-	prefireDetail := map[string]any{}
+	serialBlockReason := ""
+	serialBlockDetail := map[string]any{}
 	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
@@ -214,15 +271,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		if !globalFireBlocked {
 			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if skip := FBPolyPrefireCheck(&r.w.Ops, tradePick, lim.MaxCost, prefireDetail); skip != "" {
-					prefireSkip = skip
-					blockedAt = time.Now()
-					if tradeMock {
-						r.w.ReleaseMockFire()
-					} else {
-						ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					}
-				} else if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
+				if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 					ReleaseMapKeyFire(&r.w.Ops, mapKey)
 					orderCapHit = true
 				} else if !TryReserveFireInterval(&r.w.Ops) {
@@ -240,8 +289,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 						sender = r.w.Ops.SendMockOnOutcome
 					}
 					fireFn := func() {
-						snd := outcomeSender{r: r, send: sender}
-						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes.Side, tradePick.No.Side, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+						snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
+						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
 						if r.w.Ops.FireTimeListJSON != nil {
 							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 						}
@@ -266,15 +315,23 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 						r.w.Ops.NoteOpenOrdersWritten(mapKey)
 					}
 					ordered = true
+					if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
+						fbRes, fbErr := yesRes, yesErr
+						if strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB) {
+							fbRes, fbErr = noRes, noErr
+						}
+						if !legSucceeded(fbRes, fbErr, tradePick.Qty) {
+							ordered = false
+							serialBlockReason = "fb_order_failed_poly_not_sent"
+							blockedAt = time.Now()
+							serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_sent": false}
+						}
+					}
 				}
 			} else {
 				lockBlocked = true
 			}
 		}
-	}
-	// 仅通知已选中准备下单的机会，拦截后异步发送，不占用发单锁及下单次数。
-	if prefireSkip != "" {
-		r.notifyPrefireBlocked(tradePick, lim.MaxCost, prefireSkip, time.Now())
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
 	placedN, maxN := OrderCountSnapshot(&r.w.Ops)
@@ -305,9 +362,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			execution := map[string]any{
 				"ordered": true, "order_qty": fp.Qty, "fill_yes": yesFill, "fill_no": noFill,
 				"order_count": placedN, "max_order_count": maxN,
-			}
-			if len(prefireDetail) > 0 {
-				execution["risk_detail"] = prefireDetail
 			}
 			orderPersist := persist
 			if simOn {
@@ -349,8 +403,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
-		case prefireSkip != "" && selected:
-			reason = prefireSkip
+		case serialBlockReason != "" && selected:
+			reason = serialBlockReason
 		default:
 			reason = "not_selected_for_order"
 		}
@@ -360,8 +414,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			Depths: [3]float64{fp.TopSizes[0], fp.TopSizes[1]},
 			Cost:   fp.Per, Quantity: fp.Qty, SkipReason: reason,
 		}
-		actualPrefireBlock := selected && prefireSkip != "" && reason == prefireSkip
-		if !r.recent[key].IsZero() && !actualPrefireBlock {
+		actualSerialBlock := selected && serialBlockReason != "" && reason == serialBlockReason
+		if !r.recent[key].IsZero() && !actualSerialBlock {
 			continue
 		}
 		r.recent[key] = fp.At
@@ -374,50 +428,28 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
 			"trigger_at_ms": start.UnixMilli(),
 		}
-		if actualPrefireBlock {
-			audit["risk_detail"] = prefireDetail
+		if actualSerialBlock {
+			audit["serial_execution"] = serialBlockDetail
 			audit["blocked_at_ms"] = blockedAt.UnixMilli()
 		}
 		hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, audit)
-		SaveGrabHitAsync(persist, mapKey, hit)
+		if actualSerialBlock {
+			hit.YesFill, hit.NoFill, hit.YesErr, hit.NoErr = yesFill, noFill, yesErr, noErr
+			hit.YesSend, hit.NoSend = yesRes, noRes
+			hit.ArbOppNo = arbID
+			hit.DryRun = false
+			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, audit)
+			serialPersist := persist
+			serialPersist.SkipUnsentOrders = true
+			SaveGrabHitAsync(serialPersist, mapKey, hit)
+			go NotifyGrab(ctx, mapKey, hit)
+		} else {
+			SaveGrabHitAsync(persist, mapKey, hit)
+		}
 	}
 }
 
 type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }
-
-// FBSaleSkipReason 有 FB 腿且注入了下单前检测时，未确认开盘就返回跳过原因。
-func FBSaleSkipReason(ops *watchgroup.Ops, legs ...ExecSide) string {
-	return FBSaleCheck(ops, map[string]any{}, legs...)
-}
-
-// FBSaleCheck 记录逐腿实时报价的检查结果与耗时。
-func FBSaleCheck(ops *watchgroup.Ops, detail map[string]any, legs ...ExecSide) string {
-	if ops == nil || ops.FBSaleOpen == nil {
-		return ""
-	}
-	var checks []map[string]any
-	for _, leg := range legs {
-		if !strings.EqualFold(leg.Platform, appcommon.PlatformFB) {
-			continue
-		}
-		detail["stage"] = "fb_sale"
-		check := map[string]any{"outcome_index": leg.Index}
-		start := time.Now()
-		open, err := ops.FBSaleOpen(leg.Index, check)
-		check["open"] = open
-		check["error"] = err != nil
-		check["elapsed_ms"] = time.Since(start).Milliseconds()
-		checks = append(checks, check)
-		detail["fb_sale"] = checks
-		if err != nil {
-			return "fb_sale_check_failed"
-		}
-		if !open {
-			return "fb_sale_closed"
-		}
-	}
-	return ""
-}
 
 func fbMockPairKey(p FilledPick) watchgroup.HitKey {
 	return watchgroup.HitKey{Kind: "fb_mock_" + strategyTypeYesNo, Indices: [3]int{p.Yes.Index, p.No.Index}}

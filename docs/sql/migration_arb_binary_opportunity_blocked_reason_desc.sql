@@ -4,6 +4,7 @@ ALTER TABLE arb_binary_opportunity_blocked
     CASE skip_order_reason
       WHEN 'fb_sale_check_failed' THEN 'FB 开盘状态查询失败'
       WHEN 'fb_sale_closed' THEN 'FB 已封盘'
+      WHEN 'fb_order_failed_poly_not_sent' THEN 'FB 下单未成功，未继续下 POLY'
       WHEN 'fb_poly_jump_short_window' THEN 'Poly 卖一短周期价格突变，冷却中'
       WHEN 'fb_poly_jump_long_window' THEN 'Poly 卖一长周期价格突变，冷却中'
       WHEN 'fb_poly_jump_rest_difference' THEN 'Poly REST 卖一与发现机会时价格差异过大'

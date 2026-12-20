@@ -1341,6 +1341,7 @@ CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
     CASE skip_order_reason
       WHEN 'fb_sale_check_failed' THEN 'FB 开盘状态查询失败'
       WHEN 'fb_sale_closed' THEN 'FB 已封盘'
+      WHEN 'fb_order_failed_poly_not_sent' THEN 'FB 下单未成功，未继续下 POLY'
       WHEN 'fb_poly_jump_short_window' THEN 'Poly 卖一短周期价格突变，冷却中'
       WHEN 'fb_poly_jump_long_window' THEN 'Poly 卖一长周期价格突变，冷却中'
       WHEN 'fb_poly_jump_rest_difference' THEN 'Poly REST 卖一与发现机会时价格差异过大'
@@ -1426,8 +1427,7 @@ SELECT
 FROM arb_binary_opportunity o
 WHERE JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND (JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed')
-           OR LEFT(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')), 13) IN ('fb_poly_jump_', 'fb_poly_rest_'))
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent')
       AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id;
 

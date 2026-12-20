@@ -14,7 +14,6 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -113,19 +112,14 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 		node       string
 		triple     bool
 		detailOnly bool
-		block      string
-	}{{"ALL", false, false, ""}, {"PRED", false, false, ""}, {"ALL", true, false, ""}, {"PRED", true, false, ""},
-		{"ALL", false, true, ""}, {"PRED", false, true, ""}, {"ALL", true, true, ""}, {"PRED", true, true, ""},
-		{"ALL", false, false, "fb_poly_jump_short_window"}, {"ALL", false, false, "fb_poly_rest_cost_limit"}} {
+	}{{"ALL", false, false}, {"PRED", false, false}, {"ALL", true, false}, {"PRED", true, false},
+		{"ALL", false, true}, {"PRED", false, true}, {"ALL", true, true}, {"PRED", true, true}} {
 		name := tc.node + "/binary"
 		if tc.triple {
 			name = tc.node + "/triple"
 		}
 		if tc.detailOnly {
 			name += "/no-currency"
-		}
-		if tc.block != "" {
-			name += "/" + tc.block
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("RUN_NODE", tc.node)
@@ -188,20 +182,6 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				w := newWatch(t.Context(), e, g)
 				// synctest 内不能访问真实网络；模拟报价与发单之间的开盘检查也要隔离。
 				w.Ops.FBSaleOpen = func(int, map[string]any) (bool, error) { return true, nil }
-				var notices [][]notification.FieldPair
-				if tc.block != "" {
-					w.Ops.FBPolyJumpEnabled = func() bool { return strings.HasPrefix(tc.block, "fb_poly_jump_") }
-					w.Ops.FBPolyRESTEnabled = func() bool { return strings.HasPrefix(tc.block, "fb_poly_rest_") }
-					w.Ops.FBPolyJumpCheck = func(_ int, _ bool, detail map[string]any) string { detail["delta"] = .27; return tc.block }
-					w.Ops.FBPolyRESTCheck = func(_ watchgroup.FBPolyOrderCheck, detail map[string]any) string {
-						detail["rechecked_cost"] = .98
-						return tc.block
-					}
-					w.Ops.NotifyPrefireBlocked = func(_ context.Context, _ string, fields []notification.FieldPair) error {
-						notices = append(notices, fields)
-						return nil
-					}
-				}
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())
 				} else {
@@ -237,42 +217,6 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					}
 				} else if len(api.request) != 3 || len(api.matchRequests) != 1 || api.matchRequests[0] != 42 {
 					t.Fatalf("incorrect quote requests: %v %v", api.request, api.matchRequests)
-				}
-				if tc.block != "" {
-					if len(orders.rows) != 0 || e.OrderCount() != 0 || len(notices) != 1 {
-						t.Fatalf("blocked opportunity: orders=%d slots=%d notices=%d", len(orders.rows), e.OrderCount(), len(notices))
-					}
-					found := false
-					for _, opp := range opps.rows {
-						if opp.ExtData != nil && strings.Contains(*opp.ExtData, tc.block) {
-							found = true
-							var data map[string]any
-							if err := json.Unmarshal([]byte(*opp.ExtData), &data); err != nil {
-								t.Fatal(err)
-							}
-							if data["selected_for_order"] != true || data["ordered"] != false || data["risk_detail"] == nil || data["blocked_at_ms"] == nil || data["order_qty"] == nil {
-								t.Fatalf("incomplete block audit: %v", data)
-							}
-						}
-					}
-					if !found {
-						t.Fatal("blocked opportunity was not saved")
-					}
-					fields := map[string]string{}
-					for _, field := range notices[0] {
-						fields[field.Key] = field.Value
-					}
-					if fields["skip_order_reason"] != tc.block || fields["map_key"] != mk || fields["结果"] != "两腿均未下单" {
-						t.Fatalf("unexpected Lark notice: %v", fields)
-					}
-					if err := e.refreshFBQuotes(t.Context(), []*watch{w}, req); err != nil {
-						t.Fatal(err)
-					}
-					synctest.Wait()
-					if len(notices) != 1 || len(orders.rows) != 0 {
-						t.Fatal("duplicate notice or unexpected order")
-					}
-					return
 				}
 				if len(orders.rows) != expected {
 					for _, opp := range opps.rows {

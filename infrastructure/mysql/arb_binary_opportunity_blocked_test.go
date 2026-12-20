@@ -14,9 +14,9 @@ func TestBlockedOpportunityScope(t *testing.T) {
 	}{
 		{"legacy FB closed", `{"ordered":false,"skip_order_reason":"fb_sale_closed"}`, true},
 		{"legacy FB check failed", `{"ordered":false,"skip_order_reason":"fb_sale_check_failed"}`, true},
-		{"selected jump", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"fb_poly_jump_short_window"}`, true},
-		{"selected REST", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"fb_poly_rest_cost_limit"}`, true},
-		{"unselected jump", `{"ordered":false,"selected_for_order":false,"skip_order_reason":"fb_poly_jump_short_window"}`, false},
+		{"FB failed before Poly", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"fb_order_failed_poly_not_sent"}`, true},
+		{"legacy jump", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"fb_poly_jump_short_window"}`, false},
+		{"legacy REST", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"fb_poly_rest_cost_limit"}`, false},
 		{"size check", `{"ordered":false,"skip_order_reason":"size_check_failed"}`, false},
 		{"open orders", `{"ordered":false,"skip_order_reason":"non_terminal_orders"}`, false},
 		{"order count", `{"ordered":false,"selected_for_order":true,"skip_order_reason":"max_order_count_reached"}`, false},

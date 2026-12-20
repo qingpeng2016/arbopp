@@ -65,26 +65,23 @@ type connState struct {
 
 type watch struct {
 	*watchgroup.Watch
-	entry            *Entry
-	httpFeed         bool
-	ev               chan event
-	mu               sync.Mutex
-	conn             map[string]*connState
-	yesno            *yesno.Runner
-	onextwo          *onextwo.Runner
-	negRisk          []bool
-	fbSelections     []fbWatchSelection
-	fbHTTP           atomic.Pointer[fbHTTPStatus]
-	wsHealth         *wsHealth
-	wsPersistMu      sync.Mutex
-	wsPersistLast    map[string]time.Time
-	mayInitiate      func(string) bool
-	publishBook      func(event)
-	fireTimelineMu   sync.Mutex
-	fireTimeline     *ordertimelist.TimeList
-	cooldownProbeMu  sync.Mutex
-	cooldownProbes   map[int]fbCooldownProbe
-	cooldownRechecks map[int]time.Time
+	entry          *Entry
+	httpFeed       bool
+	ev             chan event
+	mu             sync.Mutex
+	conn           map[string]*connState
+	yesno          *yesno.Runner
+	onextwo        *onextwo.Runner
+	negRisk        []bool
+	fbSelections   []fbWatchSelection
+	fbHTTP         atomic.Pointer[fbHTTPStatus]
+	wsHealth       *wsHealth
+	wsPersistMu    sync.Mutex
+	wsPersistLast  map[string]time.Time
+	mayInitiate    func(string) bool
+	publishBook    func(event)
+	fireTimelineMu sync.Mutex
+	fireTimeline   *ordertimelist.TimeList
 }
 
 // newWatch 为一组 map_key 建内存盘口，并记下 token、ticker 对应哪条结果。
@@ -143,9 +140,6 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		}
 		w.negRisk[i] = broker.ReadNegRisk(oc.Config)
 	}
-	if len(w.fbSelections) > 0 && len(w.ByToken) > 0 {
-		w.Books.EnablePolyAskHistory()
-	}
 	w.Ops = watchgroup.Ops{
 		StrategyParams: func() (float64, float64) {
 			if w.entry == nil {
@@ -160,32 +154,12 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().FBMinStake
 		},
+		FBSaleOpen: w.fbSaleOpenForFire,
 		MaxOrderAmount: func() float64 {
 			if w.entry == nil {
 				return 0
 			}
 			return w.entry.Params().MaxOrderAmount
-		},
-		FBSaleOpen:                   w.fbSaleOpenForFire,
-		FBPolyJumpEnabled:            func() bool { return w.entry != nil && w.entry.Params().jump.Enabled },
-		FBPolyJumpCheck:              w.fbPolyJumpCheck,
-		FBPolyCooldownProbe:          w.fbPolyCooldownProbe,
-		FBPolyCooldownRecheckAllowed: w.fbPolyCooldownRecheckAllowed,
-		FBPolyRESTEnabled:            func() bool { return w.entry != nil && w.entry.Params().prefireREST.enabled },
-		FBPolyRESTCheck:              w.fbPolyRESTCheck,
-		FBPolyPlanSlippage: func() (float64, bool) {
-			if w.entry == nil {
-				return 0, false
-			}
-			p := w.entry.Params()
-			slip := p.PredictSlippage
-			if !(slip > 0) {
-				slip = defaultPredictSlippage
-			}
-			return slip, p.prefireREST.enabled
-		},
-		NotifyPrefireBlocked: func(ctx context.Context, title string, fields []notification.FieldPair) error {
-			return notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields)
 		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {

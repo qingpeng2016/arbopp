@@ -2,7 +2,6 @@ package mysql
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"gorm.io/gorm"
@@ -24,7 +23,7 @@ func blockedOpportunity(row *entity.ArbBinaryOpportunity) bool {
 		return false
 	}
 	return ext.Reason == "fb_sale_check_failed" || ext.Reason == "fb_sale_closed" ||
-		strings.HasPrefix(ext.Reason, "fb_poly_jump_") || strings.HasPrefix(ext.Reason, "fb_poly_rest_")
+		ext.Reason == "fb_order_failed_poly_not_sent"
 }
 
 // persistBlockedOpportunities copies the stored discovery snapshot atomically with its source row.
@@ -64,8 +63,7 @@ FROM arb_binary_opportunity o
 WHERE o.id IN ?
   AND JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND (JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed')
-           OR LEFT(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')), 13) IN ('fb_poly_jump_', 'fb_poly_rest_'))
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent')
       AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id`, ids).Error
 }

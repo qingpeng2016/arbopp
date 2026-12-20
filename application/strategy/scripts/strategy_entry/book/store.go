@@ -32,9 +32,8 @@ type Book struct {
 
 // Store 两路 WebSocket 都会写。公开方法自带锁。
 type Store struct {
-	mu       sync.Mutex
-	books    map[string]*Book
-	polyAsks map[string][]polyAskSample
+	mu    sync.Mutex
+	books map[string]*Book
 }
 
 // Snapshot captures all books at one point. Store writers replace level slices
@@ -143,9 +142,6 @@ func (s *Store) PausePlatform(platform string) {
 	for _, b := range s.books {
 		if b.Platform == p {
 			b.Live = false
-			if p == appcommon.PlatformPolymarket {
-				s.recordPolyAsk(b, time.Now())
-			}
 		}
 	}
 }
@@ -202,7 +198,6 @@ func (s *Store) ApplyPolyBook(id string, bids, asks []Level, tick, minSize float
 	b.Asks = SortAsc(OnTick(asks, b.Tick))
 	b.ExchangeTS = ts
 	b.Live = true
-	s.recordPolyAsk(b, time.Now())
 	return true
 }
 
@@ -231,9 +226,6 @@ func (s *Store) ApplyPolyLevel(id, side string, price, size float64, ts time.Tim
 	}
 	tick = b.Tick
 	reason = applyPolyLevel(b, side, price, size, ts)
-	if reason == "" {
-		s.recordPolyAsk(b, time.Now())
-	}
 	return reason == ""
 }
 
@@ -267,9 +259,6 @@ func (s *Store) SyncComplementNoFromYes(platform, yesBookKey, noBookKey string, 
 		noB.ExchangeTS = yesB.ExchangeTS
 	}
 	noB.Live = yesB.Live
-	if platform == appcommon.PlatformPolymarket {
-		s.recordPolyAsk(noB, time.Now())
-	}
 }
 
 // SyncPolyNoTokenFromYes 用 YES token 整本互补刷新 NO token 簿（仅未订 NO WS 时调用）。
@@ -291,10 +280,6 @@ func (s *Store) ApplyPolyLevels(changes []PolyChange, ts time.Time) {
 	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var updated map[*Book]struct{}
-	if s.polyAsks != nil {
-		updated = make(map[*Book]struct{})
-	}
 	for _, ch := range changes {
 		b := s.books[key(appcommon.PlatformPolymarket, ch.ID)]
 		if b == nil || !b.Live {
@@ -302,13 +287,7 @@ func (s *Store) ApplyPolyLevels(changes []PolyChange, ts time.Time) {
 		}
 		if reason := applyPolyLevel(b, ch.Side, ch.Price, ch.Size, ts); reason != "" {
 			bad = append(bad, reject{id: ch.ID, reason: reason, price: ch.Price, tick: b.Tick})
-		} else if updated != nil {
-			updated[b] = struct{}{}
 		}
-	}
-	at := time.Now()
-	for b := range updated {
-		s.recordPolyAsk(b, at)
 	}
 }
 

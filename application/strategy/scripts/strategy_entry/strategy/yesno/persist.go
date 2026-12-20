@@ -37,6 +37,7 @@ type PersistGrab struct {
 	AfterLivePair   func(orders []*persistententity.ArbBinaryOrder)
 	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
 	SimOrders              bool
+	SkipUnsentOrders       bool // serial FB-first failure only persists legs that were actually attempted
 	ResolveFireOpportunity watchgroup.FireOpportunityResolver
 
 	BacktestTaskID    uint
@@ -85,6 +86,11 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "fill_b", Value: strconv.FormatFloat(hit.NoFill, 'f', -1, 64)},
 		{Key: "err_a", Value: errA},
 		{Key: "err_b", Value: errB},
+	}
+	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" {
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
+		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry FB 下单失败，未下 POLY：本场已拦截", fields)
+		return
 	}
 	if urgent {
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
@@ -317,13 +323,21 @@ func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo, timeLi
 	a ExecSide, aYes bool, qty, aPx, aFill float64, aErr error, aSend watchgroup.SendResult,
 	b ExecSide, bYes bool, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
 	var out []*persistententity.ArbBinaryOrder
-	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
-		out = append(out, o)
+	if !d.SkipUnsentOrders || orderAttempted(aFill, aErr, aSend) {
+		if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
+			out = append(out, o)
+		}
 	}
-	if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
-		out = append(out, o)
+	if !d.SkipUnsentOrders || orderAttempted(bFill, bErr, bSend) {
+		if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
+			out = append(out, o)
+		}
 	}
 	return out
+}
+
+func orderAttempted(fill float64, sendErr error, send watchgroup.SendResult) bool {
+	return fill > 0 || sendErr != nil || send.Pending || send.RoutedPeer || send.PlatformOrderID != "" || send.ClientOrderID != ""
 }
 
 func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKey, arbOppNo, timeListJSON string, sentAt time.Time, sideNo uint8, s ExecSide, buyYes bool, qty, px, fill float64, sendErr error, send watchgroup.SendResult) *persistententity.ArbBinaryOrder {

@@ -267,8 +267,9 @@ func deref(s *string) string {
 }
 
 type outcomeSender struct {
-	r    *Runner
-	send watchgroup.LegSender
+	r          *Runner
+	send       watchgroup.LegSender
+	notifyLegs bool
 }
 
 func (s outcomeSender) Send(side Side, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
@@ -276,7 +277,9 @@ func (s outcomeSender) Send(side Side, buyYes bool, px, qty float64) (watchgroup
 		return watchgroup.SendResult{}, nil
 	}
 	res, err := s.send(side.Index, buyYes, px, qty, 0)
-	s.notifyLegDone(side, buyYes, px, qty, res, err)
+	if s.notifyLegs {
+		s.notifyLegDone(side, buyYes, px, qty, res, err)
+	}
 	return res, err
 }
 
