@@ -34,7 +34,6 @@ type PersistGrab struct {
 	LegOrderBooks      func(outcomeIndex int, buyYes bool) string
 	// OnOrdersWritten 实盘写 orders 成功后回调（刷新内存未终态集合）。
 	OnOrdersWritten func(mapKey string)
-	AfterLivePair   func(orders []*persistententity.ArbBinaryOrder)
 	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
 	SimOrders              bool
 	SkipUnsentOrders       bool // serial FB-first failure only persists legs that were actually attempted
@@ -87,9 +86,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "err_a", Value: errA},
 		{Key: "err_b", Value: errB},
 	}
-	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" {
+	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" || hit.SkipOrderReason == "fb_poly_serial_price_limit" {
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
-		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry FB 下单失败，未下 POLY：本场已拦截", fields)
+		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 串行下单未完成 POLY：本场已拦截", fields)
 		return
 	}
 	if urgent {
@@ -283,9 +282,6 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 		} else {
 			if d.OnOrdersWritten != nil {
 				d.OnOrdersWritten(mapKey)
-			}
-			if !d.SimOrders && len(orders) == 2 && d.AfterLivePair != nil {
-				d.AfterLivePair(orders)
 			}
 		}
 	}

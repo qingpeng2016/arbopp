@@ -165,7 +165,7 @@ func TestFireFBPolySerialSuccess(t *testing.T) {
 	snd := &serialFireSender{fill: 2}
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
 	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}}
-	ra, rb, errA, errB := Fire(snd, poly, fb, true, true, 2)
+	ra, rb, errA, errB := Fire(snd, poly, fb, true, true, 2, 1.01)
 	if got, want := strings.Join(snd.calls, ","), appcommon.PlatformFB+","+appcommon.PlatformPolymarket; got != want {
 		t.Fatalf("send order = %q, want %q", got, want)
 	}
@@ -178,7 +178,7 @@ func TestFireFBPolyFailureSkipsPoly(t *testing.T) {
 	snd := &serialFireSender{fill: 0, err: errors.New("fb rejected")}
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
 	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}}
-	ra, rb, errA, errB := Fire(snd, fb, poly, true, true, 2)
+	ra, rb, errA, errB := Fire(snd, fb, poly, true, true, 2, 1.01)
 	if got, want := strings.Join(snd.calls, ","), appcommon.PlatformFB; got != want {
 		t.Fatalf("send order = %q, want %q", got, want)
 	}
@@ -195,4 +195,21 @@ type captureRelayOrderRepo struct {
 func (r *captureRelayOrderRepo) BatchCreate(_ context.Context, _ *gorm.DB, list []*entity.ArbBinaryOrder) error {
 	r.rows = append(r.rows, list...)
 	return nil
+}
+
+type serialAskSender struct {
+	*serialFireSender
+	ask float64
+}
+
+func (s *serialAskSender) LatestPolyAsk(string) (float64, error) { return s.ask, nil }
+
+func TestFireFBPolySerialAskLimit(t *testing.T) {
+	snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 2}, ask: .62}
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}, YesToken: "poly-yes"}
+	_, rb, _, errB := Fire(snd, fb, poly, true, true, 2, 1.01)
+	if len(snd.calls) != 1 || rb.Fill != 0 || !errors.Is(errB, errPolyAskLimit) {
+		t.Fatalf("ask limit must skip POLY: calls=%v rb=%+v err=%v", snd.calls, rb, errB)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/backtest"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
 	historysynthetic "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/legrepair"
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
@@ -39,24 +40,25 @@ type scheduleTask struct {
 
 // Scheduler 按 bot_schedule_config 表挂脚本任务。
 type Scheduler struct {
-	taskAlert       *taskalert.TaskAlert
-	orderBook       *orderbook.OrderBook
+	taskAlert            *taskalert.TaskAlert
+	orderBook            *orderbook.OrderBook
 	historyDataSync      *historydata.Sync
 	syntheticHistorySync *historysynthetic.Sync
 	backtestReplay       *backtest.Replay
 	strategyEntry        *strategyentry.Entry
 	makerArb             *makerarb.BotEntry
-	marketSync      *marketsync.MarketSync
-	marketMap       *marketmap.MarketMap
-	statCollect     *statcollect.Collect
-	wsBookFlush     *wsbookflush.Flush
-	orderFillSync   *orderfillsync.Sync
-	botScheduleRepo persistentrepo.BotScheduleConfigRepo
-	ns              *gocron.Scheduler
-	jobMap          map[string]*gocron.Job
-	configMap       map[string]float64
-	started         bool
-	mu              sync.Mutex
+	marketSync           *marketsync.MarketSync
+	marketMap            *marketmap.MarketMap
+	statCollect          *statcollect.Collect
+	wsBookFlush          *wsbookflush.Flush
+	orderFillSync        *orderfillsync.Sync
+	legRepair            *legrepair.Sync
+	botScheduleRepo      persistentrepo.BotScheduleConfigRepo
+	ns                   *gocron.Scheduler
+	jobMap               map[string]*gocron.Job
+	configMap            map[string]float64
+	started              bool
+	mu                   sync.Mutex
 }
 
 func NewScheduler(
@@ -72,25 +74,27 @@ func NewScheduler(
 	statCollect *statcollect.Collect,
 	wsBookFlush *wsbookflush.Flush,
 	orderFillSync *orderfillsync.Sync,
+	legRepair *legrepair.Sync,
 	botScheduleRepo persistentrepo.BotScheduleConfigRepo,
 ) *Scheduler {
 	return &Scheduler{
-		taskAlert:       taskAlert,
-		orderBook:       orderBook,
+		taskAlert:            taskAlert,
+		orderBook:            orderBook,
 		historyDataSync:      historyDataSync,
 		syntheticHistorySync: syntheticHistorySync,
 		backtestReplay:       backtestReplay,
 		strategyEntry:        strategyEntry,
 		makerArb:             makerArb,
-		marketSync:      marketSync,
-		marketMap:       marketMap,
-		statCollect:     statCollect,
-		wsBookFlush:     wsBookFlush,
-		orderFillSync:   orderFillSync,
-		botScheduleRepo: botScheduleRepo,
-		ns:              gocron.NewScheduler(time.Local),
-		jobMap:          make(map[string]*gocron.Job),
-		configMap:       make(map[string]float64),
+		marketSync:           marketSync,
+		marketMap:            marketMap,
+		statCollect:          statCollect,
+		wsBookFlush:          wsBookFlush,
+		orderFillSync:        orderFillSync,
+		legRepair:            legRepair,
+		botScheduleRepo:      botScheduleRepo,
+		ns:                   gocron.NewScheduler(time.Local),
+		jobMap:               make(map[string]*gocron.Job),
+		configMap:            make(map[string]float64),
 	}
 }
 
@@ -350,6 +354,12 @@ func (s *Scheduler) getHandleFunc(module, taskName string) func() {
 		return func() {
 			if s.orderFillSync != nil {
 				s.orderFillSync.Run(context.Background())
+			}
+		}
+	case legrepair.TaskName:
+		return func() {
+			if s.legRepair != nil {
+				s.legRepair.Run(context.Background())
 			}
 		}
 	default:

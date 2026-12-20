@@ -154,6 +154,35 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().FBMinStake
 		},
+		FBPolySerialMaxCost: func() float64 {
+			if w.entry == nil {
+				return 1.01
+			}
+			return w.entry.Params().FBPolySerialMaxCost
+		},
+		LatestPolyAsk: func(tokenID string) (float64, error) {
+			if w.entry == nil || w.entry.poly == nil {
+				return 0, errors.New("polymarket repo unavailable")
+			}
+			ob, err := w.entry.poly.GetOrderBook(context.Background(), httpentity.GetOrderBookRequest{TokenID: tokenID})
+			if err != nil {
+				return 0, err
+			}
+			if ob == nil || len(ob.Asks) == 0 {
+				return 0, errors.New("polymarket ask book empty")
+			}
+			best := 2.0
+			for _, level := range ob.Asks {
+				px, parseErr := strconv.ParseFloat(strings.TrimSpace(level.Price), 64)
+				if parseErr == nil && px > 0 && px < best && px < 1 {
+					best = px
+				}
+			}
+			if best >= 1 {
+				return 0, errors.New("invalid polymarket best ask")
+			}
+			return best, nil
+		},
 		FBSaleOpen: w.fbSaleOpenForFire,
 		MaxOrderAmount: func() float64 {
 			if w.entry == nil {
@@ -225,11 +254,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.TryReserveFireInterval(time.Now())
 		},
-		AfterLivePair: func(rows []*persistententity.ArbBinaryOrder) {
-			if w.entry != nil && w.entry.distributed == nil {
-				w.entry.repairPair(rows)
-			}
-		},
+
 		NoteOpenOrdersWritten: func(mapKey string) {
 			if w.entry == nil {
 				return

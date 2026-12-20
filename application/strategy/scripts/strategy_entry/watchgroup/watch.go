@@ -33,7 +33,9 @@ type FireOpportunityResolver func(ctx context.Context, mapKey, arbOppNo, extData
 type Ops struct {
 	StrategyParams func() (maxCost, maxOrderQty float64)
 	// FBMinStake config_strategy_threshold.fb_min_stake（Poly 最小 $1 为代码常量）。
-	FBMinStake func() float64
+	FBMinStake          func() float64
+	FBPolySerialMaxCost func() float64
+	LatestPolyAsk       func(tokenID string) (float64, error)
 	// FBSaleOpen 检查 FB 盘口对应 outcome 是否仍可下单。
 	FBSaleOpen func(outcomeIndex int, check map[string]any) (bool, error)
 	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
@@ -57,7 +59,6 @@ type Ops struct {
 	TryReserveFireInterval func() bool
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
-	AfterLivePair         func(orders []*persistententity.ArbBinaryOrder)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。
 	TryConsumeOrderSlot func() bool
 	// OrderCountSnapshot 当前已下单次数与内存上限（≤0 表示不限制）。

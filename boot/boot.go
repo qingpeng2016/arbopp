@@ -8,6 +8,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/backtest"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/legrepair"
 	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
@@ -23,8 +24,8 @@ import (
 	redisclient "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/redis"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/interfaces/rest"
 
@@ -60,6 +61,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(statcollect.NewCollect)
 	_ = c.Provide(wsbookflush.NewFlush)
 	_ = c.Provide(orderfillsync.NewSync)
+	_ = c.Provide(legrepair.NewSync)
 	_ = c.Provide(strategy.NewScheduler)
 	_ = c.Provide(strategy.NewEntry)
 

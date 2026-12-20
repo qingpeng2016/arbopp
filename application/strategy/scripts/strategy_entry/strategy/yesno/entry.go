@@ -2,6 +2,7 @@ package yesno
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,21 +26,19 @@ type pendingDetect struct {
 // 仅 moneyline：同一命题 YES+NO；让分/大小球等不入组（与 onextwo 一致）。
 // 每个 Watch 对应一个 map_key，orderMu 按场次互斥（试算+发单）；忙时合并 pending。
 type Runner struct {
-	w               *watchgroup.Watch
-	outcomeGroups   map[string]OutcomeGroup
-	recent          watchgroup.RecentHits
-	prefireNotified map[string]time.Time
-	orderMu         sync.Mutex
-	pending         atomic.Pointer[pendingDetect]
+	w             *watchgroup.Watch
+	outcomeGroups map[string]OutcomeGroup
+	recent        watchgroup.RecentHits
+	orderMu       sync.Mutex
+	pending       atomic.Pointer[pendingDetect]
 }
 
 // Entry 绑定本组 watch，预建 OutcomeGroup 索引。
 func Entry(w *watchgroup.Watch) *Runner {
 	return &Runner{
-		w:               w,
-		recent:          make(watchgroup.RecentHits),
-		prefireNotified: make(map[string]time.Time),
-		outcomeGroups:   buildOutcomeGroups(w),
+		w:             w,
+		recent:        make(watchgroup.RecentHits),
+		outcomeGroups: buildOutcomeGroups(w),
 	}
 }
 
@@ -333,6 +332,13 @@ func (s outcomeSender) notifyLegDone(side Side, buyYes bool, px, qty float64, re
 		title+state, fields)
 }
 
+func (s outcomeSender) LatestPolyAsk(tokenID string) (float64, error) {
+	if s.r == nil || s.r.w == nil || s.r.w.Ops.LatestPolyAsk == nil {
+		return 0, errors.New("latest polymarket ask provider unavailable")
+	}
+	return s.r.w.Ops.LatestPolyAsk(tokenID)
+}
+
 func (s outcomeSender) Flatten(side Side, boughtYes bool, mine, other float64) {
 	if s.r.w.Ops.FlattenOnOutcome == nil {
 		return
@@ -355,7 +361,6 @@ func (r *Runner) grabPersist() PersistGrab {
 		YesLegInfo:             func(i int, buyYes bool) string { return r.w.YesLegInfoJSON(i, buyYes) },
 		NoLegInfo:              func(i int, buyYes bool) string { return r.w.NoLegInfoJSON(i, buyYes) },
 		OnOrdersWritten:        ops.NoteOpenOrdersWritten,
-		AfterLivePair:          ops.AfterLivePair,
 	}
 	if ops.BacktestTaskID > 0 {
 		pg.BacktestTaskID = ops.BacktestTaskID

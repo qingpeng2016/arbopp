@@ -23,7 +23,7 @@ func blockedOpportunity(row *entity.ArbBinaryOpportunity) bool {
 		return false
 	}
 	return ext.Reason == "fb_sale_check_failed" || ext.Reason == "fb_sale_closed" ||
-		ext.Reason == "fb_order_failed_poly_not_sent"
+		(ext.Reason == "fb_order_failed_poly_not_sent" || ext.Reason == "fb_poly_serial_price_limit")
 }
 
 // persistBlockedOpportunities copies the stored discovery snapshot atomically with its source row.
@@ -63,7 +63,7 @@ FROM arb_binary_opportunity o
 WHERE o.id IN ?
   AND JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent')
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit')
       AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id`, ids).Error
 }

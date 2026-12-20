@@ -17,8 +17,12 @@ type Sender interface {
 	Flatten(side Side, boughtYes bool, mine, other float64)
 }
 
+type PolyAskProvider interface {
+	LatestPolyAsk(tokenID string) (float64, error)
+}
+
 // Fire 对 FB/Poly 先发 FB，确认成功后再发 Poly，其余组合并发发单。
-func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64) (ra, rb watchgroup.SendResult, errA, errB error) {
+func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
 	if isFBPolyPair(a.Platform, b.Platform) {
 		fbSide, fbBuyYes, polySide, polyBuyYes := a, aBuyYes, b, bBuyYes
 		fbFirst := true
@@ -41,7 +45,29 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64) (ra, rb
 			}
 			return
 		}
-		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, SidePx(polySide.Side, polyBuyYes), qty)
+		polyPx := SidePx(polySide.Side, polyBuyYes)
+		if provider, ok := snd.(PolyAskProvider); ok && maxCombinedCost > 0 {
+			token := polySide.NoToken
+			if polyBuyYes {
+				token = polySide.YesToken
+			}
+			ask, askErr := provider.LatestPolyAsk(token)
+			fbPrice := SidePx(fbSide.Side, fbBuyYes)
+			if askErr != nil || ask <= 0 || fbPrice+ask >= maxCombinedCost {
+				polyErr := errPolyAskLimit
+				if askErr != nil {
+					polyErr = errors.Join(errPolyAskLimit, askErr)
+				}
+				if fbFirst {
+					errB = polyErr
+				} else {
+					errA = polyErr
+				}
+				return
+			}
+			polyPx = ask
+		}
+		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, polyPx, qty)
 		if fbFirst {
 			rb, errB = poly, polyErr
 		} else {
@@ -65,6 +91,8 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64) (ra, rb
 	// snd.Flatten(b, bBuyYes, rb.Fill, ra.Fill)
 	return ra, rb, errA, errB
 }
+
+var errPolyAskLimit = errors.New("polymarket ask plus fb price exceeds serial threshold; polymarket order was not sent")
 
 func isFBPolyPair(a, b string) bool {
 	return (strings.EqualFold(a, appcommon.PlatformFB) && strings.EqualFold(b, appcommon.PlatformPolymarket)) ||
@@ -290,7 +318,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 					}
 					fireFn := func() {
 						snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
-						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty)
+						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, serialMaxCost(&r.w.Ops))
 						if r.w.Ops.FireTimeListJSON != nil {
 							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 						}
@@ -320,11 +348,15 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 						if strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB) {
 							fbRes, fbErr = noRes, noErr
 						}
-						if !legSucceeded(fbRes, fbErr, tradePick.Qty) {
+						polyAskBlocked := errors.Is(yesErr, errPolyAskLimit) || errors.Is(noErr, errPolyAskLimit)
+						if !legSucceeded(fbRes, fbErr, tradePick.Qty) || polyAskBlocked {
 							ordered = false
 							serialBlockReason = "fb_order_failed_poly_not_sent"
+							if polyAskBlocked {
+								serialBlockReason = "fb_poly_serial_price_limit"
+							}
 							blockedAt = time.Now()
-							serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_sent": false}
+							serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_error": errorText(polySerialErr(yesErr, noErr, tradePick.No.Platform, tradePick.Yes.Platform)), "poly_sent": false}
 						}
 					}
 				}
@@ -440,7 +472,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			hit.DryRun = false
 			hit.ExtData = ExtDataJSON(fp.SizeCheck.Snapshot, predBookSnap, audit)
 			serialPersist := persist
-			serialPersist.SkipUnsentOrders = true
+			serialPersist.SkipUnsentOrders = false
 			SaveGrabHitAsync(serialPersist, mapKey, hit)
 			go NotifyGrab(ctx, mapKey, hit)
 		} else {
@@ -485,4 +517,21 @@ func (r *Runner) grabOneBacktest(outcomeID uint) {
 			YesFill: fp.Qty, NoFill: fp.Qty,
 		})
 	}
+}
+
+func serialMaxCost(ops *watchgroup.Ops) float64 {
+	if ops != nil && ops.FBPolySerialMaxCost != nil {
+		return ops.FBPolySerialMaxCost()
+	}
+	return 1.01
+}
+
+func polySerialErr(yesErr, noErr error, yesPlatform, noPlatform string) error {
+	if strings.EqualFold(yesPlatform, appcommon.PlatformPolymarket) {
+		return yesErr
+	}
+	if strings.EqualFold(noPlatform, appcommon.PlatformPolymarket) {
+		return noErr
+	}
+	return nil
 }

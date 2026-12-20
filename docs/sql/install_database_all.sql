@@ -1342,6 +1342,7 @@ CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
       WHEN 'fb_sale_check_failed' THEN 'FB 开盘状态查询失败'
       WHEN 'fb_sale_closed' THEN 'FB 已封盘'
       WHEN 'fb_order_failed_poly_not_sent' THEN 'FB 下单未成功，未继续下 POLY'
+      WHEN 'fb_poly_serial_price_limit' THEN 'FB 成交价与 POLY 最新卖一相加达到串行阈值，未下 POLY'
       WHEN 'fb_poly_jump_short_window' THEN 'Poly 卖一短周期价格突变，冷却中'
       WHEN 'fb_poly_jump_long_window' THEN 'Poly 卖一长周期价格突变，冷却中'
       WHEN 'fb_poly_jump_rest_difference' THEN 'Poly REST 卖一与发现机会时价格差异过大'
@@ -1427,9 +1428,17 @@ SELECT
 FROM arb_binary_opportunity o
 WHERE JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent')
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit')
       AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id;
 
 SET FOREIGN_KEY_CHECKS = 1;
 -- done
+
+-- FB/POLY serial threshold and scheduled leg repair
+INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
+VALUES ('fb_poly_serial_max_cost', 1.01, 'DECIMAL', 'FB成交价 + POLY最新ask严格小于该值', 1), ('fb_poly_leg_repair_threshold', 0.99, 'DECIMAL', '补腿挂单价 = 阈值 - 已成交腿实际成交均价', 1)
+ON DUPLICATE KEY UPDATE description=VALUES(description), status=VALUES(status);
+INSERT INTO bot_schedule_config (module, task_name, interval_seconds, exe_sort, concurrency, description, is_enabled, is_strategy_enabled, is_primary_machine_run)
+VALUES ('less_one', 'fb_poly_leg_repair', 15, 80, 1, 'FB/POLY单腿补腿', 1, 1, 1)
+ON DUPLICATE KEY UPDATE interval_seconds=VALUES(interval_seconds), is_enabled=VALUES(is_enabled), is_strategy_enabled=VALUES(is_strategy_enabled), is_primary_machine_run=VALUES(is_primary_machine_run);

@@ -1,0 +1,183 @@
+package legrepair
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
+	httpentity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/entity"
+	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
+	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
+)
+
+const (
+	TaskName         = "fb_poly_leg_repair"
+	thresholdKey     = "fb_poly_leg_repair_threshold"
+	defaultThreshold = 0.99
+	repairType       = "LEG_REPAIR"
+)
+
+type Sync struct {
+	orders     persistentrepo.ArbBinaryOrderRepo
+	accounts   persistentrepo.AccountRepo
+	thresholds persistentrepo.ConfigStrategyThresholdRepo
+	poly       httprepo.PolymarketRepo
+}
+
+func NewSync(orders persistentrepo.ArbBinaryOrderRepo, accounts persistentrepo.AccountRepo, thresholds persistentrepo.ConfigStrategyThresholdRepo, poly httprepo.PolymarketRepo) *Sync {
+	return &Sync{orders: orders, accounts: accounts, thresholds: thresholds, poly: poly}
+}
+
+func (s *Sync) Run(ctx context.Context) {
+	if s == nil || s.orders == nil || s.poly == nil {
+		return
+	}
+	creds, ok := s.loadCreds(ctx)
+	if !ok {
+		return
+	}
+	s.syncPending(ctx, creds)
+	threshold := s.threshold(ctx)
+	rows, err := s.orders.ListByStrategyType(ctx, "BINARY_YES_NO")
+	if err != nil {
+		notification.SendErrorLog(ctx, "fb_poly_leg_repair-list", zap.Error(err))
+		return
+	}
+	groups := make(map[string][]*persistententity.ArbBinaryOrder)
+	for _, row := range rows {
+		if row == nil || row.IsSim != 0 || row.OrderTrigger != persistententity.OrderTriggerLocal || row.StrategyMode != persistententity.StrategyModeWSTaker {
+			continue
+		}
+		groups[row.ArbOppNo] = append(groups[row.ArbOppNo], row)
+	}
+	for source, legs := range groups {
+		s.repairGroup(ctx, source, legs, threshold, creds)
+	}
+}
+
+func (s *Sync) threshold(ctx context.Context) float64 {
+	if s.thresholds != nil {
+		row, err := s.thresholds.FindOne(ctx, nil, map[string]interface{}{"config_key = ?": thresholdKey, "status = ?": 1}, "")
+		if err == nil && row.ConfigValue.InexactFloat64() > 0 {
+			return row.ConfigValue.InexactFloat64()
+		}
+	}
+	return defaultThreshold
+}
+
+func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persistententity.ArbBinaryOrder, threshold float64, cred broker.PolyCreds) {
+	if strings.TrimSpace(source) == "" || len(legs) != 2 {
+		return
+	}
+	var filled, empty *persistententity.ArbBinaryOrder
+	for _, row := range legs {
+		if row.TradeQty.IsPositive() && terminal(row.Status) {
+			filled = row
+		}
+		if row.TradeQty.IsZero() && (row.Status == "NO_FILL" || row.Status == "ERROR" || row.Status == "PENDING") {
+			empty = row
+		}
+	}
+	if filled == nil || empty == nil || !strings.EqualFold(filled.Platform, appcommon.PlatformFB) || !strings.EqualFold(empty.Platform, appcommon.PlatformPolymarket) {
+		return
+	}
+	px := filled.TradePrice.InexactFloat64()
+	if px <= 0 {
+		return
+	}
+	price := threshold - px
+	qty := math.Min(filled.TradeQty.InexactFloat64(), empty.Qty.InexactFloat64())
+	if price <= 0.001 || price >= 0.999 || qty <= 0 {
+		return
+	}
+	repair := &persistententity.ArbBinaryOrder{
+		StrategyType: repairType, StrategyMode: persistententity.StrategyModeWSTaker,
+		ArbOppNo: fmt.Sprintf("leg-repair-%d", empty.ID), MapKey: empty.MapKey, SideNo: empty.SideNo,
+		Platform: appcommon.PlatformPolymarket, PlatformMarketOutcomeID: empty.PlatformMarketOutcomeID, TokenID: empty.TokenID,
+		ClientOrderID: fmt.Sprintf("leg-repair-%d", empty.ID), Side: empty.Side, Action: "BUY",
+		Price: decimal.NewFromFloat(price).Round(8), Qty: decimal.NewFromFloat(qty).Round(8), Status: "PENDING",
+		OrderTrigger: persistententity.OrderTriggerLocal, IsSim: 0, SentAt: time.Now(), ErrMsg: fmt.Sprintf("source=%s threshold=%g filled_price=%g", source, threshold, px),
+	}
+	claimed, err := s.orders.ClaimRepair(ctx, source, filled.ID, empty.ID, repair)
+	if err != nil || !claimed {
+		return
+	}
+	req := httpentity.PlaceOrderReq{TokenID: empty.TokenID, LimitPrice: strconv.FormatFloat(price, 'f', 4, 64), LimitSize: strconv.FormatFloat(qty, 'f', 4, 64), Side: "BUY", OrderType: "GTC", PostOnly: true, IsMarket: false, NegRisk: false}
+	resp, err := s.poly.PlaceOrder(ctx, req, cred.Account)
+	if err != nil || resp == nil || strings.TrimSpace(resp.OrderID) == "" {
+		msg := "supplement order failed"
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		_ = s.orders.UpdateFill(ctx, repair.ID, 0, 0, 0, "ERROR", msg)
+		return
+	}
+	_ = s.orders.UpdateFromHedgeAck(ctx, repair.ID, 0, 0, price, "PENDING", "", strings.TrimSpace(resp.OrderID), repair.ClientOrderID)
+}
+
+func (s *Sync) syncPending(ctx context.Context, cred broker.PolyCreds) {
+	rows, err := s.orders.ListByStrategyType(ctx, repairType)
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if row == nil || terminal(row.Status) || strings.TrimSpace(row.PlatformOrderID) == "" {
+			continue
+		}
+		detail, err := s.poly.GetOrderById(ctx, httpentity.GetOrderReq{OrderID: row.PlatformOrderID}, cred.Account)
+		if err != nil || detail == nil {
+			continue
+		}
+		fill := parse(detail.Order.SizeMatched)
+		status := strings.ToUpper(strings.TrimSpace(string(detail.Order.Status)))
+		if status == "FILLED" || status == "MATCHED" {
+			status = "FILLED"
+		} else if status == "CANCELED" || status == "CANCELLED" || status == "EXPIRED" || status == "FAILED" || status == "REJECTED" {
+			status = "NO_FILL"
+		} else {
+			status = "PENDING"
+		}
+		_ = s.orders.UpdateFill(ctx, row.ID, fill, 0, row.Price.InexactFloat64(), status, "")
+	}
+}
+
+func (s *Sync) loadCreds(ctx context.Context) (broker.PolyCreds, bool) {
+	if s.accounts == nil {
+		return broker.PolyCreds{}, false
+	}
+	_, list, err := s.accounts.List(ctx, nil, map[string]interface{}{"platform = ?": appcommon.PlatformPolymarket, "status = ?": "ACTIVE"}, "id asc", "")
+	if err != nil || len(list) == 0 {
+		return broker.PolyCreds{}, false
+	}
+	a := list[0]
+	d := func(v *string) string {
+		if v == nil {
+			return ""
+		}
+		return *v
+	}
+	acc := httpentity.PolymarketAccount{APIKey: d(a.APIKey), APISecret: d(a.APISecretEnc), APIPassphrase: d(a.APIPassphraseEnc), EOAAddress: d(a.EoaAddress), ProxyAddress: d(a.ProxyAddress), PrivateKey: d(a.PrivateKeyEnc)}
+	if a.SignatureType != nil {
+		acc.SignatureType = *a.SignatureType
+	}
+	acc.UseMagicAccount = a.UseMagicAccount != 0
+	return broker.PolyCreds{Account: acc, OK: acc.APIKey != "" && acc.PrivateKey != ""}, acc.APIKey != "" && acc.PrivateKey != ""
+}
+
+func terminal(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "FILLED", "PARTIAL", "NO_FILL", "ERROR":
+		return true
+	}
+	return false
+}
+func parse(s string) float64 { v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64); return v }

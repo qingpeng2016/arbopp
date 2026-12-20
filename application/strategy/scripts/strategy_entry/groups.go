@@ -34,14 +34,15 @@ type creds struct {
 }
 
 const (
-	TaskName                = "strategy_entry"
-	defaultMaxGroups        = 50
-	thresholdMaxCost        = "binary_yes_no_max_cost"
-	thresholdMaxOrderQty    = "max_order_qty"
-	thresholdFBMinStake     = "fb_min_stake"
-	thresholdMaxOrderAmount = "max_order_amount"
-	threshold1X2YesMax      = "1x2_yes_triple_max_cost"
-	threshold1X2NoMax       = "1x2_no_triple_max_cost"
+	TaskName                     = "strategy_entry"
+	defaultMaxGroups             = 50
+	thresholdMaxCost             = "binary_yes_no_max_cost"
+	thresholdMaxOrderQty         = "max_order_qty"
+	thresholdFBMinStake          = "fb_min_stake"
+	thresholdFBPolySerialMaxCost = "fb_poly_serial_max_cost"
+	thresholdMaxOrderAmount      = "max_order_amount"
+	threshold1X2YesMax           = "1x2_yes_triple_max_cost"
+	threshold1X2NoMax            = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
 	thresholdPredictSlippage      = "predict_polymarket_sxbet_slippage_bps"
 	thresholdFillShareMismatchPct = "fill_share_mismatch_pct"
@@ -51,6 +52,7 @@ const (
 	thresholdGlobalFireLock      = "strategy_global_fire_lock_enabled"
 	thresholdFireMinIntervalSec  = "strategy_fire_min_interval_sec"
 	defaultMaxCost               = 0.95
+	defaultFBPolySerialMaxCost   = 1.01
 	default1X2YesMax             = 0.95
 	default1X2NoMax              = 1.90
 	defaultMaxOrderQty           = 200.0
@@ -69,7 +71,6 @@ const (
 
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
-	repair                repairLimits
 	MaxCost               float64
 	MaxOrderQty           float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
 	OneX2YesMax           float64
@@ -77,7 +78,8 @@ type Params struct {
 	PredictSlippage       float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
 	FillShareMismatchPct  float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount         int64   // 进程实盘下单次数上限；≤0 不限制
-	FBMinStake            float64 // FB 最小本金，美元。下单时 ×6.6 换成人民币。0=代码默认 10 美元
+	FBMinStake            float64
+	FBPolySerialMaxCost   float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
 	MaxOrderAmount        float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
 	SimOrdersEnabled      bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
 	GlobalFireLockEnabled bool    // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
@@ -89,6 +91,7 @@ type Params struct {
 func defaultParams() Params {
 	return Params{
 		MaxCost:              defaultMaxCost,
+		FBPolySerialMaxCost:  defaultFBPolySerialMaxCost,
 		MaxOrderQty:          defaultMaxOrderQty,
 		OneX2YesMax:          default1X2YesMax,
 		OneX2NoMax:           default1X2NoMax,
@@ -146,17 +149,11 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p.MaxCost = e.threshold(ctx, thresholdMaxCost)
 	p.MaxOrderQty = e.threshold(ctx, thresholdMaxOrderQty)
 	p.FBMinStake = e.threshold(ctx, thresholdFBMinStake)
-	p.MaxOrderAmount = e.threshold(ctx, thresholdMaxOrderAmount)
-	if e.threshold(ctx, "fb_poly_repair_enabled") == 1 {
-		p.repair = repairLimits{
-			lossUSD:     e.threshold(ctx, "fb_poly_repair_max_loss_usd"),
-			slip:        e.threshold(ctx, "fb_poly_repair_max_slip"),
-			notionalUSD: e.threshold(ctx, "fb_poly_repair_max_notional_usd"),
-		}
-		if p.MaxOrderAmount > 0 {
-			p.repair.notionalUSD = min(p.repair.notionalUSD, p.MaxOrderAmount)
-		}
+	if v := e.threshold(ctx, thresholdFBPolySerialMaxCost); v > 0 {
+		p.FBPolySerialMaxCost = v
 	}
+	p.MaxOrderAmount = e.threshold(ctx, thresholdMaxOrderAmount)
+
 	p.OneX2YesMax = e.threshold(ctx, threshold1X2YesMax)
 	p.OneX2NoMax = e.threshold(ctx, threshold1X2NoMax)
 	if v := e.threshold(ctx, thresholdPredictSlippage); v > 0 {
