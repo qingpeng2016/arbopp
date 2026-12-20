@@ -105,6 +105,9 @@ func canonicalOutcomeNorm(platform, team, polySlug string) string {
 		}
 	}
 	n := normalizeTeam(team)
+	// Kalshi outcome labels commonly include the result suffix (for example
+	// "Leverkusen wins").  Canonical outcome keys identify the team only.
+	n = strings.TrimSuffix(strings.TrimSuffix(n, "_wins"), "_win")
 	// SX 1X2 平局盘标题为 "Tie vs Not tie"，归一后是 tie；与 Poly/Predict 的 draw 对齐。
 	if n == "draw" || n == "tie" {
 		return "draw"

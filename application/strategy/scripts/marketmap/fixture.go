@@ -737,6 +737,8 @@ var fixtureWeakNameTokens = map[string]struct{}{
 
 func foldFixtureName(name string) string {
 	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(strings.ToLower(name), "hawai'i", "hawaii")
+	name = strings.ReplaceAll(name, "hawai’", "hawai")
 	var b strings.Builder
 	b.Grow(len(name))
 	for _, r := range name {

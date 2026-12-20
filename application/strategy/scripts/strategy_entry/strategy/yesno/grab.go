@@ -330,12 +330,20 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	serialBlockReason := ""
 	serialBlockCode := ""
 	serialBlockDetail := map[string]any{}
+	prefireBlockReason := ""
+	prefireBlockDetail := map[string]any{}
 	releaseRejectedFB := false
 	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !tradeMock {
+		hasFB := strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) || strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB)
+		if hasFB {
+			prefireBlockReason = FBSaleCheck(&r.w.Ops, prefireBlockDetail, tradePick.Yes, tradePick.No)
+		}
+	}
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
 			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 				ReleaseMapKeyFire(&r.w.Ops, mapKey)
@@ -466,6 +474,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		switch {
 		case !fbClosedAt.IsZero() && !selected:
 			reason = fbMarketClosedWaitingQuote
+		case selected && prefireBlockReason != "":
+			reason = prefireBlockReason
 		case !fp.SizeCheckOK:
 			reason = "size_check_failed"
 		case fp.mockOnly() && !simOn:
@@ -529,6 +539,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			"trigger_at_ms": start.UnixMilli(),
 		}
 		SetOrderBlockAudit(audit, reason, detail)
+		if selected && prefireBlockReason != "" {
+			audit["fb_sale_check"] = prefireBlockDetail
+		}
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource
 		}

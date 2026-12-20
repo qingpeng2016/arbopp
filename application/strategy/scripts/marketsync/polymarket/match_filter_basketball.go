@@ -57,6 +57,9 @@ func basketballIsMoneyline(m *httpentity.Market) bool {
 	if polyQuestionLooksLikeHandicap(q) || polyQuestionLooksLikeTotal(q) {
 		return false
 	}
+	if strings.Contains(q, "draw") || strings.Contains(q, "tie") {
+		return false
+	}
 	return polyQuestionHasVs(q)
 }
 

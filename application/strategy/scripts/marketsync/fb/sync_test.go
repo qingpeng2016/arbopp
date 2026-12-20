@@ -68,11 +68,11 @@ func (w *memoryWriter) PriorityFixtureIDs(_ context.Context, _, _ string, _ int)
 
 func TestMarketSyncWithFBResponses(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		detailError          bool
-		detailLimited        bool
-		missingSnapshot      bool
-		detailInaccessible   bool
+		name               string
+		detailError        bool
+		detailLimited      bool
+		missingSnapshot    bool
+		detailInaccessible bool
 	}{
 		{name: "records fixtures and decimal odds"},
 		{name: "detail failure skips stale reconciliation", detailError: true},
@@ -194,7 +194,7 @@ func TestMarketSyncWithFBResponses(t *testing.T) {
 	}
 }
 
-func TestGetSessionRejectsDifferentAppHost(t *testing.T) {
+func TestGetSessionAcceptsSessionSpecificAppHost(t *testing.T) {
 	client, err := fbhttp.New("https://token.example/token", "https://app.example", &http.Client{Transport: roundTripper(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "token.example" {
 			t.Errorf("unexpected request to %s", req.URL.Host)
@@ -205,7 +205,7 @@ func TestGetSessionRejectsDifferentAppHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	session, err := client.GetSession(t.Context())
-	if err == nil || session.Token != "" {
-		t.Fatal("unexpected APP API address must reject the session")
+	if err != nil || session.Token != "test-token" || session.ServerInfo.APIServerAddress != "https://other.example" {
+		t.Fatalf("session-specific APP API address should be accepted: session=%+v err=%v", session, err)
 	}
 }

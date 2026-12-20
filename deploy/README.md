@@ -23,16 +23,16 @@ chmod +x deploy-service.sh deploy-backend.sh
 | `SXBET` | `NODE_SXBET_HOST` | `--node=SXBET` | 同 ALL |
 | 省略节点 | 同 `ALL` | `--node=ALL` | 同 `ALL` |
 
-单机 ALL 示例（`ubuntu@54.170.28.253`，密钥 `~/.ssh/id_rsa`）：
+单机 ALL 示例（`ubuntu@54.95.66.116`，密钥 `~/.ssh/id_rsa`）：
 
 ```bash
-# .deploy.env: NODE_ALL_HOST=54.170.28.253 NODE_ALL_SSH_KEY=~/.ssh/id_rsa
+# .deploy.env: NODE_ALL_HOST=54.95.66.116 NODE_ALL_SSH_KEY=~/.ssh/id_rsa
 DEPLOY_UPLOAD_CONF=1 ./deploy-service.sh v2 deploy ALL   # 上传本机 conf/test.conf.yaml
-./deploy-service.sh v2 deploy ALL                        # 仅用 git 里 conf/test.conf.yaml，默认 54.170.28.253
+./deploy-service.sh v2 deploy ALL                        # 仅用 git 里 conf/test.conf.yaml，默认 54.95.66.116
 ./deploy-service.sh v4 deploy ALL 52.17.235.178         # 爱尔兰 Poly 延迟测试
 ./deploy-service.sh v4 deploy ALL 54.95.66.116         # 东京（当前 FB+策略）
 # 远端: go run main.go --run_conf=test --run_bot=true --node=ALL
-# 等价 SSH: ssh -i ~/.ssh/id_rsa ubuntu@54.170.28.253
+# 等价 SSH: ssh -i ~/.ssh/id_rsa ubuntu@54.95.66.116
 ```
 
 - 爱尔兰 Poly + 东京 Predict（**relay 私网**）：`docs/sql/node_route_install_2node_ie_jp_private.sql`
