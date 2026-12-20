@@ -11,6 +11,9 @@ type LegTiming struct {
 type SendResult struct {
 	Pending bool // 已提交但结果未明；即使有部分成交也不能按终态处理。
 	Fill    float64
+	// TradePrice is the accepted execution price in strategy probability terms.
+	// FB derives it from the accepted decimal odds (1 / odds).
+	TradePrice float64
 	// OrderedQty 本腿实际下出的份额。FB 本金取整后小于策略 qty 时用它判成交，避免整注吃满仍被记成 PARTIAL。0 表示沿用策略 qty。
 	OrderedQty      float64
 	PlatformOrderID string // Poly orderID / Predict orderHash / SX orderId

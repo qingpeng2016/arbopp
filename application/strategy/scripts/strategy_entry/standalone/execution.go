@@ -10,14 +10,12 @@ import (
 
 type WatchExecution struct {
 	Outcomes      []persistententity.MarketOutcome
-	CanTradeLocal func(string) bool
 	SendLocal     watchgroup.LocalLegSender
 	BeginTimeline func(int64)
 	EndTimeline   func()
 }
 
 func (w *WatchExecution) Bind(ops *watchgroup.Ops) {
-	ops.CanTrade = w.CanTradeLocal
 	ops.SendOnOutcome = w.send
 	ops.WithFireArbID = w.withFire
 	ops.ResolveFireOpportunity = nil

@@ -90,16 +90,6 @@ func (r *Runtime) Stop() {
 	r.profile.Store(nil)
 }
 
-func (r *Runtime) CanTrade(platform string, local func(string) bool) bool {
-	if guard := r.Guard(); guard != nil && !guard.Allow(platform) {
-		return false
-	}
-	if prof := r.Profile(); prof != nil && !prof.IsLocalPlatform(platform) {
-		return r.Hub() != nil && prof.EdgeForPlatform(platform) != nil
-	}
-	return local(platform)
-}
-
 func (r *Runtime) MayInitiate(platform string) bool {
 	prof := r.Profile()
 	return prof == nil || prof.MayInitiateArb(platform)

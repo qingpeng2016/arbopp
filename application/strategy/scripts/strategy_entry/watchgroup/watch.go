@@ -44,19 +44,12 @@ type Ops struct {
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。
 	FillShareMismatchPct func() float64
 	TradeFee             func(platform, category, sub string) float64
-	CanTrade             func(platform string) bool
 	// MapKeyHasOpenOrders 未终态订单阻塞（内存，reconcile 刷库）。
 	MapKeyHasOpenOrders func(mapKey string) bool
 	// TryAcquireMapKeyFire Fire 前占 map_key；false=仍有未终态或已被其它协程占用。
 	TryAcquireMapKeyFire func(mapKey string) bool
 	// ReleaseMapKeyFire 占 map_key 后未发单时释放。
 	ReleaseMapKeyFire func(mapKey string)
-	// GlobalFireLockEnabled 全进程仅一笔 Fire（config strategy_global_fire_lock_enabled）。
-	GlobalFireLockEnabled func() bool
-	TryAcquireGlobalFire  func() bool
-	ReleaseGlobalFire     func()
-	// TryReserveFireInterval 全进程两次 Fire 最小间隔（秒）；false=冷却中。
-	TryReserveFireInterval func() bool
 	// NoteOpenOrdersWritten 实盘落单后立刻记入内存。
 	NoteOpenOrdersWritten func(mapKey string)
 	// TryConsumeOrderSlot 实盘 Fire 前占坑（模拟盘 Entry 侧恒 true）；false=已达 max_order_count。

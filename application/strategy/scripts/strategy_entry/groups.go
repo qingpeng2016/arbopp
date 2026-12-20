@@ -49,8 +49,6 @@ const (
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
 	thresholdMaxOrderCount       = "max_order_count"
 	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
-	thresholdGlobalFireLock      = "strategy_global_fire_lock_enabled"
-	thresholdFireMinIntervalSec  = "strategy_fire_min_interval_sec"
 	defaultMaxCost               = 0.95
 	defaultFBPolySerialMaxCost   = 1.01
 	default1X2YesMax             = 0.95
@@ -71,20 +69,18 @@ const (
 
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
-	MaxCost               float64
-	MaxOrderQty           float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
-	OneX2YesMax           float64
-	OneX2NoMax            float64
-	PredictSlippage       float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
-	FillShareMismatchPct  float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
-	MaxOrderCount         int64   // 进程实盘下单次数上限；≤0 不限制
-	FBMinStake            float64
-	FBPolySerialMaxCost   float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
-	MaxOrderAmount        float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
-	SimOrdersEnabled      bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
-	GlobalFireLockEnabled bool    // 全进程仅允许一笔 Fire（含 FB 模拟），避免多场次抢同一 executor
-	FireMinIntervalSec    float64 // 两次 Fire 最小间隔（秒）；0=不限制
-	fees                  map[string]float64
+	MaxCost              float64
+	MaxOrderQty          float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
+	OneX2YesMax          float64
+	OneX2NoMax           float64
+	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
+	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
+	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
+	FBMinStake           float64
+	FBPolySerialMaxCost  float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
+	MaxOrderAmount       float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
+	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	fees                 map[string]float64
 }
 
 // defaultParams 库里没有门槛时用的默认值。体育吃单系数按两家现行价目。
@@ -174,12 +170,6 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	}
 	if row, ok := e.thresholdRow(ctx, thresholdStrategySimOrders); ok {
 		p.SimOrdersEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
-	}
-	if row, ok := e.thresholdRow(ctx, thresholdGlobalFireLock); ok {
-		p.GlobalFireLockEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
-	}
-	if row, ok := e.thresholdRow(ctx, thresholdFireMinIntervalSec); ok {
-		p.FireMinIntervalSec = thresholdNonNegative(row.ConfigValue)
 	}
 	p.fees = e.loadFees(ctx, p.fees)
 	return p

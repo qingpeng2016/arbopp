@@ -19,7 +19,7 @@ func (w *watch) bindExecution() {
 		return
 	}
 	execution := &standalone.WatchExecution{
-		Outcomes: w.Outcomes, CanTradeLocal: w.canTradeLocal,
+		Outcomes: w.Outcomes,
 
 		BeginTimeline: w.beginFireTimeline, EndTimeline: w.endFireTimeline,
 	}
@@ -27,10 +27,6 @@ func (w *watch) bindExecution() {
 		execution.SendLocal = w.sendLocalLeg
 	}
 	execution.Bind(&w.Ops)
-}
-
-func (w *watch) canTradeLocal(platform string) bool {
-	return w.entry != nil && w.entry.canTradeLocalCreds(strings.ToUpper(strings.TrimSpace(platform)))
 }
 
 // sendLocalLeg is the shared exchange boundary for ALL and legs owned by this node.

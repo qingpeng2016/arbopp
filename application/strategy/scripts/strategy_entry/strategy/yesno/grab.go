@@ -52,7 +52,10 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxComb
 				token = polySide.YesToken
 			}
 			ask, askErr := provider.LatestPolyAsk(token)
-			fbPrice := SidePx(fbSide.Side, fbBuyYes)
+			fbPrice := fb.TradePrice
+			if !(fbPrice > 0) {
+				fbPrice = SidePx(fbSide.Side, fbBuyYes)
+			}
 			if askErr != nil || ask <= 0 || fbPrice+ask >= maxCombinedCost {
 				polyErr := errPolyAskLimit
 				if askErr != nil {
@@ -251,7 +254,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	openBlocked := r.blockingOpenOrders(mapKey)
 	simOn := SimOrdersEnabled(&r.w.Ops)
 
-	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、账号可用、Predict 费后份额盖得住内存簿）
+	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、Predict 费后份额盖得住内存簿）
 	var tradePick FilledPick
 	var tradeOK, tradeMock bool
 	r.recent.Prune(all[0].At)
@@ -261,9 +264,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			continue
 		}
 		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockPairKey(fp)].IsZero()) {
-			continue
-		}
-		if !mock && (!r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform)) {
 			continue
 		}
 		if yesOK, _, _ := fp.Yes.PredictFeeSharesFitBook(fp.YesBuyYes, fp.Qty); !yesOK {
@@ -285,8 +285,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	ordered := false
 	orderCapHit := false
 	lockBlocked := false
-	globalFireBlocked := false
-	fireIntervalBlocked := false
 	serialBlockReason := ""
 	serialBlockDetail := map[string]any{}
 	var blockedAt time.Time
@@ -294,79 +292,63 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && !openBlocked && ctx.Err() == nil {
-		if GlobalFireLockEnabled(&r.w.Ops) {
-			if !TryAcquireGlobalFire(&r.w.Ops) {
-				globalFireBlocked = true
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
+				ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				orderCapHit = true
 			} else {
-				defer ReleaseGlobalFire(&r.w.Ops)
-			}
-		}
-		if !globalFireBlocked {
-			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
-					ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					orderCapHit = true
-				} else if !TryReserveFireInterval(&r.w.Ops) {
-					fireIntervalBlocked = true
-					if tradeMock {
-						r.w.ReleaseMockFire()
-					} else {
-						ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					}
-				} else {
-					arbID = newArbID()
-					fireStart = time.Now()
-					sender := r.w.Ops.SendOnOutcome
-					if tradeMock {
-						sender = r.w.Ops.SendMockOnOutcome
-					}
-					fireFn := func() {
-						snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
-						yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, serialMaxCost(&r.w.Ops))
-						if r.w.Ops.FireTimeListJSON != nil {
-							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
-						}
-					}
-					triggerMs := start.UnixMilli()
-					if triggerMs <= 0 {
-						triggerMs = time.Now().UnixMilli()
-					}
-					if r.w.Ops.WithFireArbID != nil {
-						r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
-					} else {
-						fireFn()
-					}
-					fireEnd = time.Now()
-					r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
-					if tradeMock {
-						r.recent[fbMockPairKey(tradePick)] = tradePick.At
-						r.w.ReleaseMockFire()
-					} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
-						(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
-						// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
-						r.w.Ops.NoteOpenOrdersWritten(mapKey)
-					}
-					ordered = true
-					if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
-						fbRes, fbErr := yesRes, yesErr
-						if strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB) {
-							fbRes, fbErr = noRes, noErr
-						}
-						polyAskBlocked := errors.Is(yesErr, errPolyAskLimit) || errors.Is(noErr, errPolyAskLimit)
-						if !legSucceeded(fbRes, fbErr, tradePick.Qty) || polyAskBlocked {
-							ordered = false
-							serialBlockReason = "fb_order_failed_poly_not_sent"
-							if polyAskBlocked {
-								serialBlockReason = "fb_poly_serial_price_limit"
-							}
-							blockedAt = time.Now()
-							serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_error": errorText(polySerialErr(yesErr, noErr, tradePick.No.Platform, tradePick.Yes.Platform)), "poly_sent": false}
-						}
+				arbID = newArbID()
+				fireStart = time.Now()
+				sender := r.w.Ops.SendOnOutcome
+				if tradeMock {
+					sender = r.w.Ops.SendMockOnOutcome
+				}
+				fireFn := func() {
+					snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
+					yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, serialMaxCost(&r.w.Ops))
+					if r.w.Ops.FireTimeListJSON != nil {
+						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}
 				}
-			} else {
-				lockBlocked = true
+				triggerMs := start.UnixMilli()
+				if triggerMs <= 0 {
+					triggerMs = time.Now().UnixMilli()
+				}
+				if r.w.Ops.WithFireArbID != nil {
+					r.w.Ops.WithFireArbID(arbID, strategyTypeYesNo, triggerMs, fireFn)
+				} else {
+					fireFn()
+				}
+				fireEnd = time.Now()
+				r.noteFireLatency([]string{tradePick.Yes.Platform, tradePick.No.Platform}, fireStart)
+				if tradeMock {
+					r.recent[fbMockPairKey(tradePick)] = tradePick.At
+					r.w.ReleaseMockFire()
+				} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
+					(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
+					// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
+					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+				}
+				ordered = true
+				if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
+					fbRes, fbErr := yesRes, yesErr
+					if strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB) {
+						fbRes, fbErr = noRes, noErr
+					}
+					polyAskBlocked := errors.Is(yesErr, errPolyAskLimit) || errors.Is(noErr, errPolyAskLimit)
+					if !legSucceeded(fbRes, fbErr, tradePick.Qty) || polyAskBlocked {
+						ordered = false
+						serialBlockReason = "fb_order_failed_poly_not_sent"
+						if polyAskBlocked {
+							serialBlockReason = "fb_poly_serial_price_limit"
+						}
+						blockedAt = time.Now()
+						serialBlockDetail = map[string]any{"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID, "fb_error": errorText(fbErr), "poly_error": errorText(polySerialErr(yesErr, noErr, tradePick.No.Platform, tradePick.Yes.Platform)), "poly_sent": false}
+					}
+				}
 			}
+		} else {
+			lockBlocked = true
 		}
 	}
 	yesFill, noFill := yesRes.Fill, noRes.Fill
@@ -425,16 +407,10 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			reason = "mock_execution_unavailable"
 		case fp.mockOnly() && !r.recent[fbMockPairKey(fp)].IsZero():
 			reason = "mock_repeat"
-		case !fp.mockOnly() && (!r.canTrade(fp.Yes.Platform) || !r.canTrade(fp.No.Platform)):
-			reason = "account_unavailable"
 		case !yesFit || !noFit:
 			reason = "predict_fee_shares_gt_book"
 		case openBlocked:
 			reason = "non_terminal_orders"
-		case globalFireBlocked:
-			reason = "global_fire_lock_held"
-		case fireIntervalBlocked:
-			reason = "fire_min_interval"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
@@ -481,6 +457,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			go NotifyGrab(ctx, mapKey, hit)
 		} else {
 			SaveGrabHitAsync(persist, mapKey, hit)
+			if !r.w.Ops.BacktestMode && ShouldAlertBlockedReason(reason) {
+				go NotifyGrab(ctx, mapKey, hit)
+			}
 		}
 	}
 }

@@ -39,7 +39,6 @@ func TestGrabTripleSxbetPersistsWhenMapKeyLocked(t *testing.T) {
 			Ops: watchgroup.Ops{
 				StrategyParams:       func() (float64, float64) { return .94, 80 },
 				OneX2Limits:          func() (float64, float64) { return .94, 1.9 },
-				CanTrade:             func(string) bool { return true },
 				TryAcquireMapKeyFire: func(string) bool { return false },
 				OppRepo:              func() repository.ArbBinaryOpportunityRepo { return repo },
 				SendOnOutcome: func(int, bool, float64, float64, uint8) (watchgroup.SendResult, error) {

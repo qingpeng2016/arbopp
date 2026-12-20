@@ -21,7 +21,6 @@ type WatchExecution struct {
 	MapKey              string
 	Outcomes            []persistententity.MarketOutcome
 	Opportunities       OpportunityStore
-	CanTradeLocal       func(string) bool
 	SendLocal           watchgroup.LocalLegSender
 	BeginTimeline       func(int64)
 	EndTimeline         func()
@@ -33,15 +32,9 @@ type WatchExecution struct {
 }
 
 func (w *WatchExecution) Bind(ops *watchgroup.Ops) {
-	ops.CanTrade = w.canTrade
 	ops.SendOnOutcome = w.Send
 	ops.WithFireArbID = w.WithFire
 	ops.ResolveFireOpportunity = w.Opportunities.Resolve
-}
-
-func (w *WatchExecution) canTrade(platform string) bool {
-	platform = strings.ToUpper(strings.TrimSpace(platform))
-	return w.Runtime.CanTrade(platform, w.CanTradeLocal)
 }
 
 func (w *WatchExecution) Send(outcomeIndex int, buyYes bool, px, qty float64, relaySideNo uint8) (watchgroup.SendResult, error) {

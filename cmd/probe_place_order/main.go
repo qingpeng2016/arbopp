@@ -117,9 +117,6 @@ func main() {
 			TradeFee: func(platform, category, sub string) float64 {
 				return params.Fee(platform, category, sub)
 			},
-			CanTrade: func(platform string) bool {
-				return canTrade(platform, creds, poly, kalshi, predict, sxbet)
-			},
 		},
 	}
 
@@ -806,10 +803,6 @@ func loadCreds(ctx context.Context, repo persistentrepo.AccountRepo) activeCreds
 		}
 	}
 	return c
-}
-
-func canTrade(platform string, c activeCreds, poly httprepo.PolymarketRepo, kalshi httprepo.KalshiRepo, predict httprepo.PredictRepo, sxbet httprepo.SxbetRepo) bool {
-	return tradeBlockReason(platform, c, poly, kalshi, predict, sxbet) == ""
 }
 
 func tradeBlockReason(platform string, c activeCreds, poly httprepo.PolymarketRepo, kalshi httprepo.KalshiRepo, predict httprepo.PredictRepo, sxbet httprepo.SxbetRepo) string {

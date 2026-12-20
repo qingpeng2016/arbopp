@@ -13,6 +13,7 @@ func SimulateSend(px, qty float64) watchgroup.SendResult {
 	id := fmt.Sprintf("sim-%d", time.Now().UnixNano())
 	return watchgroup.SendResult{
 		Fill:            qty,
+		TradePrice:      px,
 		ClientOrderID:   id,
 		PlatformOrderID: id,
 	}

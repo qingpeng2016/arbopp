@@ -96,9 +96,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockTripleKey(p)].IsZero()) {
 			continue
 		}
-		if !mock && (!r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform)) {
-			continue
-		}
 		if !predictTripleBookOK(p) {
 			continue
 		}
@@ -115,83 +112,54 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ordered := false
 	orderCapHit := false
 	lockBlocked := false
-	globalFireBlocked := false
-	fireIntervalBlocked := false
-	fbSaleSkip := ""
-	prefireDetail := map[string]any{}
-	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && !openBlocked && ctx.Err() == nil {
-		if yesno.GlobalFireLockEnabled(&r.w.Ops) {
-			if !yesno.TryAcquireGlobalFire(&r.w.Ops) {
-				globalFireBlocked = true
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
+				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				orderCapHit = true
 			} else {
-				defer yesno.ReleaseGlobalFire(&r.w.Ops)
-			}
-		}
-		if !globalFireBlocked {
-			if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
-				if skip := yesno.FBSaleCheck(&r.w.Ops, prefireDetail, tradePick.Legs[0], tradePick.Legs[1], tradePick.Legs[2]); skip != "" {
-					fbSaleSkip = skip
-					blockedAt = time.Now()
-					if tradeMock {
-						r.w.ReleaseMockFire()
-					} else {
-						yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					}
-				} else if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
-					yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					orderCapHit = true
-				} else if !yesno.TryReserveFireInterval(&r.w.Ops) {
-					fireIntervalBlocked = true
-					if tradeMock {
-						r.w.ReleaseMockFire()
-					} else {
-						yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
-					}
-				} else {
-					arbID = yesno.NewArbID()
-					fireStart = time.Now()
-					strategyType := StrategyTypeYesTriple
-					if !tradePick.BuyYes {
-						strategyType = StrategyTypeNoTriple
-					}
-					sender := r.w.Ops.SendOnOutcome
-					if tradeMock {
-						sender = r.w.Ops.SendMockOnOutcome
-					}
-					fireFn := func() {
-						fills, fillErrs, sends = fireTriple(sender, tradePick)
-						if r.w.Ops.FireTimeListJSON != nil {
-							fireTimeListJSON = r.w.Ops.FireTimeListJSON()
-						}
-					}
-					triggerMs := start.UnixMilli()
-					if triggerMs <= 0 {
-						triggerMs = time.Now().UnixMilli()
-					}
-					if r.w.Ops.WithFireArbID != nil {
-						r.w.Ops.WithFireArbID(arbID, strategyType, triggerMs, fireFn)
-					} else {
-						fireFn()
-					}
-					fireEnd = time.Now()
-					r.noteFireLatency([]string{
-						tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
-					}, fireStart)
-					if tradeMock {
-						r.recent[fbMockTripleKey(tradePick)] = tradePick.At
-						r.w.ReleaseMockFire()
-					} else if r.w.Ops.NoteOpenOrdersWritten != nil {
-						r.w.Ops.NoteOpenOrdersWritten(mapKey)
-					}
-					ordered = true
+				arbID = yesno.NewArbID()
+				fireStart = time.Now()
+				strategyType := StrategyTypeYesTriple
+				if !tradePick.BuyYes {
+					strategyType = StrategyTypeNoTriple
 				}
-			} else {
-				lockBlocked = true
+				sender := r.w.Ops.SendOnOutcome
+				if tradeMock {
+					sender = r.w.Ops.SendMockOnOutcome
+				}
+				fireFn := func() {
+					fills, fillErrs, sends = fireTriple(sender, tradePick)
+					if r.w.Ops.FireTimeListJSON != nil {
+						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
+					}
+				}
+				triggerMs := start.UnixMilli()
+				if triggerMs <= 0 {
+					triggerMs = time.Now().UnixMilli()
+				}
+				if r.w.Ops.WithFireArbID != nil {
+					r.w.Ops.WithFireArbID(arbID, strategyType, triggerMs, fireFn)
+				} else {
+					fireFn()
+				}
+				fireEnd = time.Now()
+				r.noteFireLatency([]string{
+					tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
+				}, fireStart)
+				if tradeMock {
+					r.recent[fbMockTripleKey(tradePick)] = tradePick.At
+					r.w.ReleaseMockFire()
+				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
+					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+				}
+				ordered = true
 			}
+		} else {
+			lockBlocked = true
 		}
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
@@ -237,22 +205,14 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "mock_execution_unavailable"
 		case p.mockOnly() && !r.recent[fbMockTripleKey(p)].IsZero():
 			reason = "mock_repeat"
-		case !p.mockOnly() && (!r.canTrade(p.Legs[0].Platform) || !r.canTrade(p.Legs[1].Platform) || !r.canTrade(p.Legs[2].Platform)):
-			reason = "account_unavailable"
 		case !predOK:
 			reason = "predict_fee_shares_gt_book"
 		case openBlocked:
 			reason = "non_terminal_orders"
-		case globalFireBlocked:
-			reason = "global_fire_lock_held"
-		case fireIntervalBlocked:
-			reason = "fire_min_interval"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
 		case orderCapHit:
 			reason = "max_order_count_reached"
-		case fbSaleSkip != "" && selected:
-			reason = fbSaleSkip
 		default:
 			reason = "not_selected_for_order"
 		}
@@ -260,8 +220,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
 			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty, SkipReason: reason,
 		}
-		actualPrefireBlock := selected && fbSaleSkip != "" && reason == fbSaleSkip
-		if !r.recent[key].IsZero() && !actualPrefireBlock {
+		if !r.recent[key].IsZero() {
 			continue
 		}
 		r.recent[key] = p.At
@@ -273,12 +232,11 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			"blocked_at_ms": time.Now().UnixMilli(), "trigger_platform": platform,
 			"trigger_at_ms": start.UnixMilli(),
 		}
-		if actualPrefireBlock {
-			audit["risk_detail"] = prefireDetail
-			audit["blocked_at_ms"] = blockedAt.UnixMilli()
-		}
 		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, audit)
 		SaveGrabHitAsync(deps, mapKey, hit)
+		if !r.w.Ops.BacktestMode && yesno.ShouldAlertBlockedReason(reason) {
+			go NotifyGrab(ctx, mapKey, hit)
+		}
 	}
 }
 
@@ -383,11 +341,4 @@ func (r *Runner) grabOneBacktest() {
 	for _, p := range all {
 		SaveGrabHit(ctx, deps, mapKey, GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim})
 	}
-}
-
-func (r *Runner) canTrade(platform string) bool {
-	if r.w.Ops.CanTrade == nil {
-		return false
-	}
-	return r.w.Ops.CanTrade(platform)
 }

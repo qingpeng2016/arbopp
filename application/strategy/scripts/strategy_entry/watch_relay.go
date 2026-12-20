@@ -15,7 +15,6 @@ func (w *watch) bindDistributedExecution() {
 	execution := &distributed.WatchExecution{
 		Runtime: runtime, MapKey: w.MapKey, Outcomes: w.Outcomes,
 		Opportunities: distributed.OpportunityStore{Repo: w.entry.oppRepo},
-		CanTradeLocal: w.entry.canTradeLocalCreds,
 		SendLocal:     w.sendLocalLeg,
 		BeginTimeline: w.beginFireTimeline, EndTimeline: w.endFireTimeline,
 		RecordPreAPI: w.recordPreAPI, RecordRelayTerminal: w.recordRelayOutTerminal,

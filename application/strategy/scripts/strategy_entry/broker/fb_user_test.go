@@ -80,7 +80,7 @@ func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	if strings.Contains(err.Error(), "secret-token") {
 		t.Fatal("error leaked the token")
 	}
-	if len(posts) != 2 || posts[1] != "/v1/order/bet/singlePass" {
+	if len(posts) != 1 || posts[0] != "/v1/order/bet/singlePass" {
 		t.Fatalf("posts=%v", posts)
 	}
 }

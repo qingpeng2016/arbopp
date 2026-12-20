@@ -18,7 +18,7 @@ import (
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 )
 
-// SendFBUser 用内存里的 user-token 直接打报价和下单，不经过浏览器。
+// SendFBUser 用内存里的 user-token 直接提交下单，不经过下单前报价接口。
 func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity.MarketOutcome, buyYes bool, netQty, impliedProbPx float64, opts FBSendOpts) (watchgroup.SendResult, error) {
 	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
 	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
@@ -50,10 +50,6 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	if stake <= 0 {
 		return out, fmt.Errorf("fb stake from netQty=%.4f / odds=%.4f is zero", netQty, expectedOdds)
 	}
-	minOdds := opts.MinOdds
-	if minOdds <= 0 {
-		minOdds = math.Floor(expectedOdds*0.98*100) / 100
-	}
 	timeout := time.Duration(opts.DeadlineMS) * time.Millisecond
 	if timeout < 8*time.Second {
 		timeout = 8 * time.Second
@@ -61,27 +57,6 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	quoteBody := map[string]any{
-		"betMatchMarketList": []map[string]any{{
-			"matchId": fbCfg.MatchID, "marketId": fbCfg.MarketID, "type": fbCfg.Selection, "oddsType": 1,
-		}},
-		"languageType":   "CMN",
-		"isSelectSeries": false,
-	}
-	quote, err := fbUserPost(cctx, apiBase, token, "/v1/order/batchBetMatchMarketOfJumpLine", quoteBody)
-	if err != nil {
-		return out, err
-	}
-	if quote.Code != 0 || (quote.Success != nil && !*quote.Success) {
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(quote.reason(), fbCfg, oc, 0))
-	}
-	liveOdds, saleStatus := quote.firstOdds()
-	if saleStatus != 1 || !(liveOdds > 1) {
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("sale status %d", saleStatus), fbCfg, oc, liveOdds))
-	}
-	if minOdds > 1 && liveOdds+1e-6 < minOdds {
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(fmt.Sprintf("live odds %.2f < min_odds %.2f", liveOdds, minOdds), fbCfg, oc, liveOdds))
-	}
 	if opts.DryRun {
 		out.Fill = netQty
 		now := time.Now().UnixMilli()
@@ -95,7 +70,7 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 			"unitStake":  stake,
 			"oddsChange": 1,
 			"betOptionList": []map[string]any{{
-				"marketId": fbCfg.MarketID, "odds": liveOdds, "optionType": fbCfg.Selection, "oddsFormat": 1,
+				"marketId": fbCfg.MarketID, "odds": expectedOdds, "optionType": fbCfg.Selection, "oddsFormat": 1,
 			}},
 		}},
 	}
@@ -107,14 +82,17 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		return out, err
 	}
 	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
-		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(submitted.reason(), fbCfg, oc, liveOdds))
+		return out, fmt.Errorf("fb bet rejected: %s", fbReasonWithBoard(submitted.reason(), fbCfg, oc, expectedOdds))
 	}
 	orderID, st, acceptedOdds, acceptedStake := submitted.firstOrder()
 	if !(acceptedOdds > 1) {
-		acceptedOdds = liveOdds
+		acceptedOdds = expectedOdds
 	}
 	if acceptedStake <= 0 {
 		acceptedStake = stake
+	}
+	if acceptedOdds > 1 {
+		out.TradePrice = 1 / acceptedOdds
 	}
 	out.PlatformOrderID = orderID
 	var reason string

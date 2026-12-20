@@ -88,6 +88,12 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 			notification.FieldPair{Key: "leg" + strconv.Itoa(i+1) + "_ask", Value: strconv.FormatFloat(px, 'f', -1, 64)},
 		)
 	}
+	if yesno.ShouldAlertBlockedReason(hit.SkipOrderReason) {
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: yesno.BlockedReasonDescription(hit.SkipOrderReason)})
+		yesno.SendBlockedOpportunityAlert(ctx, fields)
+		return
+	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
 }
 

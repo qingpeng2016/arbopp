@@ -18,12 +18,20 @@ func blockedOpportunity(row *entity.ArbBinaryOpportunity) bool {
 		SelectedForOrder *bool  `json:"selected_for_order"`
 		Reason           string `json:"skip_order_reason"`
 	}
-	if json.Unmarshal([]byte(*row.ExtData), &ext) != nil || ext.Ordered == nil || *ext.Ordered ||
-		(ext.SelectedForOrder != nil && !*ext.SelectedForOrder) {
+	if json.Unmarshal([]byte(*row.ExtData), &ext) != nil || ext.Ordered == nil || *ext.Ordered || !blockedReason(ext.Reason) {
 		return false
 	}
-	return ext.Reason == "fb_sale_check_failed" || ext.Reason == "fb_sale_closed" ||
-		(ext.Reason == "fb_order_failed_poly_not_sent" || ext.Reason == "fb_poly_serial_price_limit")
+	return true
+}
+
+func blockedReason(reason string) bool {
+	switch reason {
+	case "fb_sale_check_failed", "fb_sale_closed", "fb_order_failed_poly_not_sent", "fb_poly_serial_price_limit",
+		"size_check_failed", "predict_fee_shares_gt_book", "non_terminal_orders", "map_key_lock_unavailable", "max_order_count_reached":
+		return true
+	default:
+		return false
+	}
 }
 
 // persistBlockedOpportunities copies the stored discovery snapshot atomically with its source row.
@@ -63,7 +71,6 @@ FROM arb_binary_opportunity o
 WHERE o.id IN ?
   AND JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit')
-      AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit', 'size_check_failed', 'predict_fee_shares_gt_book', 'non_terminal_orders', 'map_key_lock_unavailable', 'max_order_count_reached')
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id`, ids).Error
 }

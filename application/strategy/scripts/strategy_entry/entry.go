@@ -69,9 +69,6 @@ type Entry struct {
 	fireCooldown     map[string]time.Time // map_key → 冷却截止
 	mapKeyPinsMu     sync.Mutex
 	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
-	globalFireMu     sync.Mutex           // strategy_global_fire_lock_enabled：全进程串行 Fire
-	fireIntervalMu   sync.Mutex
-	lastFireAt       time.Time // strategy_fire_min_interval_sec：上次 Fire 完成时刻（进程内存）
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
@@ -182,26 +179,6 @@ func (e *Entry) sxbetAPIKey() string {
 		return ""
 	}
 	return strings.TrimSpace(e.sxbet.APIKey())
-}
-
-func (e *Entry) canTradeLocalCreds(platform string) bool {
-	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return e.FBUserSession().Ready()
-	}
-	if e.Params().SimOrdersEnabled {
-		return true
-	}
-	c := e.credsNow()
-	if strings.EqualFold(platform, appcommon.PlatformKalshi) {
-		return c.kalshiOK && e.kalshi != nil
-	}
-	if strings.EqualFold(platform, appcommon.PlatformPredict) {
-		return c.predictOK && e.predict != nil
-	}
-	if strings.EqualFold(platform, appcommon.PlatformSxbet) {
-		return c.sxbetOK && e.sxbet != nil
-	}
-	return c.polyOK && e.poly != nil
 }
 
 // Params 读当前门槛。比较卖一时直接拿这份，不再查库。
@@ -367,54 +344,6 @@ func (e *Entry) MapKeyHasOpenOrders(mapKey string) bool {
 	}
 	_, ok := v.(map[string]struct{})[mapKey]
 	return ok
-}
-
-// TryAcquireGlobalFire 全进程 Fire 互斥；未开启配置时恒 true。
-func (e *Entry) TryAcquireGlobalFire() bool {
-	if e == nil || !e.Params().GlobalFireLockEnabled {
-		return true
-	}
-	return e.globalFireMu.TryLock()
-}
-
-// ReleaseGlobalFire 与 TryAcquireGlobalFire 配对。
-func (e *Entry) ReleaseGlobalFire() {
-	if e == nil || !e.Params().GlobalFireLockEnabled {
-		return
-	}
-	e.globalFireMu.Unlock()
-}
-
-func (e *Entry) fireMinInterval() time.Duration {
-	if e == nil {
-		return 0
-	}
-	sec := e.Params().FireMinIntervalSec
-	if sec <= 0 {
-		return 0
-	}
-	return time.Duration(sec * float64(time.Second))
-}
-
-// TryReserveFireInterval 距上次 Fire 是否已满配置间隔；通过则更新内存中的上次 Fire 时刻。
-func (e *Entry) TryReserveFireInterval(now time.Time) bool {
-	if e == nil {
-		return true
-	}
-	d := e.fireMinInterval()
-	if d <= 0 {
-		return true
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	e.fireIntervalMu.Lock()
-	defer e.fireIntervalMu.Unlock()
-	if !e.lastFireAt.IsZero() && now.Sub(e.lastFireAt) < d {
-		return false
-	}
-	e.lastFireAt = now
-	return true
 }
 
 // TryAcquireMapKeyFire Fire 前原子占住 map_key（防并发 WS 在落库前连打）。

@@ -17,9 +17,8 @@ func TestLocalLegAndMissingRemoteRoute(t *testing.T) {
 	runtime.profile.Store(&noderoute.Profile{LocalPlatform: "PREDICT"})
 	calls := 0
 	w := WatchExecution{
-		Runtime:       runtime,
-		Outcomes:      []entity.MarketOutcome{{Platform: "PREDICT"}, {Platform: "POLYMARKET"}},
-		CanTradeLocal: func(string) bool { return true },
+		Runtime:  runtime,
+		Outcomes: []entity.MarketOutcome{{Platform: "PREDICT"}, {Platform: "POLYMARKET"}},
 		SendLocal: func(index int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 			calls++
 			if index != 0 || platform != "PREDICT" || !buyYes || px != 0.4 || qty != 5 {
@@ -30,9 +29,6 @@ func TestLocalLegAndMissingRemoteRoute(t *testing.T) {
 	}
 	var ops watchgroup.Ops
 	w.Bind(&ops)
-	if !ops.CanTrade("PREDICT") || ops.CanTrade("POLYMARKET") {
-		t.Fatal("expected local leg only with no relay routes")
-	}
 	local, err := ops.SendOnOutcome(0, true, 0.4, 5, 1)
 	if err != nil || local.Fill != 5 || local.RoutedPeer {
 		t.Fatalf("local result=%+v err=%v", local, err)

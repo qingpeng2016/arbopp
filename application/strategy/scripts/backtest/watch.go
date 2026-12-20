@@ -120,9 +120,6 @@ func newStrategyEntrySession(
 		TradeFee: func(platform, category, sub string) float64 {
 			return params.Fee(platform, category, sub)
 		},
-		CanTrade: func(platform string) bool {
-			return true
-		},
 		SendOnOutcome: func(outcomeIndex int, buyYes bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
 			return watchgroup.SendResult{Fill: qty}, nil
 		},

@@ -26,13 +26,11 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 		name        string
 		reason      string
 		maxOrderQty float64
-		canTrade    bool
 		lock        bool
 	}{
-		{name: "fires both legs", maxOrderQty: 80, canTrade: true, lock: true},
-		{name: "lock busy", reason: "map_key_lock_unavailable", maxOrderQty: 80, canTrade: true},
-		{name: "account unavailable", reason: "account_unavailable", maxOrderQty: 80, lock: true},
-		{name: "size check failed", reason: "size_check_failed", maxOrderQty: 0.01, canTrade: true, lock: true},
+		{name: "fires both legs", maxOrderQty: 80, lock: true},
+		{name: "lock busy", reason: "map_key_lock_unavailable", maxOrderQty: 80},
+		{name: "size check failed", reason: "size_check_failed", maxOrderQty: 0.01, lock: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -62,7 +60,6 @@ func TestGrabOnePolymarketSxbet(t *testing.T) {
 					},
 					Ops: watchgroup.Ops{
 						StrategyParams:       func() (float64, float64) { return .94, tt.maxOrderQty },
-						CanTrade:             func(string) bool { return tt.canTrade },
 						TryAcquireMapKeyFire: func(string) bool { return tt.lock },
 						OppRepo:              func() repository.ArbBinaryOpportunityRepo { return opps },
 						OrderRepo:            func() repository.ArbBinaryOrderRepo { return orders },

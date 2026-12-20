@@ -138,6 +138,7 @@ func SendFB(ctx context.Context, exec httprepo.FBExecutorRepo, oc *persistentent
 		if !(odds > 1) {
 			odds = expectedOdds
 		}
+		out.TradePrice = 1 / odds
 		stakeFill := resp.AcceptedStake
 		if stakeFill <= 0 {
 			stakeFill = stake

@@ -126,13 +126,6 @@ func (r *Runner) sideTop(outcomeIndex int) (Side, bool) {
 	return s.Side, ok
 }
 
-func (r *Runner) canTrade(platform string) bool {
-	if r.w.Ops.CanTrade == nil {
-		return false
-	}
-	return r.w.Ops.CanTrade(platform)
-}
-
 // blockingOpenOrders 该 map_key 仍有未终态单则阻塞新下单（只读内存，不查 DB）。
 func (r *Runner) blockingOpenOrders(mapKey string) bool {
 	return HasBlockingOpenOrders(&r.w.Ops, mapKey)
@@ -144,38 +137,6 @@ func SimOrdersEnabled(ops *watchgroup.Ops) bool {
 		return false
 	}
 	return ops.SimOrdersEnabled()
-}
-
-// GlobalFireLockEnabled 全进程 Fire 串行（config_strategy_threshold.strategy_global_fire_lock_enabled）。
-func GlobalFireLockEnabled(ops *watchgroup.Ops) bool {
-	if ops == nil || ops.GlobalFireLockEnabled == nil {
-		return false
-	}
-	return ops.GlobalFireLockEnabled()
-}
-
-// TryAcquireGlobalFire 开启配置时占全进程 Fire 锁；未开启恒 true。
-func TryAcquireGlobalFire(ops *watchgroup.Ops) bool {
-	if ops == nil || ops.TryAcquireGlobalFire == nil {
-		return true
-	}
-	return ops.TryAcquireGlobalFire()
-}
-
-// ReleaseGlobalFire 与 TryAcquireGlobalFire 配对。
-func ReleaseGlobalFire(ops *watchgroup.Ops) {
-	if ops == nil || ops.ReleaseGlobalFire == nil {
-		return
-	}
-	ops.ReleaseGlobalFire()
-}
-
-// TryReserveFireInterval 两次 Fire 最小间隔；未注入或未配置间隔时恒 true。
-func TryReserveFireInterval(ops *watchgroup.Ops) bool {
-	if ops == nil || ops.TryReserveFireInterval == nil {
-		return true
-	}
-	return ops.TryReserveFireInterval()
 }
 
 // HasBlockingOpenOrders 共享给 1X2：map_key 未终态订单阻塞（Ops 内存缓存；模拟盘不阻塞）。

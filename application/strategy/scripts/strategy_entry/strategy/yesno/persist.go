@@ -88,13 +88,65 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	}
 	if hit.SkipOrderReason == "fb_order_failed_poly_not_sent" || hit.SkipOrderReason == "fb_poly_serial_price_limit" {
 		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 串行下单未完成 POLY：本场已拦截", fields)
+		return
+	}
+	if ShouldAlertBlockedReason(hit.SkipOrderReason) {
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason", Value: hit.SkipOrderReason})
+		fields = append(fields, notification.FieldPair{Key: "skip_order_reason_desc", Value: BlockedReasonDescription(hit.SkipOrderReason)})
+		SendBlockedOpportunityAlert(ctx, fields)
 		return
 	}
 	if urgent {
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
 	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
+}
+
+// ShouldAlertBlockedReason 判断是否属于实际下单前拦截。候选未被选中不属于异常。
+func ShouldAlertBlockedReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	switch reason {
+	case "", "not_selected_for_order", "strategy_sim_disabled", "mock_execution_unavailable", "mock_repeat":
+		return false
+	default:
+		return true
+	}
+}
+
+func BlockedReasonDescription(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case "fb_sale_check_failed":
+		return "FB 开盘状态检查失败"
+	case "fb_sale_closed":
+		return "FB 已封盘"
+	case "fb_order_failed_poly_not_sent":
+		return "FB 下单失败，未继续下 POLY"
+	case "fb_poly_serial_price_limit":
+		return "FB 成交价与 POLY 最新卖一相加达到串行阈值"
+	case "size_check_failed":
+		return "下单份额、金额或盘口深度检查失败"
+	case "predict_fee_shares_gt_book":
+		return "手续费后所需份额超过当前盘口深度"
+	case "non_terminal_orders":
+		return "本场存在未终态订单"
+	case "map_key_lock_unavailable":
+		return "本场 map_key 下单锁被占用"
+	case "max_order_count_reached":
+		return "达到进程下单数量上限"
+	default:
+		return "下单前拦截：" + strings.TrimSpace(reason)
+	}
+}
+
+// SendBlockedOpportunityAlert 将真实下单前拦截发送到异常报警机器人。
+func SendBlockedOpportunityAlert(ctx context.Context, fields []notification.FieldPair) {
+	nm := notification.GetGlobalNotificationManager()
+	if nm == nil || !nm.IsAlertEnabled() {
+		return
+	}
+	_ = nm.SendErrorAlertWithOrder(ctx, "strategy_entry 机会被拦截", fields)
 }
 
 // EstProfitMaxQtyMinusCost 预计利润 = max(trade_qty) - Σtrade_amount - Σfee。

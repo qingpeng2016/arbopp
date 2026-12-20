@@ -1,5 +1,5 @@
 -- 下单前拦截的独立审计表：与原始机会 ID 一一关联，完整保留发现时盘口与检查现场。
--- 应用在写入机会的同一事务中写审计表；历史数据只回填已经选中下单、被 FB 开盘/行情突变/REST 风控拦截的机会。
+-- 应用在写入机会的同一事务中写审计表；普通候选淘汰不写入，实际下单前拦截均保留。
 CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
   opportunity_id BIGINT UNSIGNED NOT NULL COMMENT 'arb_binary_opportunity.id',
   opp_kind VARCHAR(32) NOT NULL,
@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS arb_binary_opportunity_blocked (
       WHEN 'fb_poly_rest_qty_limit' THEN '计划下单份额超过当前上限'
       WHEN 'fb_poly_rest_invalid_fee' THEN '复核手续费参数或预期兑付无效'
       WHEN 'fb_poly_rest_cost_limit' THEN '按实时盘口及最差可接受赔率重算后成本超限'
+      WHEN 'size_check_failed' THEN '下单份额、金额或盘口深度检查失败'
+      WHEN 'predict_fee_shares_gt_book' THEN '手续费后所需份额超过当前盘口深度'
+      WHEN 'non_terminal_orders' THEN '本场存在未终态订单，暂停继续开仓'
+      WHEN 'map_key_lock_unavailable' THEN '本场下单锁被占用'
+      WHEN 'max_order_count_reached' THEN '达到进程下单数量上限'
       ELSE CONCAT('其他下单前风控拦截：', skip_order_reason)
     END
   ) STORED COMMENT '风控拦截原因中文描述',
@@ -100,6 +105,5 @@ SELECT
 FROM arb_binary_opportunity o
 WHERE JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.ordered') = CAST('false' AS JSON)
       AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) = 'STRING'
-      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit')
-      AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.selected_for_order')), 'null'), 'true') = 'true'
+      AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(o.ext_data), o.ext_data, '{}'), '$.skip_order_reason')) IN ('fb_sale_check_failed', 'fb_sale_closed', 'fb_order_failed_poly_not_sent', 'fb_poly_serial_price_limit', 'size_check_failed', 'predict_fee_shares_gt_book', 'non_terminal_orders', 'map_key_lock_unavailable', 'max_order_count_reached')
 ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunity_id;
