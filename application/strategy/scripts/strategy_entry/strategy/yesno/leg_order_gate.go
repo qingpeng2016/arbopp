@@ -183,9 +183,9 @@ func applyLegOrderGates(chk OrderSizeCheckResult, specs []legGateSpec, amt Amoun
 	if !chk.OK || !(chk.Qty > 0) {
 		return chk
 	}
-	qty := chk.Qty
 	gateLegs := make([]map[string]any, 0, len(specs))
 	for _, leg := range specs {
+		qty := chk.qtyForPlatform(leg.side.Platform, chk.Qty)
 		r := leg.side.CheckLegOrderGate(leg.buyYes, qty, amt)
 		snap := r.Snapshot
 		if snap == nil {

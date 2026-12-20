@@ -87,6 +87,7 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				AmountLimits: lim.AmountLimits,
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
+				sizeInput.FBPolyEntryMaxShareMismatchPct = lim.FBPolyEntryMaxShareMismatchPct
 				sizeInput.AskSizes = []float64{yesSize, noSize}
 				sizeInput.PriceOnly = []bool{yes.QuoteWithoutSize(true), no.QuoteWithoutSize(false)}
 				sizeInput.LegMinQty = []float64{

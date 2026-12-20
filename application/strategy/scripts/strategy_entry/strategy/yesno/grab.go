@@ -2,6 +2,7 @@ package yesno
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -18,11 +19,15 @@ type Sender interface {
 }
 
 type PolyAskProvider interface {
-	LatestPolyAsk(tokenID string) (float64, error)
+	LatestPolyAsk(tokenID string) (price, size float64, err error)
 }
 
 // Fire 对 FB/Poly 先发 FB，确认成功后再发 Poly，其余组合并发发单。
 func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
+	return fire(snd, a, b, aBuyYes, bBuyYes, qty, 0, maxCombinedCost)
+}
+
+func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
 	if isFBPolyPair(a.Platform, b.Platform) {
 		fbSide, fbBuyYes, polySide, polyBuyYes := a, aBuyYes, b, bBuyYes
 		fbFirst := true
@@ -46,12 +51,14 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxComb
 			return
 		}
 		polyPx := SidePx(polySide.Side, polyBuyYes)
+		polyQty := qty
+		askDepth := 0.0
 		if provider, ok := snd.(PolyAskProvider); ok && maxCombinedCost > 0 {
 			token := polySide.NoToken
 			if polyBuyYes {
 				token = polySide.YesToken
 			}
-			ask, askErr := provider.LatestPolyAsk(token)
+			ask, size, askErr := provider.LatestPolyAsk(token)
 			fbPrice := fb.TradePrice
 			if !(fbPrice > 0) {
 				fbPrice = SidePx(fbSide.Side, fbBuyYes)
@@ -69,8 +76,19 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxComb
 				return
 			}
 			polyPx = ask
+			askDepth = size
 		}
-		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, polyPx, qty)
+		if plannedPolyQty > 0 {
+			if fb.Fill > 0 {
+				polyQty = fb.Fill
+			}
+			// FAK can take partial liquidity when depth falls below the valid planned size.
+			polyQty = math.Min(polyQty, math.Max(plannedPolyQty, askDepth))
+		}
+		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, polyPx, polyQty)
+		if plannedPolyQty > 0 && poly.OrderedQty == 0 {
+			poly.OrderedQty = polyQty
+		}
 		if fbFirst {
 			rb, errB = poly, polyErr
 		} else {
@@ -305,7 +323,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				}
 				fireFn := func() {
 					snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
-					yesRes, noRes, yesErr, noErr = Fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, serialMaxCost(&r.w.Ops))
+					yesRes, noRes, yesErr, noErr = fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, tradePick.SizeCheck.PolyQty, serialMaxCost(&r.w.Ops))
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}
@@ -506,7 +524,8 @@ func (r *Runner) grabOneBacktest(outcomeID uint) {
 		leg1, leg2 := r.snapPickLegs(fp)
 		SaveGrabHit(ctx, persist, mapKey, GrabHit{
 			Pick: fp, Leg1: leg1, Leg2: leg2, MaxCost: lim.MaxCost,
-			YesFill: fp.Qty, NoFill: fp.Qty,
+			YesFill: fp.SizeCheck.qtyForPlatform(fp.Yes.Platform, fp.Qty),
+			NoFill:  fp.SizeCheck.qtyForPlatform(fp.No.Platform, fp.Qty),
 		})
 	}
 }

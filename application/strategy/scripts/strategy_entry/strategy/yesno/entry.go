@@ -207,6 +207,9 @@ func (r *Runner) limits() Limits {
 	if r.w.Ops.FillShareMismatchPct != nil {
 		lim.FillShareMismatchPct = r.w.Ops.FillShareMismatchPct()
 	}
+	if r.w.Ops.FBPolyEntryMaxShareMismatchPct != nil {
+		lim.FBPolyEntryMaxShareMismatchPct = r.w.Ops.FBPolyEntryMaxShareMismatchPct()
+	}
 	lim.AmountLimits = AmountLimitsFromOps(&r.w.Ops)
 	return lim
 }
@@ -293,9 +296,9 @@ func (s outcomeSender) notifyLegDone(side Side, buyYes bool, px, qty float64, re
 		title+state, fields)
 }
 
-func (s outcomeSender) LatestPolyAsk(tokenID string) (float64, error) {
+func (s outcomeSender) LatestPolyAsk(tokenID string) (float64, float64, error) {
 	if s.r == nil || s.r.w == nil || s.r.w.Ops.LatestPolyAsk == nil {
-		return 0, errors.New("latest polymarket ask provider unavailable")
+		return 0, 0, errors.New("latest polymarket ask provider unavailable")
 	}
 	return s.r.w.Ops.LatestPolyAsk(tokenID)
 }

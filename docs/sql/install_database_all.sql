@@ -1450,9 +1450,10 @@ ON DUPLICATE KEY UPDATE opportunity_id=arb_binary_opportunity_blocked.opportunit
 SET FOREIGN_KEY_CHECKS = 1;
 -- done
 
--- FB/POLY serial threshold and scheduled leg repair
+-- FB/POLY serial thresholds and scheduled leg repair
 INSERT INTO config_strategy_threshold (config_key, config_value, value_type, description, status)
-VALUES ('fb_poly_serial_max_cost', 1.01, 'DECIMAL', 'FB成交价 + POLY最新ask严格小于该值', 1), ('fb_poly_leg_repair_threshold', 0.99, 'DECIMAL', '补腿挂单价 = 阈值 - 已成交腿实际成交均价', 1)
+VALUES ('fb_poly_serial_max_cost', 1.01, 'DECIMAL', 'FB成交价 + POLY最新ask严格小于该值', 1), ('fb_poly_leg_repair_threshold', 0.99, 'DECIMAL', '补腿挂单价 = 阈值 - 已成交腿实际成交均价', 1),
+  ('fb_poly_entry_max_share_mismatch_pct', 0.03, 'DECIMAL', 'FB/POLY 入场最大计划份额差比例，差额除以较大腿份额，0.03 表示 3%，0 表示要求份额相同', 1)
 ON DUPLICATE KEY UPDATE description=VALUES(description), status=VALUES(status);
 INSERT INTO bot_schedule_config (module, task_name, interval_seconds, exe_sort, concurrency, description, is_enabled, is_strategy_enabled, is_primary_machine_run)
 VALUES ('less_one', 'fb_poly_leg_repair', 15, 80, 1, 'FB/POLY单腿补腿', 1, 1, 1)

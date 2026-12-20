@@ -9,10 +9,11 @@ import (
 
 // Limits 门槛（与 strategy_entry.Params 同源）。
 type Limits struct {
-	MaxCost              float64
-	MaxOrderQty          float64 // config max_order_qty
-	FillShareMismatchPct float64 // 下单结果：成交份额 (max-min)/max 上限
-	AmountLimits         AmountLimits
+	MaxCost                        float64
+	MaxOrderQty                    float64 // config max_order_qty
+	FillShareMismatchPct           float64 // 下单结果：成交份额 (max-min)/max 上限
+	FBPolyEntryMaxShareMismatchPct float64
+	AmountLimits                   AmountLimits
 }
 
 // Quote 单所深度摊薄 YES+NO 的成本（Cover 返回值；线上 5.2 只做跨所卖一 TopHit，不用本结构做发现）。

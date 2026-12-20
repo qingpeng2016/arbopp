@@ -1,10 +1,41 @@
 package yesno
 
 import (
+	"math"
 	"testing"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 )
+
+func TestFBPolyEntryShareMismatch(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		polyDepth, mismatch float64
+		fbPriceOnly, wantOK bool
+	}{
+		{"recorded shortage", 5, .03, true, true},
+		{"exact threshold", 5.12 * .97, .03, true, true},
+		{"over threshold", 4.96, .03, true, false},
+		{"disabled", 5, 0, true, false},
+		{"FB also short", 5, .03, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			in := OrderSizeCheckInput{
+				Platforms: []string{"FB", "POLYMARKET"}, BestAsks: []float64{.390625, .53},
+				AskSizes: []float64{5, tt.polyDepth}, PriceOnly: []bool{tt.fbPriceOnly, false},
+				AmountLimits:                   AmountLimits{FBMinStake: 2, MaxOrderAmount: 10},
+				FBPolyEntryMaxShareMismatchPct: tt.mismatch,
+			}
+			got := CheckOrderSize(in)
+			if got.OK != tt.wantOK {
+				t.Fatalf("got %+v, want OK=%v", got, tt.wantOK)
+			}
+			if got.OK && (math.Abs(got.Qty-5.12) > 1e-9 || got.PolyQty != tt.polyDepth) {
+				t.Fatalf("got FB=%g POLY=%g, want FB=5.12 POLY=%g", got.Qty, got.PolyQty, tt.polyDepth)
+			}
+		})
+	}
+}
 
 func TestThreeUSDMatchesSixPolyShares(t *testing.T) {
 	in := OrderSizeCheckInput{

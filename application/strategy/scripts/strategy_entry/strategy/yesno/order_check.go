@@ -3,6 +3,9 @@ package yesno
 import (
 	"encoding/json"
 	"math"
+	"strings"
+
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 )
 
 // OrderSizeCheckInput 多平台限价 FAK 下单前份额检查入参。
@@ -13,20 +16,22 @@ import (
 //   - MaxOrderQty：config max_order_qty（净兑付份额上限）。0=不限制，只按金额和深度。
 //   - 下限由各腿平台金额规则在 ResolveNetQtyBand 中推导
 type OrderSizeCheckInput struct {
-	Platforms    []string
-	BestAsks     []float64
-	AskSizes     []float64
-	LegMinQty    []float64
-	PriceOnly    []bool // FB simulated legs with no upstream capacity data
-	MaxOrderQty  float64
-	AmountLimits AmountLimits
-	LegBuyYes    []bool // 缺省为 true
+	Platforms                      []string
+	BestAsks                       []float64
+	AskSizes                       []float64
+	LegMinQty                      []float64
+	PriceOnly                      []bool // FB simulated legs with no upstream capacity data
+	MaxOrderQty                    float64
+	AmountLimits                   AmountLimits
+	LegBuyYes                      []bool // 缺省为 true
+	FBPolyEntryMaxShareMismatchPct float64
 }
 
 // OrderSizeCheckResult 下单前份额检查结果；FailReason/Snapshot 写入 arb_binary_opportunity.ext_data。
 type OrderSizeCheckResult struct {
 	OK               bool
 	Qty              float64
+	PolyQty          float64 // 非零时使用独立的 POLY 计划份额，Qty 为 FB 计划份额。
 	PlatformMinPrice float64
 	MinQty           float64
 	MaxQty           float64
@@ -119,13 +124,26 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		"qty_high":           qtyHigh,
 		"amount_limits":      in.AmountLimits,
 	}
+	qty := minQtyAtAsk
+	polyQty := 0.0
+	rule := "use_platform_min_qty"
+	if !bandOK && bandReason == "platform_depth_below_min_qty" {
+		polyQty = fbPolyShortDepthQty(in, qtyLow, minQtyAtAsk)
+		if polyQty > 0 {
+			bandOK = true
+			qty = qtyLow
+			rule = "fb_poly_entry_share_mismatch"
+			extra["fb_order_qty"] = qty
+			extra["poly_order_qty"] = polyQty
+			extra["share_mismatch_pct"] = (qty - polyQty) / qty
+			extra["max_share_mismatch_pct"] = in.FBPolyEntryMaxShareMismatchPct
+		}
+	}
 	if !bandOK {
 		extra["fail_reason"] = bandReason
 		return fail(bandReason, extra)
 	}
 
-	qty := minQtyAtAsk
-	rule := "use_platform_min_qty"
 	if qty+1e-12 < qtyLow {
 		qty = qtyLow
 		rule = "raise_to_qty_low"
@@ -145,12 +163,44 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	return OrderSizeCheckResult{
 		OK:               true,
 		Qty:              qty,
+		PolyQty:          polyQty,
 		PlatformMinPrice: minPrice,
 		MinQty:           qtyLow,
 		MaxQty:           in.MaxOrderQty,
 		PlatformMinQty:   minQtyAtAsk,
 		Snapshot:         snap,
 	}
+}
+
+// fbPolyShortDepthQty allows only a bounded POLY depth shortage. FB still
+// needs executable depth (or a price-only quote) for its own minimum size.
+func fbPolyShortDepthQty(in OrderSizeCheckInput, fbQty, availableQty float64) float64 {
+	maxMismatch := in.FBPolyEntryMaxShareMismatchPct
+	if !(maxMismatch > 0 && maxMismatch < 1) || len(in.BestAsks) != 2 || len(in.Platforms) != 2 ||
+		!isFBPolyPair(in.Platforms[0], in.Platforms[1]) || (fbQty-availableQty)/fbQty > maxMismatch+1e-12 {
+		return 0
+	}
+	fbIndex, polyIndex := 0, 1
+	if strings.EqualFold(in.Platforms[0], appcommon.PlatformPolymarket) {
+		fbIndex, polyIndex = 1, 0
+	}
+	fbPriceOnly := fbIndex < len(in.PriceOnly) && in.PriceOnly[fbIndex]
+	if (!fbPriceOnly && in.AskSizes[fbIndex]+1e-12 < fbQty) ||
+		(polyIndex < len(in.PriceOnly) && in.PriceOnly[polyIndex]) || in.AskSizes[polyIndex] != availableQty {
+		return 0
+	}
+	polyMin, _ := LegNetQtyBounds(appcommon.PlatformPolymarket, true, in.BestAsks[polyIndex], in.AmountLimits)
+	if availableQty+1e-12 < polyMin {
+		return 0
+	}
+	return availableQty
+}
+
+func (r OrderSizeCheckResult) qtyForPlatform(platform string, commonQty float64) float64 {
+	if r.PolyQty > 0 && strings.EqualFold(platform, appcommon.PlatformPolymarket) {
+		return r.PolyQty
+	}
+	return commonQty
 }
 
 // ExtDataJSON 将检查快照序列化为 ext_data 文本。

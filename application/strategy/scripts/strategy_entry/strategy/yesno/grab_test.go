@@ -139,13 +139,15 @@ func TestFBSaleSkipReason(t *testing.T) {
 }
 
 type serialFireSender struct {
-	calls []string
-	fill  float64
-	err   error
+	calls      []string
+	quantities []float64
+	fill       float64
+	err        error
 }
 
-func (s *serialFireSender) Send(side Side, _ bool, _, _ float64) (watchgroup.SendResult, error) {
+func (s *serialFireSender) Send(side Side, _ bool, _, qty float64) (watchgroup.SendResult, error) {
 	s.calls = append(s.calls, sideName(side))
+	s.quantities = append(s.quantities, qty)
 	return watchgroup.SendResult{Fill: s.fill}, s.err
 }
 
@@ -196,10 +198,23 @@ func (r *captureRelayOrderRepo) BatchCreate(_ context.Context, _ *gorm.DB, list 
 
 type serialAskSender struct {
 	*serialFireSender
-	ask float64
+	ask, size float64
 }
 
-func (s *serialAskSender) LatestPolyAsk(string) (float64, error) { return s.ask, nil }
+func (s *serialAskSender) LatestPolyAsk(string) (float64, float64, error) { return s.ask, s.size, nil }
+
+func TestFireFBPolyShareMismatchUsesLatestDepth(t *testing.T) {
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .390625}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, NoPx: .53}, NoToken: "poly-no"}
+	for _, tt := range []struct{ depth, wantQty float64 }{{5, 5}, {10, 5.12}, {4, 5}} {
+		snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 5.12}, ask: .53, size: tt.depth}
+		polyResult, _, errPoly, errFB := fire(snd, poly, fb, false, true, 5.12, 5, 1.01)
+		if errFB != nil || errPoly != nil || len(snd.calls) != 2 || snd.calls[0] != appcommon.PlatformFB ||
+			snd.quantities[0] != 5.12 || snd.quantities[1] != tt.wantQty || polyResult.OrderedQty != tt.wantQty {
+			t.Fatalf("depth=%g calls=%v qty=%v result=%+v errFB=%v errPoly=%v", tt.depth, snd.calls, snd.quantities, polyResult, errFB, errPoly)
+		}
+	}
+}
 
 func TestFireFBPolySerialAskLimit(t *testing.T) {
 	snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 2}, ask: .62}

@@ -160,33 +160,45 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().FBPolySerialMaxCost
 		},
-		LatestPolyAsk: func(tokenID string) (float64, error) {
+		FBPolyEntryMaxShareMismatchPct: func() float64 {
+			if w.entry == nil {
+				return 0
+			}
+			return w.entry.Params().FBPolyEntryMaxShareMismatchPct
+		},
+		LatestPolyAsk: func(tokenID string) (float64, float64, error) {
 			if w.entry == nil || w.entry.poly == nil {
 				if w.Books != nil {
-					if px, _, ok := w.Books.Ask(appcommon.PlatformPolymarket, tokenID); ok && px > 0 && px < 1 {
-						return px, nil
+					if px, sz, ok := w.Books.Ask(appcommon.PlatformPolymarket, tokenID); ok && px > 0 && px < 1 {
+						return px, sz, nil
 					}
 				}
-				return 0, errors.New("polymarket repo unavailable")
+				return 0, 0, errors.New("polymarket repo unavailable")
 			}
 			ob, err := w.entry.poly.GetOrderBook(context.Background(), httpentity.GetOrderBookRequest{TokenID: tokenID})
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			if ob == nil || len(ob.Asks) == 0 {
-				return 0, errors.New("polymarket ask book empty")
+				return 0, 0, errors.New("polymarket ask book empty")
 			}
-			best := 2.0
+			best, depth := 2.0, 0.0
 			for _, level := range ob.Asks {
 				px, parseErr := strconv.ParseFloat(strings.TrimSpace(level.Price), 64)
-				if parseErr == nil && px > 0 && px < best && px < 1 {
-					best = px
+				if parseErr != nil || !(px > 0 && px < 1) || px > best {
+					continue
+				}
+				if px < best {
+					best, depth = px, 0
+				}
+				if size, err := strconv.ParseFloat(strings.TrimSpace(level.Size), 64); err == nil && size > 0 {
+					depth += size
 				}
 			}
 			if best >= 1 {
-				return 0, errors.New("invalid polymarket best ask")
+				return 0, 0, errors.New("invalid polymarket best ask")
 			}
-			return best, nil
+			return best, depth, nil
 		},
 		FBSaleOpen: w.fbSaleOpenForFire,
 		MaxOrderAmount: func() float64 {

@@ -34,15 +34,16 @@ type creds struct {
 }
 
 const (
-	TaskName                     = "strategy_entry"
-	defaultMaxGroups             = 50
-	thresholdMaxCost             = "binary_yes_no_max_cost"
-	thresholdMaxOrderQty         = "max_order_qty"
-	thresholdFBMinStake          = "fb_min_stake"
-	thresholdFBPolySerialMaxCost = "fb_poly_serial_max_cost"
-	thresholdMaxOrderAmount      = "max_order_amount"
-	threshold1X2YesMax           = "1x2_yes_triple_max_cost"
-	threshold1X2NoMax            = "1x2_no_triple_max_cost"
+	TaskName                                = "strategy_entry"
+	defaultMaxGroups                        = 50
+	thresholdMaxCost                        = "binary_yes_no_max_cost"
+	thresholdMaxOrderQty                    = "max_order_qty"
+	thresholdFBMinStake                     = "fb_min_stake"
+	thresholdFBPolySerialMaxCost            = "fb_poly_serial_max_cost"
+	thresholdFBPolyEntryMaxShareMismatchPct = "fb_poly_entry_max_share_mismatch_pct"
+	thresholdMaxOrderAmount                 = "max_order_amount"
+	threshold1X2YesMax                      = "1x2_yes_triple_max_cost"
+	threshold1X2NoMax                       = "1x2_no_triple_max_cost"
 	// 键名带 _bps 后缀，语义是绝对价格上浮（0.03：0.50→0.53），不是百分比。
 	thresholdPredictSlippage      = "predict_polymarket_sxbet_slippage_bps"
 	thresholdFillShareMismatchPct = "fill_share_mismatch_pct"
@@ -69,18 +70,19 @@ const (
 
 // Params 5.2 的可配置门槛。手续费按平台和运动放在 fees 里，比较时只读。
 type Params struct {
-	MaxCost              float64
-	MaxOrderQty          float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
-	OneX2YesMax          float64
-	OneX2NoMax           float64
-	PredictSlippage      float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
-	FillShareMismatchPct float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
-	MaxOrderCount        int64   // 进程实盘下单次数上限；≤0 不限制
-	FBMinStake           float64
-	FBPolySerialMaxCost  float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
-	MaxOrderAmount       float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
-	SimOrdersEnabled     bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
-	fees                 map[string]float64
+	MaxCost                        float64
+	MaxOrderQty                    float64 // 净兑付份额上限。0=不限制，按金额和盘口深度
+	OneX2YesMax                    float64
+	OneX2NoMax                     float64
+	PredictSlippage                float64 // 绝对价格滑点（config …_slippage_bps）：Poly/SX 限价+abs；Predict 反算 API bps
+	FillShareMismatchPct           float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
+	MaxOrderCount                  int64   // 进程实盘下单次数上限；≤0 不限制
+	FBMinStake                     float64
+	FBPolySerialMaxCost            float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
+	FBPolyEntryMaxShareMismatchPct float64 // 活跃配置缺失或为 0 时要求入场份额相同
+	MaxOrderAmount                 float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
+	SimOrdersEnabled               bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	fees                           map[string]float64
 }
 
 // defaultParams 库里没有门槛时用的默认值。体育吃单系数按两家现行价目。
@@ -147,6 +149,9 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p.FBMinStake = e.threshold(ctx, thresholdFBMinStake)
 	if v := e.threshold(ctx, thresholdFBPolySerialMaxCost); v > 0 {
 		p.FBPolySerialMaxCost = v
+	}
+	if v := e.threshold(ctx, thresholdFBPolyEntryMaxShareMismatchPct); v > 0 && v < 1 {
+		p.FBPolyEntryMaxShareMismatchPct = v
 	}
 	p.MaxOrderAmount = e.threshold(ctx, thresholdMaxOrderAmount)
 

@@ -111,11 +111,11 @@ func (s *simulatedSender) Send(side yesno.Side, buyYes bool, px, qty float64) (w
 
 func (s *simulatedSender) Flatten(yesno.Side, bool, float64, float64) {}
 
-func (s *simulatedSender) LatestPolyAsk(string) (float64, error) {
+func (s *simulatedSender) LatestPolyAsk(string) (float64, float64, error) {
 	if strings.TrimSpace(s.payload.PolyAskError) != "" {
-		return 0, errors.New(s.payload.PolyAskError)
+		return 0, 0, errors.New(s.payload.PolyAskError)
 	}
-	return s.payload.PolyAsk, nil
+	return s.payload.PolyAsk, 0, nil
 }
 
 func (r *Runner) Run(ctx context.Context) {

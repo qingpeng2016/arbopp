@@ -733,16 +733,18 @@ func saveBacktestGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit 
 		return false
 	}
 	if d.BacktestOrderRepo != nil && row.ID > 0 {
+		yesQty := hit.Pick.SizeCheck.qtyForPlatform(a.Platform, qty)
+		noQty := hit.Pick.SizeCheck.qtyForPlatform(b.Platform, qty)
 		yesFill, noFill := hit.YesFill, hit.NoFill
 		if yesFill <= 0 {
-			yesFill = qty
+			yesFill = yesQty
 		}
 		if noFill <= 0 {
-			noFill = qty
+			noFill = noQty
 		}
 		orders := []*persistententity.BacktestOrder{
-			backtestOrderForSide(strategyTypeYesNo, d.BacktestTaskID, mapKey, row.ID, now, 1, a, aYes, qty, aPx, yesFill, nil),
-			backtestOrderForSide(strategyTypeYesNo, d.BacktestTaskID, mapKey, row.ID, now, 2, b, bYes, qty, bPx, noFill, nil),
+			backtestOrderForSide(strategyTypeYesNo, d.BacktestTaskID, mapKey, row.ID, now, 1, a, aYes, yesQty, aPx, yesFill, nil),
+			backtestOrderForSide(strategyTypeYesNo, d.BacktestTaskID, mapKey, row.ID, now, 2, b, bYes, noQty, bPx, noFill, nil),
 		}
 		if err := d.BacktestOrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "backtest-OrderCreateFailed", zap.Error(err))
