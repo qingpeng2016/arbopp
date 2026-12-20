@@ -24,15 +24,13 @@ import (
 const TaskName = "stat_collect"
 
 const (
-	groupMapKeyAudit = "map_key_audit"
+	groupMapKeyAudit  = "map_key_audit"
 	groupMarketCount  = "market_count"
 	groupOutcomeCount = "outcome_count"
 	groupMapKeyCount  = "map_key_count"
 	groupStatMeta     = "stat_meta"
 
 	jsonTotalKey = "__total__"
-
-
 )
 
 // Collect 刷新 stat_kv：map_key 审计 + 各平台 JSON 汇总（market/outcome/map_key 按子类）。
@@ -154,10 +152,10 @@ func (c *Collect) Run(ctx context.Context) {
 		PreEventGroups:      parsePreEventGroupsFromDesc(preRunnable.DescriptionJSON),
 		BadLt2:              badOnly.BadLt2,
 		BadDup:              badOnly.BadDup,
-		CompliantGroups:      compliant,
-		CompliantByCombo:     compliantByCombo,
-		VerifiedCompliant:    verifiedOK,
-		VerifiedByCombo:      verifiedByCombo,
+		CompliantGroups:     compliant,
+		CompliantByCombo:    compliantByCombo,
+		VerifiedCompliant:   verifiedOK,
+		VerifiedByCombo:     verifiedByCombo,
 	}
 	auditRows := mapKeyAuditRows(audit)
 
@@ -194,25 +192,25 @@ func (c *Collect) Run(ctx context.Context) {
 }
 
 type mapKeyAudit struct {
-	Matched               int64
-	Watchable             int64
-	MaxGroups             int
-	PreEventRunnable      int64
-	PreEventScanMinutes   int
-	EndEventScanMinutes   int
-	PreEventGroups        []entrystat.Group
-	BadLt2                int64
-	BadDup                int64
-	CompliantGroups    int64
-	CompliantByCombo   map[string]int64 // 平台组合键，如 POLYMARKET|PREDICT
-	VerifiedCompliant  int64
-	VerifiedByCombo    map[string]int64
+	Matched             int64
+	Watchable           int64
+	MaxGroups           int
+	PreEventRunnable    int64
+	PreEventScanMinutes int
+	EndEventScanMinutes int
+	PreEventGroups      []entrystat.Group
+	BadLt2              int64
+	BadDup              int64
+	CompliantGroups     int64
+	CompliantByCombo    map[string]int64 // 平台组合键，如 POLYMARKET|PREDICT
+	VerifiedCompliant   int64
+	VerifiedByCombo     map[string]int64
 }
 
 // mapKeyGroupsSnapshot 写入 stat_kv map_key_audit / groups 的 item_value（JSON）。
 type mapKeyGroupsSnapshot struct {
-	Compliant         mapKeyGroupsLayer `json:"compliant"`
-	VerifiedCompliant mapKeyGroupsLayer `json:"verified_compliant"`
+	Compliant         mapKeyGroupsLayer   `json:"compliant"`
+	VerifiedCompliant mapKeyGroupsLayer   `json:"verified_compliant"`
 	Strategy          mapKeyStrategyLayer `json:"strategy"`
 	AuditBad          mapKeyAuditBad      `json:"audit_bad"`
 }
@@ -224,13 +222,13 @@ type mapKeyGroupsLayer struct {
 }
 
 type mapKeyStrategyLayer struct {
-	Matched             int64                    `json:"matched"`
-	Watchable           int64                    `json:"watchable"`
-	MaxGroups           int                      `json:"max_groups"`
-	PreEventRunnable    int64                    `json:"pre_event_runnable"`
-	PreEventScanMinutes int                      `json:"pre_event_scan_minutes"`
-	EndEventScanMinutes int                      `json:"end_event_scan_minutes"`
-	PreEventGroups      []entrystat.Group  `json:"pre_event_groups"`
+	Matched             int64             `json:"matched"`
+	Watchable           int64             `json:"watchable"`
+	MaxGroups           int               `json:"max_groups"`
+	PreEventRunnable    int64             `json:"pre_event_runnable"`
+	PreEventScanMinutes int               `json:"pre_event_scan_minutes"`
+	EndEventScanMinutes int               `json:"end_event_scan_minutes"`
+	PreEventGroups      []entrystat.Group `json:"pre_event_groups"`
 }
 
 type mapKeyAuditBad struct {
@@ -289,6 +287,10 @@ func (c *Collect) loadWatchGroupCounts(ctx context.Context) (strategyentry.Watch
 		ConfigStrategyRepo: c.configStrategyRepo,
 		ThresholdRepo:      c.thresholdRepo,
 		PlatformRepo:       c.platformRepo,
+		// stat_collect mirrors the live FB→POLY strategy.  Omitting FB here
+		// leaves only the POLY row in each map_key, so every cross-platform
+		// group is reported as unmatched even while strategy_entry watches it.
+		IncludeFB: true,
 	})
 }
 
@@ -365,7 +367,10 @@ func (c *Collect) countPreEventRunnableGroups(ctx context.Context) (preEventRunn
 	if c.marketRepo == nil || c.outcomeRepo == nil {
 		return empty, nil
 	}
-	fixtures, err := marketmap.LoadVerifiedFixturesNew(ctx, c.marketRepo, c.configStrategyRepo, c.platformRepo)
+	// Keep this inventory on the same FB-inclusive fixture set as strategy_entry.
+	// The old New helper intentionally excludes FB and made pre_event_runnable
+	// report zero for every FB/POLY pair.
+	fixtures, err := marketmap.LoadVerifiedFixturesForStrategy(ctx, c.marketRepo, c.platformRepo, true)
 	if err != nil {
 		return empty, err
 	}
