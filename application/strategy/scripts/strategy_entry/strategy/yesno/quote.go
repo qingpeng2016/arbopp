@@ -28,6 +28,7 @@ func QuoteExecSide(w *watchgroup.Watch, view book.Snapshot, index int) (ExecSide
 		yesQuote: w.Quote(view, index, true), noQuote: w.Quote(view, index, false)}
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
 		if cfg, err := broker.ParseFBOutcomeConfig(oc); err == nil {
+			side.fbMarketID = cfg.MarketID
 			side.Board = broker.FBBoardLabel(cfg, side.MatchName, deref(oc.OutcomeName), 0)
 		}
 	}

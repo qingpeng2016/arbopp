@@ -3,6 +3,7 @@ package yesno
 import (
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ type Sender interface {
 type PolyAskProvider interface {
 	LatestPolyAsk(tokenID string) (price, size float64, err error)
 }
+
+const fbMarketClosedWaitingQuote = "fb_market_closed_waiting_quote"
 
 // Fire 对 FB/Poly 先发 FB，确认成功后再发 Poly，其余组合并发发单。
 func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
@@ -298,7 +301,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	r.recent.Prune(all[0].At)
 	for _, fp := range all {
 		mock := fp.mockOnly()
-		if !fp.SizeCheckOK {
+		fbMarketID, fbQuoteAt := fp.fbMarketQuote()
+		if !fp.SizeCheckOK || !r.fbQuoteBlockedAt(fbMarketID, fbQuoteAt).IsZero() {
 			continue
 		}
 		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockPairKey(fp)].IsZero()) {
@@ -380,6 +384,16 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 							"match_released_after_fb_rejection": releaseRejectedFB,
 						}
 						serialBlockReason, serialBlockCode = serialBlockAudit(fbRes, fbErr, polyErr, releaseRejectedFB, serialBlockDetail)
+						if marketID, quoteAt := tradePick.fbMarketQuote(); releaseRejectedFB && marketID != 0 && errors.Is(fbErr, broker.ErrFBMarketClosed) {
+							if r.fbClosedAt == nil {
+								r.fbClosedAt = make(map[int64]time.Time)
+							}
+							r.fbClosedAt[marketID] = blockedAt
+							serialBlockCode = "fb_market_closed_quote_invalidated"
+							serialBlockDetail["fb_market_id"] = marketID
+							serialBlockDetail["fb_quote_at_ms"] = quoteAt.UnixMilli()
+							serialBlockDetail["fb_closed_at_ms"] = blockedAt.UnixMilli()
+						}
 					}
 				}
 				if tradeMock {
@@ -446,8 +460,12 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			continue
 		}
 
+		fbMarketID, fbQuoteAt := fp.fbMarketQuote()
+		fbClosedAt := r.fbQuoteBlockedAt(fbMarketID, fbQuoteAt)
 		var reason string
 		switch {
+		case !fbClosedAt.IsZero() && !selected:
+			reason = fbMarketClosedWaitingQuote
 		case !fp.SizeCheckOK:
 			reason = "size_check_failed"
 		case fp.mockOnly() && !simOn:
@@ -473,6 +491,8 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		actualSerialBlock := selected && serialBlockReason != "" && reason == serialBlockReason
 		if actualSerialBlock {
 			detail = serialBlockCode
+		} else if reason == fbMarketClosedWaitingQuote {
+			detail = "fb_quote_not_newer_than_closed_rejection"
 		}
 		key := watchgroup.HitKey{
 			Kind: strategyTypeYesNo, Indices: [3]int{fp.Yes.Index, fp.No.Index},
@@ -492,6 +512,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			key.Cost = 0
 			key.Quantity = 0
 		}
+		if reason == fbMarketClosedWaitingQuote {
+			key.SkipReason += "/" + strconv.FormatInt(fbClosedAt.UnixNano(), 10)
+		}
 		if !r.recent[key].IsZero() && !actualSerialBlock {
 			continue
 		}
@@ -508,6 +531,11 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		SetOrderBlockAudit(audit, reason, detail)
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource
+		}
+		if reason == fbMarketClosedWaitingQuote {
+			audit["fb_market_id"] = fbMarketID
+			audit["fb_quote_at_ms"] = fbQuoteAt.UnixMilli()
+			audit["fb_closed_at_ms"] = fbClosedAt.UnixMilli()
 		}
 		if actualSerialBlock {
 			audit["serial_execution"] = serialBlockDetail
@@ -530,11 +558,19 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			go NotifyGrab(ctx, mapKey, hit)
 		} else {
 			SaveGrabHitAsync(persist, mapKey, hit)
-			if !r.w.Ops.BacktestMode && ShouldAlertBlockedReason(reason) {
+			if !r.w.Ops.BacktestMode && ShouldAlertBlockedReason(reason) && reason != fbMarketClosedWaitingQuote {
 				go NotifyGrab(ctx, mapKey, hit)
 			}
 		}
 	}
+}
+
+func (r *Runner) fbQuoteBlockedAt(marketID int64, quoteAt time.Time) time.Time {
+	closedAt := r.fbClosedAt[marketID]
+	if quoteAt.After(closedAt) {
+		return time.Time{}
+	}
+	return closedAt
 }
 
 type snapPair struct{ l1, l2 watchgroup.LegPersistSnap }

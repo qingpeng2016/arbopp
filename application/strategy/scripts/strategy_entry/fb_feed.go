@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	fbPollInterval    = 3 * time.Second
-	fbPollSelections  = 18
-	fbPollTimeout     = 12 * time.Second
-	fbDetailBatchSize = 3
+	fbPollInterval     = 3 * time.Second
+	fbMatchEndInterval = 20 * time.Second
+	fbPollSelections   = 18
+	fbPollTimeout      = 12 * time.Second
+	fbDetailBatchSize  = 3
 )
 
 type fbWatchSelection struct {
@@ -117,12 +118,23 @@ func (e *Entry) refreshFBQuotes(ctx context.Context, watches []*watch, selection
 		return err
 	}
 	for _, w := range watches {
-		if e.fbDetailEnded(ctx, session, w) {
-			continue
-		}
 		w.applyFBUpdates(fbUpdates(w.fbSelections, rows), observed)
 	}
 	return nil
+}
+
+// In batched quote mode the match details are only needed to retire ended watches.
+func (e *Entry) pollEndedFBMatches(ctx context.Context) {
+	for sleepCtx(ctx, fbMatchEndInterval) {
+		for _, w := range e.fbQuoteWatches() {
+			if ctx.Err() != nil {
+				return
+			}
+			if w.Ctx.Err() == nil {
+				e.fbWatchEnded(ctx, w)
+			}
+		}
+	}
 }
 
 func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSession, watches []*watch) error {
@@ -137,7 +149,7 @@ func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSessi
 			observed := time.Now()
 			detail, err := e.fb.GetMatchDetail(ctx, session, matchID)
 			if err == nil && detail.ID == matchID && fbStatusEnded(detail.MatchStatus) {
-				e.dropEndedFBMatch(w.MapKey, matchID)
+				e.dropEndedFBMatch(w, matchID)
 				return
 			}
 			if err == nil && (detail.ID != matchID || detail.Groups == nil) {
@@ -160,7 +172,7 @@ func (e *Entry) refreshFBDetails(ctx context.Context, session httpentity.FBSessi
 	return nil
 }
 
-func (w *watch) applyFBLiveQuotes(rows []broker.FBLiveQuote) {
+func (w *watch) applyFBLiveQuotes(rows []broker.FBLiveQuote, observed time.Time) {
 	if w == nil || w.Books == nil || len(rows) == 0 {
 		return
 	}
@@ -188,7 +200,7 @@ func (w *watch) applyFBLiveQuotes(rows []broker.FBLiveQuote) {
 	if len(quotes) == 0 {
 		return
 	}
-	w.applyFBUpdates(fbUpdates(w.fbSelections, quotes), time.Now())
+	w.applyFBUpdates(fbUpdates(w.fbSelections, quotes), observed)
 }
 
 func (w *watch) applyFBUpdates(updates []fbQuoteUpdate, observed time.Time) {

@@ -215,7 +215,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					if _, _, live := w.Books.Ask("FB", "321:3"); live {
 						t.Fatal("half-time quote appeared in full-time book")
 					}
-				} else if len(api.request) != 3 || len(api.matchRequests) != 1 || api.matchRequests[0] != 42 {
+				} else if len(api.request) != 3 || len(api.matchRequests) != 0 {
 					t.Fatalf("incorrect quote requests: %v %v", api.request, api.matchRequests)
 				}
 				if len(orders.rows) != expected {
@@ -279,30 +279,48 @@ func TestEndedFBMatchDropsWatch(t *testing.T) {
 	if logger.GetLogger() == nil {
 		logger.NewLogger("fb-ended-test", t.TempDir(), zap.ErrorLevel)
 	}
-	ended := 0
-	api := &fbStrategyAPI{detailOnly: true, details: httpentity.FBMatch{ID: 42, MatchStatus: &ended}}
-	e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
-	mk := "v1|ended"
-	w := &watch{Watch: &watchgroup.Watch{Ctx: t.Context(), MapKey: mk}, fbSelections: []fbWatchSelection{{
-		selection: httpentity.FBSelection{MatchID: 42},
-	}}}
-	_, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	e.watches[mk] = &running{cancel: cancel, done: make(chan struct{}), mapKey: mk, ws: w}
-	if err := e.refreshFBQuotes(t.Context(), []*watch{w}, nil); err != nil {
-		t.Fatal(err)
-	}
-	kept := e.omitEndedGroups([]group{{MapKey: mk}, {MapKey: "v1|live"}})
-	if len(kept) != 1 || kept[0].MapKey != "v1|live" {
-		t.Fatalf("omit ended = %+v", kept)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if _, ok := e.watches[mk]; ok {
-		t.Fatal("ended match still in watches")
-	}
-	if _, ok := e.endedMapKeys[mk]; !ok {
-		t.Fatal("ended map key not recorded")
+	for _, tc := range []struct {
+		name       string
+		detailOnly bool
+	}{{name: "detail feed", detailOnly: true}, {name: "batch feed background check"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ended := 0
+				api := &fbStrategyAPI{detailOnly: tc.detailOnly, details: httpentity.FBMatch{ID: 42, MatchStatus: &ended}}
+				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
+				mk := "v1|ended"
+				watchCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := &watch{Watch: &watchgroup.Watch{Ctx: watchCtx, MapKey: mk}, fbSelections: []fbWatchSelection{{
+					selection: httpentity.FBSelection{MatchID: 42},
+				}}}
+				e.watches[mk] = &running{cancel: cancel, done: make(chan struct{}), mapKey: mk, ws: w}
+				if tc.detailOnly {
+					if err := e.refreshFBQuotes(t.Context(), []*watch{w}, nil); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					ctx, stopPoll := context.WithCancel(t.Context())
+					go e.pollEndedFBMatches(ctx)
+					synctest.Wait()
+					time.Sleep(fbMatchEndInterval)
+					synctest.Wait()
+					stopPoll()
+				}
+				kept := e.omitEndedGroups([]group{{MapKey: mk}, {MapKey: "v1|live"}})
+				if len(kept) != 1 || kept[0].MapKey != "v1|live" || watchCtx.Err() == nil {
+					t.Fatalf("ended match was not retired: remaining=%+v context=%v", kept, watchCtx.Err())
+				}
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				if _, ok := e.watches[mk]; ok {
+					t.Fatal("ended match still in watches")
+				}
+				if _, ok := e.endedMapKeys[mk]; !ok {
+					t.Fatal("ended map key not recorded")
+				}
+			})
+		})
 	}
 }
 

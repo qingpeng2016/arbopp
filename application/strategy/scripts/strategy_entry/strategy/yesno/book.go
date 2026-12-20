@@ -139,6 +139,7 @@ type ExecSide struct {
 	OutcomeID                             uint
 	Platform, MarketID, YesToken, NoToken string
 	MatchName, Board                      string
+	fbMarketID                            int64
 	yesQuote, noQuote                     watchgroup.LegQuote
 }
 

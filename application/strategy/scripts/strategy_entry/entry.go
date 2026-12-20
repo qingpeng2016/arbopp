@@ -520,14 +520,14 @@ func (e *Entry) loop(ctx context.Context) {
 	defer e.stopWatches()
 	if e.fb != nil {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
-		pollDone := make(chan struct{})
-		go func() {
-			defer close(pollDone)
-			e.pollFB(pollCtx)
-		}()
+		var fbPollers sync.WaitGroup
+		fbPollers.Go(func() { e.pollFB(pollCtx) })
+		if e.fb.HasQuoteCurrency() {
+			fbPollers.Go(func() { e.pollEndedFBMatches(pollCtx) })
+		}
 		defer func() {
 			cancelPoll()
-			<-pollDone
+			fbPollers.Wait()
 		}()
 	}
 	httpCtx, cancelHTTP := context.WithCancel(ctx)
@@ -605,9 +605,10 @@ func (e *Entry) reconcile(ctx context.Context, wallet *predictWalletWatch) {
 		// 否则就delete(e.watches, k)
 		if ok && signature(g) == rw.sig && rw.httpFeed == httpFeed {
 			rw.group = g
+			observed := time.Now()
 			closed, quotes := e.probeFBSale(ctx, g)
 			if rw.ws != nil && len(quotes) > 0 {
-				rw.ws.applyFBLiveQuotes(quotes)
+				rw.ws.applyFBLiveQuotes(quotes, observed)
 			}
 			e.alertFBMinStake(ctx, k, quotes)
 			if closed {
@@ -904,26 +905,25 @@ func (e *Entry) omitEndedGroups(groups []group) []group {
 	return out
 }
 
-func (e *Entry) dropEndedFBMatch(mapKey string, matchID int64) {
-	if e == nil || strings.TrimSpace(mapKey) == "" {
+func (e *Entry) dropEndedFBMatch(w *watch, matchID int64) {
+	if e == nil || w == nil || strings.TrimSpace(w.MapKey) == "" {
 		return
 	}
+	mapKey := w.MapKey
 	e.mu.Lock()
+	rw := e.watches[mapKey]
+	if rw == nil || rw.ws != w {
+		e.mu.Unlock()
+		return
+	}
 	if e.endedMapKeys == nil {
 		e.endedMapKeys = map[string]struct{}{}
 	}
-	_, already := e.endedMapKeys[mapKey]
 	e.endedMapKeys[mapKey] = struct{}{}
-	rw := e.watches[mapKey]
-	if rw != nil {
-		delete(e.watches, mapKey)
-	}
+	delete(e.watches, mapKey)
 	e.mu.Unlock()
-	if rw != nil && rw.cancel != nil {
+	if rw.cancel != nil {
 		rw.cancel()
-	}
-	if already {
-		return
 	}
 	logger.InfoZ(context.Background(), "strategy_entry-fb-match-ended",
 		zap.String("map_key", mapKey),
@@ -948,7 +948,7 @@ func (e *Entry) fbDetailEnded(ctx context.Context, session httpentity.FBSession,
 	if !fbStatusEnded(detail.MatchStatus) {
 		return false
 	}
-	e.dropEndedFBMatch(w.MapKey, matchID)
+	e.dropEndedFBMatch(w, matchID)
 	return true
 }
 

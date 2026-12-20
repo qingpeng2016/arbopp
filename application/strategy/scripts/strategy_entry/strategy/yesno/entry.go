@@ -29,6 +29,7 @@ type Runner struct {
 	w             *watchgroup.Watch
 	outcomeGroups map[string]OutcomeGroup
 	recent        watchgroup.RecentHits
+	fbClosedAt    map[int64]time.Time // market ID to confirmed close time, guarded by orderMu
 	orderMu       sync.Mutex
 	pending       atomic.Pointer[pendingDetect]
 }

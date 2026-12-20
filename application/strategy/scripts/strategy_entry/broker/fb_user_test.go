@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,7 +76,7 @@ func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"2.50"}`
 	oc := &persistententity.MarketOutcome{Config: &cfg}
 	_, err := SendFBUser(t.Context(), srv.URL, "secret-token", oc, true, 10, 0.4, FBSendOpts{})
-	if !errors.Is(err, ErrFBRejected) || !strings.Contains(err.Error(), "余额不足") {
+	if !errors.Is(err, ErrFBRejected) || errors.Is(err, ErrFBMarketClosed) || !strings.Contains(err.Error(), "余额不足") {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "secret-token") {
@@ -83,6 +84,24 @@ func TestSendFBUserRejectsInsufficientBalanceWithoutPostingTwice(t *testing.T) {
 	}
 	if len(posts) != 1 || posts[0] != "/v1/order/bet/singlePass" {
 		t.Fatalf("posts=%v", posts)
+	}
+}
+
+func TestSendFBUserClassifiesExplicitMarketClosure(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		if r.URL.Path != "/v1/order/bet/singlePass" {
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"code":1,"success":false,"message":"盘口已关闭！"}`)
+	}))
+	defer srv.Close()
+
+	cfg := `{"match_id":1,"market_id":2,"selection_type":3}`
+	res, err := SendFBUser(t.Context(), srv.URL, "token", &persistententity.MarketOutcome{Config: &cfg}, true, 10, .4, FBSendOpts{})
+	if !errors.Is(err, ErrFBRejected) || !errors.Is(err, ErrFBMarketClosed) || res.Pending || res.Fill != 0 || posts.Load() != 1 {
+		t.Fatalf("error = %v, result = %+v, requests = %d", err, res, posts.Load())
 	}
 }
 
@@ -117,13 +136,13 @@ func TestSendFBUserPollsLargeOrderIDUntilConfirmed(t *testing.T) {
 		case "/v1/order/batchBetMatchMarketOfJumpLine":
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":1.34}}]}}`))
 		case "/v1/order/bet/singlePass":
-			fmt.Fprintf(w, `{"code":0,"success":true,"data":[{"id":"%s","st":0}]}`, id)
+			fmt.Fprintf(w, `{"code":0,"success":true,"data":[{"id":"%s","st":0,"od":1.34}]}`, id)
 		default:
 			st := 1
 			if lists.Add(1) >= 2 {
 				st = 4
 			}
-			fmt.Fprintf(w, `{"code":0,"success":true,"data":{"records":[{"id":%s,"st":%d,"sat":19.8,"od":1.34}]}}`, id, st)
+			fmt.Fprintf(w, `{"code":0,"success":true,"data":{"records":[{"id":%s,"st":%d,"sat":19.8,"od":1.36}]}}`, id, st)
 		}
 	}))
 	defer srv.Close()
@@ -134,7 +153,7 @@ func TestSendFBUserPollsLargeOrderIDUntilConfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.PlatformOrderID != id || res.Fill < 4.01 || res.Fill > 4.03 {
+	if res.PlatformOrderID != id || res.Fill < 4.01 || res.Fill > 4.03 || math.Abs(res.TradePrice-1/1.36) > 1e-12 {
 		t.Fatalf("res=%+v", res)
 	}
 }
@@ -160,7 +179,7 @@ func TestSendFBUserRejectInSettledList(t *testing.T) {
 	defer srv.Close()
 	cfg := `{"match_id":1,"market_id":2,"selection_type":1,"decimal_odds":"1.31"}`
 	res, err := SendFBUser(t.Context(), srv.URL, "token", &persistententity.MarketOutcome{Config: &cfg}, true, 6.55, 1/1.31, FBSendOpts{})
-	if !errors.Is(err, ErrFBRejected) || !strings.Contains(err.Error(), "危险事件") || res.Pending || res.Fill != 0 || bets.Load() != 1 {
+	if !errors.Is(err, ErrFBRejected) || errors.Is(err, ErrFBMarketClosed) || !strings.Contains(err.Error(), "危险事件") || res.Pending || res.Fill != 0 || bets.Load() != 1 {
 		t.Fatalf("res=%+v err=%v bets=%d", res, err, bets.Load())
 	}
 }

@@ -124,9 +124,11 @@ func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
 		result   watchgroup.SendResult
 		err      error
 		released bool
+		closed   bool
 		detail   string
 	}{
 		{name: "rejected", err: broker.ErrFBRejected, released: true, detail: "fb_rejected_zero_fill_released"},
+		{name: "closed market", err: errors.Join(broker.ErrFBRejected, broker.ErrFBMarketClosed), released: true, closed: true, detail: "fb_market_closed_quote_invalidated"},
 		{name: "pending", result: watchgroup.SendResult{Pending: true}, err: context.DeadlineExceeded, detail: "fb_order_pending_confirmation"},
 		{name: "partial fill", result: watchgroup.SendResult{Fill: 2}, detail: "fb_order_filled_below_target"},
 	} {
@@ -135,6 +137,7 @@ func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
 				const fb, poly = appcommon.PlatformFB, appcommon.PlatformPolymarket
 				fixture := "v1|英超|epl-ars-sun-2026-11-21"
 				start := "2026-11-21 16:00:00"
+				fbConfig := `{"match_id":42,"market_id":321,"selection_type":1}`
 				ticks := book.NewStore()
 				now := time.Now().UTC()
 				ticks.ApplyFBQuote("fb", []book.Level{{Price: .4, Size: 660}}, 0, false, now)
@@ -148,7 +151,7 @@ func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
 						1: {EventStartTime: &start}, 2: {EventStartTime: &start},
 					},
 					Outcomes: []entity.MarketOutcome{
-						{ID: 1, MarketRowID: 1, Platform: fb, PlatformMarketOutcomeID: "fb", OutcomeType: "moneyline", MapKey: &fixture},
+						{ID: 1, MarketRowID: 1, Platform: fb, PlatformMarketOutcomeID: "fb", OutcomeType: "moneyline", MapKey: &fixture, Config: &fbConfig},
 						{ID: 2, MarketRowID: 2, Platform: poly, PlatformMarketOutcomeID: "pm", OutcomeType: "moneyline", MapKey: &fixture, NoTokenID: "pn"},
 					},
 					Ops: watchgroup.Ops{
@@ -183,6 +186,9 @@ func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
 				}
 				wantAttempts, wantWrites := 1, 1
 				if tt.released {
+					wantWrites = 0
+				}
+				if tt.released && !tt.closed {
 					wantAttempts, wantWrites = 2, 0
 				}
 				if attempts != wantAttempts || writes != wantWrites || len(orders.rows) != 2*wantAttempts || pinned == tt.released {
@@ -198,6 +204,30 @@ func TestGrabOneFBPolyReleasesOnlyConfirmedZeroFillRejection(t *testing.T) {
 				}
 				if first["skip_order_detail"] != tt.detail || first["skip_order_reason_desc"] != blockDetailDescriptions[tt.detail] {
 					t.Fatalf("unexpected block detail: %v", first)
+				}
+				if tt.closed {
+					second := decodeSizeCheckFields(*opps.rows[1].ExtData)
+					if second["skip_order_reason"] != fbMarketClosedWaitingQuote || second["skip_order_detail"] != "fb_quote_not_newer_than_closed_rejection" ||
+						second["fb_market_id"] != float64(321) || second["fb_quote_at_ms"] != second["fb_closed_at_ms"] ||
+						serial["fb_closed_at_ms"] != second["fb_closed_at_ms"] || opps.rows[1].ArbOppNo != "" {
+						t.Fatalf("unexpected closed-market audit: %v", second)
+					}
+					for i := 0; i < 56; i++ {
+						ticks.ApplyPolyBook("pn", nil, []book.Level{{Price: .45, Size: float64(80 + i)}}, .01, 1, time.Now())
+						r.OnBookUpdate(2, poly, time.Now())
+					}
+					synctest.Wait()
+					if attempts != 1 || len(opps.rows) != 2 || !r.fbQuoteBlockedAt(456, now).IsZero() {
+						t.Fatalf("duplicate or unrelated market suppression: attempts=%d opportunities=%d", attempts, len(opps.rows))
+					}
+					time.Sleep(time.Millisecond)
+					// A new open observation may have the same price. Its timestamp must be after the rejection.
+					ticks.ApplyFBQuote("fb", []book.Level{{Price: .4, Size: 660}}, 0, false, time.Now())
+					r.OnFBQuotes([]uint{1}, time.Now())
+					synctest.Wait()
+					if attempts != 2 || len(opps.rows) != 3 || len(orders.rows) != 4 {
+						t.Fatalf("fresh FB quote did not retry: attempts=%d opportunities=%d orders=%d", attempts, len(opps.rows), len(orders.rows))
+					}
 				}
 				if !tt.released {
 					second := decodeSizeCheckFields(*opps.rows[1].ExtData)

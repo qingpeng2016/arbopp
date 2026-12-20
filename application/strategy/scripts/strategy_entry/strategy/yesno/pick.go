@@ -30,6 +30,17 @@ type FilledPick struct {
 
 func (p FilledPick) mockOnly() bool { return false }
 
+// fbMarketQuote returns the market and observation time of the FB leg in a serial pair.
+func (p FilledPick) fbMarketQuote() (int64, time.Time) {
+	if isFBPolyPair(p.Yes.Platform, p.No.Platform) {
+		if p.Yes.fbMarketID != 0 {
+			return p.Yes.fbMarketID, p.Yes.quote(p.YesBuyYes).UpdatedAt()
+		}
+		return p.No.fbMarketID, p.No.quote(p.NoBuyYes).UpdatedAt()
+	}
+	return 0, time.Time{}
+}
+
 func (r *Runner) bestFilledPick(group OutcomeGroup) (FilledPick, bool) {
 	_, best, ok := r.AllFilledPicks(group, r.limits())
 	return best, ok

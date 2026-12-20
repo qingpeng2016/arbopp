@@ -22,6 +22,25 @@ import (
 // ErrFBRejected means FB reported a terminal rejection for the bet.
 var ErrFBRejected = errors.New("fb bet rejected")
 
+// ErrFBMarketClosed identifies a terminal rejection that explicitly closes the quoted market.
+var ErrFBMarketClosed = errors.New("fb market closed")
+
+type fbRejection struct {
+	message      string
+	marketClosed bool
+}
+
+func (e fbRejection) Error() string { return ErrFBRejected.Error() + ": " + e.message }
+
+func (e fbRejection) Is(target error) bool {
+	return target == ErrFBRejected || (e.marketClosed && target == ErrFBMarketClosed)
+}
+
+func newFBRejection(platformReason, message string) error {
+	reason := strings.TrimRight(strings.TrimSpace(platformReason), "！!。.")
+	return fbRejection{message: message, marketClosed: reason == "盘口已关闭"}
+}
+
 // SendFBUser 用内存里的 user-token 直接提交下单，不经过下单前报价接口。
 func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity.MarketOutcome, buyYes bool, netQty, impliedProbPx float64, opts FBSendOpts) (watchgroup.SendResult, error) {
 	out := watchgroup.SendResult{ClientOrderID: newClientOrderID()}
@@ -87,10 +106,11 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 	orderID, st, acceptedOdds, acceptedStake := submitted.firstOrder()
 	if submitted.Code != 0 || (submitted.Success != nil && !*submitted.Success) {
-		reason := fbReasonWithBoard(submitted.reason(), fbCfg, oc, expectedOdds)
+		platformReason := submitted.reason()
+		reason := fbReasonWithBoard(platformReason, fbCfg, oc, expectedOdds)
 		if orderID == "" || st == 2 || st == 3 {
 			out.PlatformOrderID = orderID
-			return out, fmt.Errorf("%w: %s", ErrFBRejected, reason)
+			return out, newFBRejection(platformReason, reason)
 		}
 		out.PlatformOrderID = orderID
 		out.Pending = true
@@ -101,9 +121,6 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 	}
 	if acceptedStake <= 0 {
 		acceptedStake = stake
-	}
-	if acceptedOdds > 1 {
-		out.TradePrice = 1 / acceptedOdds
 	}
 	out.PlatformOrderID = orderID
 	var reason string
@@ -120,6 +137,9 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		}
 		out.Timing.KnownMS = time.Now().UnixMilli()
 	}
+	if acceptedOdds > 1 {
+		out.TradePrice = 1 / acceptedOdds
+	}
 	switch st {
 	case 4, 5:
 		fill := FBUSDSharesFromCNYPayout(acceptedStake * acceptedOdds)
@@ -129,7 +149,8 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 		out.Fill = fill
 		return out, nil
 	case 2, 3:
-		return out, fmt.Errorf("%w: %s", ErrFBRejected, fbReasonWithBoard(strings.TrimSpace(fmt.Sprintf("order status %d %s", st, reason)), fbCfg, oc, acceptedOdds))
+		message := fbReasonWithBoard(strings.TrimSpace(fmt.Sprintf("order status %d %s", st, reason)), fbCfg, oc, acceptedOdds)
+		return out, newFBRejection(reason, message)
 	default:
 		out.Pending = true
 		if orderID != "" {

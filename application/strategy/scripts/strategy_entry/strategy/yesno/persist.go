@@ -93,6 +93,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		if serial, ok := check["serial_execution"].(map[string]any); ok && serial["match_released_after_fb_rejection"] == true {
 			alert = "strategy_entry FB 已拒单，未发 POLY，本次开仓占位已释放"
 		}
+		if check["skip_order_detail"] == "fb_market_closed_quote_invalidated" {
+			alert = "strategy_entry FB 盘口已关闭，等待新可售报价"
+		}
 		_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, alert, fields)
 		return
 	}
@@ -214,6 +217,8 @@ func blockedReasonDescription(reason, detail string) string {
 		return "FB 开盘状态检查失败"
 	case "fb_sale_closed":
 		return "FB 已封盘"
+	case fbMarketClosedWaitingQuote:
+		return "FB 下单返回盘口关闭，等待该盘口的新可售报价"
 	case "fb_order_failed_poly_not_sent":
 		return "FB 下单失败，未继续下 POLY"
 	case "fb_poly_serial_price_limit":
@@ -239,6 +244,8 @@ var blockDetailDescriptions = map[string]string{
 	"fire_cooldown":                            "本场处于下单后的短冷却",
 	"awaiting_order_sync":                      "本场订单正在落库或等待终态同步",
 	"fb_rejected_zero_fill_released":           "FB 明确拒单且零成交，未下 POLY，本次同场下单占位已释放",
+	"fb_market_closed_quote_invalidated":       "FB 拒单确认盘口已关闭，本次未下 POLY，等待该盘口的新可售报价",
+	"fb_quote_not_newer_than_closed_rejection": "FB 报价早于或等于封盘回执时间，本次未发送订单",
 	"fb_order_rejected_zero_fill":              "FB 明确拒单且零成交，未下 POLY",
 	"fb_order_pending_confirmation":            "FB 订单结果待确认，未下 POLY",
 	"fb_order_filled_below_target":             "FB 已有成交但订单未确认足额完成，未下 POLY",
@@ -286,7 +293,7 @@ func appendOrderBlockFields(fields []notification.FieldPair, data map[string]any
 		}
 	}
 	if serial, ok := data["serial_execution"].(map[string]any); ok {
-		for _, key := range []string{"fb_price", "poly_best_ask", "combined_cost", "max_combined_cost"} {
+		for _, key := range []string{"fb_price", "poly_best_ask", "combined_cost", "max_combined_cost", "fb_market_id", "fb_quote_at_ms", "fb_closed_at_ms"} {
 			if value, ok := serial[key]; ok {
 				fields = append(fields, notification.FieldPair{Key: key, Value: formatAlertValue(value)})
 			}
