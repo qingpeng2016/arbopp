@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -246,8 +247,8 @@ func (s *Scheduler) loadTasksFromDB(ctx context.Context) ([]scheduleTask, error)
 			continue
 		}
 		out = append(out, scheduleTask{
-			module:          row.Module,
-			taskName:        row.TaskName,
+			module:          strings.TrimSpace(row.Module),
+			taskName:        strings.TrimSpace(row.TaskName),
 			intervalSeconds: row.IntervalSeconds,
 			enabled:         row.IsEnabled == 1,
 		})
@@ -278,6 +279,8 @@ func (s *Scheduler) Stop() error {
 }
 
 func (s *Scheduler) getHandleFunc(module, taskName string) func() {
+	module = strings.TrimSpace(module)
+	taskName = strings.TrimSpace(taskName)
 	if module != scheduleModule {
 		return nil
 	}
