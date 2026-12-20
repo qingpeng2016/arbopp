@@ -22,11 +22,12 @@ type TerminalPair struct {
 
 // TimeList 单次 Fire / 单次 HEDGE 腿的时间线（发起方多平台 key，对端单 key）。
 type TimeList struct {
-	V           int                       `json:"v"`
-	TriggerMS   int64                     `json:"trigger_ms"`
-	TriggerKind string                    `json:"trigger_kind"` // ws | http | hedge
-	PreAPIMS    map[string]int64          `json:"pre_api_ms"`
-	TerminalMS  map[string]TerminalPair   `json:"terminal_ms"`
+	V           int                     `json:"v"`
+	TriggerMS   int64                   `json:"trigger_ms"`
+	TriggerKind string                  `json:"trigger_kind"` // ws | http | hedge
+	PreAPIMS    map[string]int64        `json:"pre_api_ms"`
+	WaitMS      map[string]int64        `json:"wait_ms,omitempty"`
+	TerminalMS  map[string]TerminalPair `json:"terminal_ms"`
 }
 
 func NewWS(triggerMS int64) *TimeList {
@@ -50,8 +51,26 @@ func newList(triggerMS int64, kind string) *TimeList {
 		TriggerMS:   triggerMS,
 		TriggerKind: strings.TrimSpace(kind),
 		PreAPIMS:    map[string]int64{},
+		WaitMS:      map[string]int64{},
 		TerminalMS:  map[string]TerminalPair{},
 	}
+}
+
+// SetWait records time spent in a local submission gate before the exchange
+// request was started. It keeps replay and latency analysis honest when an
+// account-level throttle deliberately delays one leg.
+func (t *TimeList) SetWait(platform string, waitMS int64) {
+	if t == nil || waitMS <= 0 {
+		return
+	}
+	p := normPlatform(platform)
+	if p == "" {
+		return
+	}
+	if t.WaitMS == nil {
+		t.WaitMS = map[string]int64{}
+	}
+	t.WaitMS[p] = waitMS
 }
 
 func normPlatform(platform string) string {

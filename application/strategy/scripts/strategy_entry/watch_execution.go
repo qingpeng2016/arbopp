@@ -78,6 +78,17 @@ func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun
 	if !sess.Ready() {
 		return watchgroup.SendResult{}, errors.New("FB user token is not ready")
 	}
+	if !dryRun {
+		ctx := w.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		waitStart := time.Now()
+		if err := w.entry.waitForFBBetSlot(ctx); err != nil {
+			return watchgroup.SendResult{}, err
+		}
+		w.recordFBWait(time.Since(waitStart).Milliseconds())
+	}
 	w.recordPreAPI(appcommon.PlatformFB)
 	res, err := broker.SendFBUser(
 		context.Background(),

@@ -25,20 +25,28 @@ var ErrFBRejected = errors.New("fb bet rejected")
 // ErrFBMarketClosed identifies a terminal rejection that explicitly closes the quoted market.
 var ErrFBMarketClosed = errors.New("fb market closed")
 
+// ErrFBTooFrequent identifies FB account-level burst protection.
+var ErrFBTooFrequent = errors.New("fb bet too frequent")
+
 type fbRejection struct {
 	message      string
 	marketClosed bool
+	tooFrequent  bool
 }
 
 func (e fbRejection) Error() string { return ErrFBRejected.Error() + ": " + e.message }
 
 func (e fbRejection) Is(target error) bool {
-	return target == ErrFBRejected || (e.marketClosed && target == ErrFBMarketClosed)
+	return target == ErrFBRejected || (e.marketClosed && target == ErrFBMarketClosed) || (e.tooFrequent && target == ErrFBTooFrequent)
 }
 
 func newFBRejection(platformReason, message string) error {
 	reason := strings.TrimRight(strings.TrimSpace(platformReason), "！!。.")
-	return fbRejection{message: message, marketClosed: reason == "盘口已关闭"}
+	return fbRejection{
+		message:      message,
+		marketClosed: reason == "盘口已关闭",
+		tooFrequent:  strings.Contains(reason, "投注过于频繁") || strings.Contains(reason, "过于频繁"),
+	}
 }
 
 // SendFBUser 用内存里的 user-token 直接提交下单，不经过下单前报价接口。

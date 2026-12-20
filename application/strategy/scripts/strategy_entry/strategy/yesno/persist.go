@@ -244,6 +244,7 @@ var blockDetailDescriptions = map[string]string{
 	"fire_cooldown":                            "本场处于下单后的短冷却",
 	"awaiting_order_sync":                      "本场订单正在落库或等待终态同步",
 	"fb_rejected_zero_fill_released":           "FB 明确拒单且零成交，未下 POLY，本次同场下单占位已释放",
+	"fb_order_too_frequent_cooldown":           "FB 返回投注过于频繁，本场进入短冷却，避免重复请求",
 	"fb_market_closed_quote_invalidated":       "FB 拒单确认盘口已关闭，本次未下 POLY，等待该盘口的新可售报价",
 	"fb_quote_not_newer_than_closed_rejection": "FB 报价早于或等于封盘回执时间，本次未发送订单",
 	"fb_order_rejected_zero_fill":              "FB 明确拒单且零成交，未下 POLY",

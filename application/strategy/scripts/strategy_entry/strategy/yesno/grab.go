@@ -385,6 +385,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 						ordered = false
 						blockedAt = time.Now()
 						releaseRejectedFB = !tradeMock && errors.Is(fbErr, broker.ErrFBRejected) &&
+							!errors.Is(fbErr, broker.ErrFBTooFrequent) &&
 							!fbRes.Pending && !fbRes.RoutedPeer && fbRes.Fill == 0 && errors.Is(polyErr, errFBNotFilled)
 						serialBlockDetail = map[string]any{
 							"stage": "fb_first", "fb_fill": fbRes.Fill, "fb_pending": fbRes.Pending, "fb_order_id": fbRes.PlatformOrderID,
@@ -663,6 +664,9 @@ func serialBlockAudit(fb watchgroup.SendResult, fbErr, polyErr error, released b
 	case fb.Fill > 0:
 		return reason, "fb_order_filled_below_target"
 	case errors.Is(fbErr, broker.ErrFBRejected):
+		if errors.Is(fbErr, broker.ErrFBTooFrequent) {
+			return reason, "fb_order_too_frequent_cooldown"
+		}
 		return reason, "fb_order_rejected_zero_fill"
 	case fbErr != nil:
 		return reason, "fb_order_error"

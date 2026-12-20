@@ -9,6 +9,7 @@ func TestTimeListJSON(t *testing.T) {
 	tl := NewWS(1000)
 	tl.SetPreAPI("PREDICT", 1001)
 	tl.SetPreAPI("POLYMARKET", 1002)
+	tl.SetWait("FB", 1100)
 	ex := int64(1005)
 	tl.SetTerminal("PREDICT", &ex, 1010)
 	tl.SetTerminal("POLYMARKET", nil, 1003)
@@ -23,6 +24,10 @@ func TestTimeListJSON(t *testing.T) {
 	pre := m["pre_api_ms"].(map[string]any)
 	if len(pre) != 2 {
 		t.Fatalf("pre_api_ms=%v", pre)
+	}
+	wait := m["wait_ms"].(map[string]any)
+	if wait["FB"].(float64) != 1100 {
+		t.Fatalf("wait_ms=%v", wait)
 	}
 	term := m["terminal_ms"].(map[string]any)
 	pred := term["PREDICT"].(map[string]any)

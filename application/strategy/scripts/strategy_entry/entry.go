@@ -75,6 +75,8 @@ type Entry struct {
 	fireLatOnextwo   *DetectLatency
 	fbPrewarmMu      sync.Mutex
 	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
+	fbBetMu          sync.Mutex
+	fbBetNext        time.Time           // next allowed FB bet submission time
 	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
@@ -200,6 +202,36 @@ func (e *Entry) OrderCount() int64 {
 
 // mapKeyFireCooldown 同一 map_key 成功 Fire 后的短冷却（sim/实盘一致，防 WS 连打）。
 const mapKeyFireCooldown = 3 * time.Second
+
+// FB rejects bursts with “投注过于频繁”. This spaces request starts while
+// leaving Poly and the other platforms on their existing path.
+const fbBetMinInterval = 1100 * time.Millisecond
+
+func (e *Entry) waitForFBBetSlot(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	for {
+		e.fbBetMu.Lock()
+		now := time.Now()
+		wait := e.fbBetNext.Sub(now)
+		if wait <= 0 {
+			e.fbBetNext = now.Add(fbBetMinInterval)
+			e.fbBetMu.Unlock()
+			return nil
+		}
+		e.fbBetMu.Unlock()
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			if !t.Stop() {
+				<-t.C
+			}
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
 
 // openOrderPersistGrace 异步落库 + 对端 RELAY_IN 写入前，内存先挡一段时间。
 const openOrderPersistGrace = 5 * time.Second
