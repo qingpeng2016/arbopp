@@ -99,6 +99,19 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 	if price <= 0.001 || price >= 0.999 || qty <= 0 {
 		return
 	}
+	// Polymarket validates limit prices against the token's tick size. The
+	// hedge price is a safety ceiling, so round down to the nearest legal tick
+	// to keep the combined cost within the configured threshold.
+	tickSize := 0.01
+	if book, err := s.poly.GetOrderBook(ctx, httpentity.GetOrderBookRequest{TokenID: empty.TokenID}); err == nil && book != nil {
+		if parsed := parse(book.TickSize); parsed > 0 {
+			tickSize = parsed
+		}
+	}
+	price = floorToTick(price, tickSize)
+	if price <= 0.001 || price >= 0.999 {
+		return
+	}
 	repair := &persistententity.ArbBinaryOrder{
 		StrategyType: repairType, StrategyMode: persistententity.StrategyModeWSTaker,
 		ArbOppNo: fmt.Sprintf("leg-repair-%d", empty.ID), MapKey: empty.MapKey, SideNo: empty.SideNo,
@@ -111,7 +124,7 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 	if err != nil || !claimed {
 		return
 	}
-	req := httpentity.PlaceOrderReq{TokenID: empty.TokenID, LimitPrice: strconv.FormatFloat(price, 'f', 4, 64), LimitSize: strconv.FormatFloat(qty, 'f', 4, 64), Side: "BUY", OrderType: "GTC", PostOnly: true, IsMarket: false, NegRisk: false}
+	req := httpentity.PlaceOrderReq{TokenID: empty.TokenID, LimitPrice: formatOrderValue(price), LimitSize: formatOrderValue(qty), Side: "BUY", OrderType: "GTC", PostOnly: true, IsMarket: false, NegRisk: false}
 	resp, err := s.poly.PlaceOrder(ctx, req, cred.Account)
 	if err != nil || resp == nil || strings.TrimSpace(resp.OrderID) == "" {
 		msg := "supplement order failed"
@@ -198,3 +211,14 @@ func terminal(status string) bool {
 	return false
 }
 func parse(s string) float64 { v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64); return v }
+
+func floorToTick(price, tick float64) float64 {
+	if price <= 0 || tick <= 0 {
+		return 0
+	}
+	return decimal.NewFromFloat(price).Div(decimal.NewFromFloat(tick)).Floor().Mul(decimal.NewFromFloat(tick)).Round(8).InexactFloat64()
+}
+
+func formatOrderValue(value float64) string {
+	return strconv.FormatFloat(value, 'f', 8, 64)
+}

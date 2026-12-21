@@ -2,7 +2,9 @@ package mysql
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -54,11 +56,22 @@ func (r *ArbBinaryOrderImpl) ClaimRepair(ctx context.Context, source string, fil
 		}
 		// 按原始订单串行化。当前读可见上一个事务的占位，即使它尚未收到平台单号。
 		var existing []entity.ArbBinaryOrder
-		if err := tx.Clauses(lock).Select("id").Where("arb_opp_no = ?", repair.ArbOppNo).Limit(1).Find(&existing).Error; err != nil {
+		if err := tx.Clauses(lock).Where("arb_opp_no = ?", repair.ArbOppNo).Limit(1).Find(&existing).Error; err != nil {
 			return err
 		}
 		if len(existing) != 0 {
-			return nil
+			previous := existing[0]
+			// A repair rejected solely because its price was not aligned to the
+			// market tick can be retried after the caller recalculates the price.
+			// Keep the failed row for audit and give the retry a distinct id.
+			if strings.EqualFold(strings.TrimSpace(previous.Status), "ERROR") && previous.TradeQty.IsZero() &&
+				strings.TrimSpace(previous.PlatformOrderID) == "" && strings.Contains(strings.ToLower(previous.ErrMsg), "minimum tick size rule") {
+				retryID := time.Now().UnixNano()
+				repair.ArbOppNo = fmt.Sprintf("%s-retry-%d", repair.ArbOppNo, retryID)
+				repair.ClientOrderID = fmt.Sprintf("%s-retry-%d", repair.ClientOrderID, retryID)
+			} else {
+				return nil
+			}
 		}
 		if err := tx.Create(repair).Error; err != nil {
 			return err

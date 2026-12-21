@@ -17,3 +17,12 @@ func TestRepairEmptyCandidateSkipsAcknowledgedPendingOrder(t *testing.T) {
 		t.Fatal("a terminal no-fill order should be eligible")
 	}
 }
+
+func TestFloorToTickKeepsRepairPriceWithinThreshold(t *testing.T) {
+	if got := floorToTick(0.6718840579710145, 0.01); got != 0.67 {
+		t.Fatalf("floorToTick() = %v, want 0.67", got)
+	}
+	if got := floorToTick(0.6524, 0.001); got != 0.652 {
+		t.Fatalf("floorToTick() = %v, want 0.652", got)
+	}
+}
