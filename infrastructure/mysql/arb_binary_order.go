@@ -59,6 +59,15 @@ func (r *ArbBinaryOrderImpl) ClaimRepair(ctx context.Context, source string, fil
 		if err := tx.Clauses(lock).Where("arb_opp_no = ?", repair.ArbOppNo).Limit(1).Find(&existing).Error; err != nil {
 			return err
 		}
+		var retries []entity.ArbBinaryOrder
+		if err := tx.Clauses(lock).Where("arb_opp_no LIKE ?", repair.ArbOppNo+"-retry-%").Limit(1).Find(&retries).Error; err != nil {
+			return err
+		}
+		// A source may have at most one retry. This keeps a persistent exchange
+		// rejection from becoming a one-second database/order spam loop.
+		if len(retries) != 0 {
+			return nil
+		}
 		if len(existing) != 0 {
 			previous := existing[0]
 			// A repair rejected solely because its price was not aligned to the
