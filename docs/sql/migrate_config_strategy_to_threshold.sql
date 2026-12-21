@@ -3,7 +3,7 @@
 START TRANSACTION;
 
 CREATE TABLE IF NOT EXISTS config_strategy_migration_backup LIKE config_strategy;
-INSERT INTO config_strategy_migration_backup SELECT * FROM config_strategy;
+INSERT IGNORE INTO config_strategy_migration_backup SELECT * FROM config_strategy;
 
 ALTER TABLE config_strategy_threshold MODIFY config_key varchar(128) NOT NULL;
 
