@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
 
@@ -65,5 +66,20 @@ func TestReleaseMapKeyFirePreservesDatabaseProtection(t *testing.T) {
 		if acquired := e.TryAcquireMapKeyFire("match"); acquired == blocked {
 			t.Fatalf("db blocked = %t, acquired = %t", blocked, acquired)
 		}
+	}
+}
+
+func TestStrategyLocksAllowDifferentStrategiesOnSameMatch(t *testing.T) {
+	e := &Entry{mapKeyPins: map[string]time.Time{}}
+	binaryKey := watchgroup.StrategyLockKey("match", "BINARY_YES_NO")
+	oneXTwoKey := watchgroup.StrategyLockKey("match", "ONE_X2_YES_TRIPLE")
+	if !e.TryAcquireMapKeyFire(binaryKey) {
+		t.Fatal("binary strategy should acquire its own lock")
+	}
+	if !e.TryAcquireMapKeyFire(oneXTwoKey) {
+		t.Fatal("different strategy on the same match must acquire independently")
+	}
+	if e.TryAcquireMapKeyFire(binaryKey) {
+		t.Fatal("same match and strategy must remain blocked")
 	}
 }
