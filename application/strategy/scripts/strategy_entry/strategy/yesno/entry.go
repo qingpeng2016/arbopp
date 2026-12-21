@@ -88,6 +88,9 @@ func (r *Runner) OnBookUpdate(outcomeID uint, platform string, start time.Time) 
 	if oc := r.w.OutcomeAt(idx); oc == nil || !outcomeIsMoneyline(oc) {
 		return
 	}
+	if r.w.Ops.StrategyEnabled != nil && !r.w.Ops.StrategyEnabled("BINARY_YES_NO") {
+		return
+	}
 	if r.w != nil && r.w.Ops.BacktestMode {
 		r.grabOneBacktest(outcomeID)
 		return

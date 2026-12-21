@@ -147,9 +147,11 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 					fireFn()
 				}
 				fireEnd = time.Now()
-				r.noteFireLatency([]string{
-					tradePick.Legs[0].Platform, tradePick.Legs[1].Platform, tradePick.Legs[2].Platform,
-				}, fireStart)
+				plats := make([]string, 0, tradePick.count())
+				for i := 0; i < tradePick.count(); i++ {
+					plats = append(plats, tradePick.Legs[i].Platform)
+				}
+				r.noteFireLatency(plats, fireStart)
 				if tradeMock {
 					r.recent[fbMockTripleKey(tradePick)] = tradePick.At
 					r.w.ReleaseMockFire()
@@ -176,7 +178,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			hit.ArbOppNo = arbID
 			hit.TimeListJSON = fireTimeListJSON
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
-			plats := []string{p.Legs[0].Platform, p.Legs[1].Platform, p.Legs[2].Platform}
+			plats := make([]string, 0, p.count())
+			for i := 0; i < p.count(); i++ {
+				plats = append(plats, p.Legs[i].Platform)
+			}
 			trace := yesno.FireTraceBase(arbID, platform, start, computeStart, fireStart, fireEnd, plats, r.w.Ops.BookAgeMs)
 			execution := map[string]any{
 				"ordered": true, "order_qty": p.Qty, "fills": fills,
@@ -221,7 +226,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		}
 		detail := yesno.OrderBlockDetail(reason, p.SizeCheck.FailReason, orderBlockSource)
 		key := watchgroup.HitKey{
-			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index},
+			Kind: p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, func() int {
+				if p.count() > 2 {
+					return p.Legs[2].Index
+				}
+				return -1
+			}()},
 			Prices: p.Prices, Depths: p.LegSizes, Cost: p.Per, Quantity: p.Qty, SkipReason: reason,
 		}
 		if detail != "" {
@@ -252,7 +262,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 }
 
 func fbMockTripleKey(p TriplePick) watchgroup.HitKey {
-	return watchgroup.HitKey{Kind: "fb_mock_" + p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, p.Legs[2].Index}}
+	return watchgroup.HitKey{Kind: "fb_mock_" + p.Kind, Indices: [3]int{p.Legs[0].Index, p.Legs[1].Index, func() int {
+		if p.count() > 2 {
+			return p.Legs[2].Index
+		}
+		return -1
+	}()}}
 }
 
 func sameTriple(a, b TriplePick) bool {
@@ -275,8 +290,8 @@ func predictTripleBookOK(p TriplePick) bool {
 func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 	legs := make([]map[string]any, 0, 3)
 	ok = true
-	for i := range p.Legs {
-		fit, need, have := p.Legs[i].PredictFeeSharesFitBook(p.BuyYes, p.Qty)
+	for i := 0; i < p.count(); i++ {
+		fit, need, have := p.Legs[i].PredictFeeSharesFitBook(p.buyYesAt(i), p.Qty)
 		legs = append(legs, map[string]any{
 			"platform": p.Legs[i].Platform, "need": need, "book": have, "ok": fit,
 		})
@@ -291,14 +306,14 @@ func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
 	var wg sync.WaitGroup
 	wg.Add(3)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < pick.count(); i++ {
 		i := i
 		go func() {
 			defer wg.Done()
 			if send == nil {
 				return
 			}
-			res, err := send(pick.Legs[i].Index, pick.BuyYes, pick.Prices[i], pick.Qty, uint8(i+1))
+			res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.Qty, uint8(i+1))
 			sends[i], fills[i], errs[i] = res, res.Fill, err
 		}()
 	}

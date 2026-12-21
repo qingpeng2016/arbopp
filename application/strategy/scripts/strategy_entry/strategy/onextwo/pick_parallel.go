@@ -50,10 +50,10 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		return TriplePick{}, false
 	}
 	sizeInput := yesno.OrderSizeCheckInput{
-		Platforms: []string{a.Platform, b.Platform, c.Platform},
-		BestAsks:  []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
-		AskSizes:  []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
-		MaxOrderQty: lim.MaxOrderQty,
+		Platforms:    []string{a.Platform, b.Platform, c.Platform},
+		BestAsks:     []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
+		AskSizes:     []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
+		MaxOrderQty:  lim.MaxOrderQty,
 		AmountLimits: lim.AmountLimits,
 	}
 	if watchgroup.HasFB(a.Platform, b.Platform, c.Platform) {

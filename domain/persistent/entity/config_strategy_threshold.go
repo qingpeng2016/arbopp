@@ -9,7 +9,7 @@ import (
 // ConfigStrategyThreshold 策略阈值和扫描配置。
 type ConfigStrategyThreshold struct {
 	ID          uint            `gorm:"primaryKey;column:id;type:bigint unsigned;not null;autoIncrement"`
-	ConfigKey   string          `gorm:"column:config_key;type:varchar(64);not null"`
+	ConfigKey   string          `gorm:"column:config_key;type:varchar(128);not null"`
 	ConfigValue decimal.Decimal `gorm:"column:config_value;type:decimal(20,8);not null"`
 	ConfigText  *string         `gorm:"column:config_text;type:text;default:null"`
 	ValueType   string          `gorm:"column:value_type;type:varchar(16);not null;default:DECIMAL"`

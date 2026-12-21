@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
@@ -31,19 +30,7 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		return nil
 	}
 	strat := strings.TrimSpace(orders[0].StrategyType)
-	if persistententity.IsMakerArbMode(orders[0].StrategyMode, strat) {
-		title, fields := makerArbAlertFields(orders, settle)
-		if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
-			return err
-		}
-		logger.GetLogger().Info("order_fill_sync-order-notify",
-			zap.String("arb_opp_no", strings.TrimSpace(orders[0].ArbOppNo)),
-			zap.String("map_key", strings.TrimSpace(orders[0].MapKey)),
-			zap.String("strategy_mode", persistententity.StrategyModeMakerArb),
-			zap.String("strategy", persistententity.NormalizeMakerArbStrategyType(strat)),
-			zap.Bool("sim", orders[0].IsSim != 0))
-		return nil
-	}
+	_ = settle
 	mapKey := strings.TrimSpace(orders[0].MapKey)
 	fills := make([]float64, len(orders))
 	limits := make([]float64, len(orders))
@@ -177,7 +164,7 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		if ordersAlreadyNotified(orders) {
 			continue
 		}
-		settle := s.makerSettleAt(ctx, orders)
+		settle := time.Time{}
 		if err := SendArbOppOrderResultAlert(ctx, orders, mismatch, settle); err != nil {
 			notification.SendErrorLog(ctx, "order_fill_sync-notify-send", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
@@ -189,89 +176,6 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		sent++
 	}
 	return sent
-}
-
-func (s *Sync) makerSettleAt(ctx context.Context, orders []*persistententity.ArbBinaryOrder) time.Time {
-	if s == nil || s.profitRepo == nil || len(orders) == 0 || !persistententity.IsMakerArbMode(orders[0].StrategyMode, orders[0].StrategyType) {
-		return time.Time{}
-	}
-	row, err := s.profitRepo.FindByArbOppNo(ctx, strings.TrimSpace(orders[0].ArbOppNo))
-	if err != nil || row == nil || row.SettleAt == nil {
-		return time.Time{}
-	}
-	return row.SettleAt.UTC()
-}
-
-func makerArbAlertFields(orders []*persistententity.ArbBinaryOrder, settle time.Time) (string, []notification.FieldPair) {
-	sort.Slice(orders, func(i, j int) bool { return orders[i].SideNo < orders[j].SideNo })
-	var sxShares, sxNotional, polyNotional, sxFee, polyFee float64
-	var polyLegShares []float64
-	var filled time.Time
-	both := true
-	stratType := persistententity.NormalizeMakerArbStrategyType(orders[0].StrategyType)
-	fields := []notification.FieldPair{
-		{Key: "map_key", Value: strings.TrimSpace(orders[0].MapKey)},
-		{Key: "arb_opp_no", Value: strings.TrimSpace(orders[0].ArbOppNo)},
-		{Key: "strategy_mode", Value: persistententity.StrategyModeMakerArb},
-		{Key: "strategy", Value: stratType},
-	}
-	if orders[0].IsSim != 0 {
-		fields = append(fields, notification.FieldPair{Key: "is_sim", Value: "1"})
-	}
-	for _, o := range orders {
-		fill := nonNegFloat(o.TradeQty.InexactFloat64())
-		amt := nonNegFloat(o.TradeAmount.InexactFloat64())
-		px := nonNegFloat(o.TradePrice.InexactFloat64())
-		fee := nonNegFloat(o.Fee.InexactFloat64())
-		if amt <= 0 && px > 0 && fill > 0 {
-			amt = px * fill
-		}
-		if px <= 0 && fill > 0 && amt > 0 {
-			px = amt / fill
-		}
-		plat := strings.ToUpper(strings.TrimSpace(o.Platform))
-		switch plat {
-		case "SXBET":
-			sxShares += fill
-			sxNotional += amt
-			sxFee += fee
-		case "POLYMARKET":
-			polyLegShares = append(polyLegShares, fill)
-			polyNotional += amt
-			polyFee += fee
-		}
-		if fill <= 1e-8 {
-			both = false
-		}
-		if !o.SentAt.IsZero() && (filled.IsZero() || o.SentAt.Before(filled)) {
-			filled = o.SentAt.UTC()
-		}
-		fields = append(fields,
-			notification.FieldPair{Key: legLabel(o), Value: formatLeg(fill, px, amt, fee)},
-		)
-		if fill <= 1e-8 && strings.TrimSpace(o.ErrMsg) != "" {
-			fields = append(fields, notification.FieldPair{Key: legLabel(o) + " 错误", Value: o.ErrMsg})
-		}
-	}
-	st := makerarb.ComputeSettlementMulti(stratType, sxShares, polyLegShares, sxNotional, polyNotional, sxFee, polyFee, filled, settle)
-	fields = append(fields,
-		notification.FieldPair{Key: "成本", Value: formatUSDC(st.Cost)},
-		notification.FieldPair{Key: "手续费", Value: formatUSDC(st.Fee)},
-		notification.FieldPair{Key: "最小利润", Value: formatUSDC(st.MinProfit)},
-		notification.FieldPair{Key: "最小利润年化", Value: formatAnn(st.HasAnn, st.MinAnn)},
-		notification.FieldPair{Key: "最大利润", Value: formatUSDC(st.MaxProfit)},
-		notification.FieldPair{Key: "最大利润年化", Value: formatAnn(st.HasAnn, st.MaxAnn)},
-		notification.FieldPair{Key: "平均利润", Value: formatUSDC(st.AvgProfit)},
-		notification.FieldPair{Key: "平均利润年化", Value: formatAnn(st.HasAnn, st.AvgAnn)},
-	)
-	title := "maker_arb 对冲结果：有一边没买到"
-	note := "有一边没有成交，仓位是裸的。最小利润是裸的这边输，最大利润是裸的这边赢。"
-	if both && st.Status == "FULL" {
-		title = "maker_arb 对冲结果：各腿均已成交"
-		note = "全部赛果均已覆盖兑付。最小利润是最差赛果兑付，最大利润是最好赛果兑付，平均是各赛果均值。"
-	}
-	fields = append(fields, notification.FieldPair{Key: "说明", Value: note})
-	return title, fields
 }
 
 func formatLeg(shares, price, amount, fee float64) string {

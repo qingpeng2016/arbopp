@@ -72,6 +72,9 @@ func (r *Runner) OnBookUpdate(outcomeID uint, platform string, start time.Time) 
 	if lim.YesTripleMax <= 0 && lim.NoTripleMax <= 0 {
 		return
 	}
+	if r.w.Ops.StrategyEnabled != nil && !r.w.Ops.StrategyEnabled(StrategyTypeYesTriple) && !r.w.Ops.StrategyEnabled(StrategyTypeNoTriple) {
+		return
+	}
 	r.grabOne(outcomeID, platform, start)
 }
 

@@ -207,6 +207,28 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return w.entry.Params().MaxOrderAmount
 		},
+		StrategyEnabled: func(strategy string) bool {
+			if w.entry == nil {
+				return true
+			}
+			p := w.entry.Params()
+			switch strings.ToUpper(strings.TrimSpace(strategy)) {
+			case onextwo.StrategyTypeYesTriple:
+				return p.EnableOneX2YesTriple
+			case onextwo.StrategyTypeNoTriple:
+				return p.EnableOneX2NoTriple
+			case "BINARY_YES_NO":
+				return p.EnableBinaryYesNo
+			case "ONE_X2_VS_HALF_SPREAD_2LEG":
+				return p.EnableOneX2Half2Leg
+			case "ONE_X2_VS_HALF_SPREAD_3LEG":
+				return p.EnableOneX2Half3Leg
+			case "ONE_X2_NO_VS_HALF_SPREAD_3LEG":
+				return p.EnableOneX2NoHalf3Leg
+			default:
+				return true
+			}
+		},
 		OneX2Limits: func() (float64, float64) {
 			if w.entry == nil {
 				return 0, 0
@@ -761,6 +783,7 @@ func (w *watch) dispatchBookUpdate(outcomeID uint, platform string, start time.T
 	}
 	if w.onextwo != nil {
 		go w.onextwo.OnBookUpdate(outcomeID, platform, start)
+		go w.onextwo.OnCrossMarketUpdate(outcomeID, platform, start)
 	}
 }
 

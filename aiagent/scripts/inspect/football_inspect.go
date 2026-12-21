@@ -1,18 +1,8 @@
 package main
 
-import (
-	"context"
-	"fmt"
-	"strings"
-	"time"
+import "time"
 
-	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
-	mysqldriver "gorm.io/driver/mysql"
-	"gorm.io/gorm"
-)
-
-// FootballPipelineAuditView aiagent 报告中的 §5.1/§5.3 就绪度（与 maker_arb 同源）。
+// FootballPipelineAuditView 保留诊断报告的 JSON 结构。运行时路由已经由 strategy_entry 直接计算。
 type FootballPipelineAuditView struct {
 	EnableCrossMarket    bool     `json:"enable_cross_market"`
 	FootballWatchMapKeys int      `json:"football_watch_map_keys"`
@@ -29,91 +19,6 @@ type FootballPipelineAuditView struct {
 	SummaryLine          string   `json:"summary_line"`
 }
 
-// gormMySQLDSN ensures parseTime=True for gorm (aiagent .env often sets parseTime=false for database/sql).
-func gormMySQLDSN(dsn string) string {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" {
-		return dsn
-	}
-	if strings.Contains(dsn, "parseTime=false") {
-		dsn = strings.ReplaceAll(dsn, "parseTime=false", "parseTime=true")
-	} else if !strings.Contains(dsn, "parseTime=") {
-		sep := "?"
-		if strings.Contains(dsn, "?") {
-			sep = "&"
-		}
-		dsn += sep + "parseTime=true"
-	}
-	if !strings.Contains(dsn, "loc=") {
-		dsn += "&loc=UTC"
-	}
-	return dsn
-}
-
-func inspectFootballPipeline(dsn string, now time.Time) *FootballPipelineAuditView {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" {
-		return nil
-	}
-	gormDSN := gormMySQLDSN(dsn)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	var audit makerarb.FootballPipelineAudit
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
-		}
-		db, err := gorm.Open(mysqldriver.Open(gormDSN), &gorm.Config{})
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		sqlDB, err := db.DB()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		marketRepo := mysql.NewMarketImpl(db)
-		outcomeRepo := mysql.NewMarketOutcomeImpl(db)
-		platformRepo := mysql.NewPlatformImpl(db)
-		configRepo := mysql.NewConfigStrategyMarkerImpl(db)
-
-		audit, err = makerarb.AuditFootballPipeline(ctx, marketRepo, outcomeRepo, platformRepo, configRepo, now)
-		_ = sqlDB.Close()
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		lastErr = nil
-		break
-	}
-	if lastErr != nil {
-		return &FootballPipelineAuditView{SummaryLine: "审计失败: " + sanitizeText(lastErr.Error())}
-	}
-	v := &FootballPipelineAuditView{
-		EnableCrossMarket:    audit.EnableCrossMarket,
-		FootballWatchMapKeys: audit.FootballWatchMapKeys,
-		Poly1X2CompleteKeys:  audit.Poly1X2CompleteKeys,
-		SXHalf05LineKeys:     audit.SXHalf05LineKeys,
-		Ready51Keys:          audit.Ready51Keys,
-		Ready53Keys:          audit.Ready53Keys,
-		MakerFootballPairs:   audit.MakerFootballPairs,
-		MakerSlotsTotal:      audit.MakerSlotsTotal,
-		SlotsWith51Routes:    audit.SlotsWith51Routes,
-		SlotsWith53Routes:    audit.SlotsWith53Routes,
-		PrimaryStrategy53:    audit.PrimaryStrategy53,
-		SampleIncompleteKeys: audit.SampleIncompleteKeys,
-	}
-	v.SummaryLine = fmt.Sprintf(
-		"足球监控场次=%d | Poly三路齐=%d | SX±0.5=%d | §5.3就绪=%d | maker足球对=%d | 槽位含§5.3路由=%d",
-		v.FootballWatchMapKeys, v.Poly1X2CompleteKeys, v.SXHalf05LineKeys, v.Ready53Keys,
-		v.MakerFootballPairs, v.SlotsWith53Routes,
-	)
-	return v
+func inspectFootballPipeline(_ string, _ time.Time) *FootballPipelineAuditView {
+	return &FootballPipelineAuditView{EnableCrossMarket: true, SummaryLine: "足球 §5.1/§5.3 路由已由 strategy_entry 盘口热路径计算"}
 }

@@ -50,6 +50,12 @@ const (
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
 	thresholdMaxOrderCount       = "max_order_count"
 	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
+	thresholdEnableBinary        = "strategy.enable_binary_yes_no"
+	thresholdEnableOneX2Yes      = "strategy.enable_one_x2_yes_triple"
+	thresholdEnableOneX2No       = "strategy.enable_one_x2_no_triple"
+	thresholdEnableHalf2Leg      = "strategy.enable_one_x2_vs_half_spread_2leg"
+	thresholdEnableHalf3Leg      = "strategy.enable_one_x2_vs_half_spread_3leg"
+	thresholdEnableNoHalf3Leg    = "strategy.enable_one_x2_no_vs_half_spread_3leg"
 	defaultMaxCost               = 0.95
 	defaultFBPolySerialMaxCost   = 1.01
 	default1X2YesMax             = 0.95
@@ -82,6 +88,12 @@ type Params struct {
 	FBPolyEntryMaxShareMismatchPct float64 // 活跃配置缺失或为 0 时要求入场份额相同
 	MaxOrderAmount                 float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
 	SimOrdersEnabled               bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	EnableBinaryYesNo              bool
+	EnableOneX2YesTriple           bool
+	EnableOneX2NoTriple            bool
+	EnableOneX2Half2Leg            bool
+	EnableOneX2Half3Leg            bool
+	EnableOneX2NoHalf3Leg          bool
 	fees                           map[string]float64
 }
 
@@ -96,6 +108,8 @@ func defaultParams() Params {
 		PredictSlippage:      defaultPredictSlippage,
 		FillShareMismatchPct: defaultFillShareMismatchPct,
 		MaxOrderCount:        defaultMaxOrderCount,
+		EnableBinaryYesNo:    true, EnableOneX2YesTriple: true, EnableOneX2NoTriple: true,
+		EnableOneX2Half2Leg: true, EnableOneX2Half3Leg: true, EnableOneX2NoHalf3Leg: true,
 		fees: map[string]float64{
 			feeKey(appcommon.PlatformPolymarket, "Sports", ""): defaultPolySports,
 			feeKey(appcommon.PlatformKalshi, "Sports", ""):     defaultKalshiSports,
@@ -176,8 +190,22 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	if row, ok := e.thresholdRow(ctx, thresholdStrategySimOrders); ok {
 		p.SimOrdersEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
 	}
+	p.EnableBinaryYesNo = e.strategyEnabled(ctx, thresholdEnableBinary, true)
+	p.EnableOneX2YesTriple = e.strategyEnabled(ctx, thresholdEnableOneX2Yes, true)
+	p.EnableOneX2NoTriple = e.strategyEnabled(ctx, thresholdEnableOneX2No, true)
+	p.EnableOneX2Half2Leg = e.strategyEnabled(ctx, thresholdEnableHalf2Leg, true)
+	p.EnableOneX2Half3Leg = e.strategyEnabled(ctx, thresholdEnableHalf3Leg, true)
+	p.EnableOneX2NoHalf3Leg = e.strategyEnabled(ctx, thresholdEnableNoHalf3Leg, true)
 	p.fees = e.loadFees(ctx, p.fees)
 	return p
+}
+
+func (e *Entry) strategyEnabled(ctx context.Context, key string, fallback bool) bool {
+	row, ok := e.thresholdRow(ctx, key)
+	if !ok {
+		return fallback
+	}
+	return row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5)) && row.Status == 1
 }
 
 // loadFees 把启用中的手续费行盖到默认系数上。比较路径只读这份 map。

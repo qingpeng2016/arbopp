@@ -12,6 +12,8 @@ import (
 type TriplePick struct {
 	Kind        string // OppKindYesTriple | OppKindNoTriple
 	BuyYes      bool
+	BuyYesByLeg [3]bool
+	LegCount    int
 	Legs        [3]yesno.ExecSide
 	Prices      [3]float64 // 卖一裸价（不含费，与 leg_*_best_ask 一致）
 	Costs       [3]float64 // 单位净兑付含费成本
@@ -83,4 +85,18 @@ func (r *Runner) groupIsMoneyline(g yesno.OutcomeGroup) bool {
 		}
 	}
 	return true
+}
+
+func (p TriplePick) count() int {
+	if p.LegCount >= 2 && p.LegCount <= 3 {
+		return p.LegCount
+	}
+	return 3
+}
+
+func (p TriplePick) buyYesAt(i int) bool {
+	if p.LegCount >= 2 && p.LegCount <= 3 {
+		return p.BuyYesByLeg[i]
+	}
+	return p.BuyYes
 }

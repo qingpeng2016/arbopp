@@ -9,7 +9,6 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/historydata/synthetic"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/legrepair"
-	makerarb "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/maker_arb"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/manualevent"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
@@ -56,7 +55,6 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(synthetic.NewSync)
 	_ = c.Provide(backtest.NewReplay)
 	_ = c.Provide(strategyentry.NewEntry)
-	_ = c.Provide(makerarb.NewBotEntry)
 	_ = c.Provide(marketsync.NewMarketSync)
 	_ = c.Provide(marketmap.NewMarketMap)
 	_ = c.Provide(statcollect.NewCollect)

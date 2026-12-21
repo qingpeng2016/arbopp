@@ -40,8 +40,9 @@ type Ops struct {
 	// FBSaleOpen 检查 FB 盘口对应 outcome 是否仍可下单。
 	FBSaleOpen func(outcomeIndex int, check map[string]any) (bool, error)
 	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
-	MaxOrderAmount func() float64
-	OneX2Limits    func() (yesTripleMax, noTripleMax float64)
+	MaxOrderAmount  func() float64
+	OneX2Limits     func() (yesTripleMax, noTripleMax float64)
+	StrategyEnabled func(strategy string) bool
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。
 	FillShareMismatchPct func() float64
 	TradeFee             func(platform, category, sub string) float64

@@ -82,6 +82,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		{Key: "per_share", Value: strconv.FormatFloat(pick.Per, 'f', -1, 64)},
 	}
 	for i, leg := range pick.Legs {
+		if i >= pick.count() {
+			break
+		}
 		px := pick.Prices[i]
 		fields = append(fields,
 			notification.FieldPair{Key: "leg" + strconv.Itoa(i+1), Value: leg.Platform + " " + tripleSide},
@@ -132,7 +135,7 @@ func snapshotTimes(d persistDeps) (time.Time, int64) {
 
 func buildOppBacktest(d persistDeps, mapKey string, hit GrabHit) *persistententity.BacktestArbBinaryOpportunity {
 	pick := hit.Pick
-	if !pick.At.IsZero() && (!hit.Legs[0].OK || !hit.Legs[1].OK || !hit.Legs[2].OK) {
+	if !pick.At.IsZero() && (!hit.Legs[0].OK || !hit.Legs[1].OK || (pick.count() > 2 && !hit.Legs[2].OK)) {
 		return nil
 	}
 	now := pick.At
@@ -150,7 +153,7 @@ func buildOppBacktest(d persistDeps, mapKey string, hit GrabHit) *persistententi
 	profitBase := 1.0
 	thKey := ThresholdKeyYesTriple
 	thVal := hit.Limits.YesTripleMax
-	if !pick.BuyYes {
+	if pick.Kind == StrategyTypeNoTriple || pick.Kind == persistententity.StrategyTypeOneX2NoVsHalfSpread3Leg {
 		profitBase = 2.0
 		thKey = ThresholdKeyNoTriple
 		thVal = hit.Limits.NoTripleMax
@@ -199,9 +202,9 @@ func saveBacktest(ctx context.Context, d persistDeps, mapKey string, hit GrabHit
 		return false
 	}
 	if d.btOrd != nil && row.ID > 0 {
-		strat := StrategyTypeYesTriple
-		if !hit.Pick.BuyYes {
-			strat = StrategyTypeNoTriple
+		strat := hit.Pick.Kind
+		if strat == "" {
+			strat = StrategyTypeYesTriple
 		}
 		orders := ordersForHit(d.task, strat, mapKey, row.ID, hit, row.SnapshotAt)
 		if err := d.btOrd.BatchCreate(runCtx, nil, orders); err != nil {
@@ -250,9 +253,9 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 	}
 	arbNo := yesno.ArbOppNoFrom(hit.ArbOppNo, hit.ExtData)
 	if !hit.DryRun && d.order != nil && arbNo != "" {
-		strat := StrategyTypeYesTriple
-		if !hit.Pick.BuyYes {
-			strat = StrategyTypeNoTriple
+		strat := hit.Pick.Kind
+		if strat == "" {
+			strat = StrategyTypeYesTriple
 		}
 		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit.TimeListJSON, hit, live.SnapshotAt)
 		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
@@ -268,24 +271,30 @@ func ordersForHit(taskID uint, strategyType, mapKey string, oppID uint, hit Grab
 	pick := hit.Pick
 	out := make([]*persistententity.BacktestOrder, 0, 3)
 	for i, leg := range pick.Legs {
+		if i >= pick.count() {
+			break
+		}
 		px := pick.Prices[i]
 		fill := pick.Qty
 		if hit.DryRun {
 			fill = 0
 		}
-		out = append(out, yesno.BacktestOrderForSide(strategyType, taskID, mapKey, oppID, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, nil))
+		out = append(out, yesno.BacktestOrderForSide(strategyType, taskID, mapKey, oppID, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.Qty, px, fill, nil))
 	}
 	return out
 }
 
 func tripleArbQtyProfit(profitSpace float64, pick TriplePick) (decimal.Decimal, decimal.Decimal) {
-	for _, leg := range pick.Legs {
-		if leg.QuoteWithoutSize(pick.BuyYes) {
+	for i, leg := range pick.Legs {
+		if i >= pick.count() {
+			break
+		}
+		if leg.QuoteWithoutSize(pick.buyYesAt(i)) {
 			return decimal.Zero, decimal.Zero
 		}
 	}
 	minQ := pick.LegSizes[0]
-	for i := 1; i < 3; i++ {
+	for i := 1; i < pick.count(); i++ {
 		if pick.LegSizes[i] > 0 && (minQ <= 0 || pick.LegSizes[i] < minQ) {
 			minQ = pick.LegSizes[i]
 		}
@@ -298,15 +307,14 @@ func tripleArbQtyProfit(profitSpace float64, pick TriplePick) (decimal.Decimal, 
 
 func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPersistSnap) (leg1Info, leg1Books, leg2Info, leg2Books, leg3Info, leg3Books string) {
 	leg1Info, leg1Books, leg2Info, leg2Books, leg3Info, leg3Books = "{}\n", "{}\n", "{}\n", "{}\n", "{}\n", "{}\n"
-	buy := pick.BuyYes
 	if d.drawLegInfo != nil {
-		leg1Info = d.drawLegInfo(pick.Legs[0].Index, buy)
+		leg1Info = d.drawLegInfo(pick.Legs[0].Index, pick.buyYesAt(0))
 	}
 	if d.yesLegInfo != nil {
-		leg2Info = d.yesLegInfo(pick.Legs[1].Index, buy)
+		leg2Info = d.yesLegInfo(pick.Legs[1].Index, pick.buyYesAt(1))
 	}
 	if d.noLegInfo != nil {
-		leg3Info = d.noLegInfo(pick.Legs[2].Index, buy)
+		leg3Info = d.noLegInfo(pick.Legs[2].Index, pick.buyYesAt(2))
 	}
 	for i := range snaps {
 		if strings.TrimSpace(snaps[i].OrderBooks) == "" {
@@ -323,13 +331,13 @@ func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPers
 	}
 	if d.legBooks != nil {
 		if strings.TrimSpace(leg1Books) == "" || leg1Books == "{}\n" {
-			leg1Books = d.legBooks(pick.Legs[0].Index, buy)
+			leg1Books = d.legBooks(pick.Legs[0].Index, pick.buyYesAt(0))
 		}
 		if strings.TrimSpace(leg2Books) == "" || leg2Books == "{}\n" {
-			leg2Books = d.legBooks(pick.Legs[1].Index, buy)
+			leg2Books = d.legBooks(pick.Legs[1].Index, pick.buyYesAt(1))
 		}
 		if strings.TrimSpace(leg3Books) == "" || leg3Books == "{}\n" {
-			leg3Books = d.legBooks(pick.Legs[2].Index, buy)
+			leg3Books = d.legBooks(pick.Legs[2].Index, pick.buyYesAt(2))
 		}
 	}
 	for _, p := range []*string{&leg1Info, &leg1Books, &leg2Info, &leg2Books, &leg3Info, &leg3Books} {
@@ -344,6 +352,9 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeL
 	pick := hit.Pick
 	out := make([]*persistententity.ArbBinaryOrder, 0, 3)
 	for i, leg := range pick.Legs {
+		if i >= pick.count() {
+			break
+		}
 		px := pick.Prices[i]
 		fill := hit.Fills[i]
 		var sendErr error
@@ -354,7 +365,7 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeL
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.BuyYes, pick.Qty, px, fill, sendErr, send); o != nil {
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.Qty, px, fill, sendErr, send); o != nil {
 			out = append(out, o)
 		}
 	}
