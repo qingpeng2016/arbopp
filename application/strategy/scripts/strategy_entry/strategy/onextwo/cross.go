@@ -64,8 +64,10 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 		}
 	}
 	mapKey := r.w.MapKey
-	strategyType := best.Kind
-	lockKey := watchgroup.StrategyLockKey(mapKey, strategyType)
+	lockKey := mapKey
+	if best != nil {
+		lockKey = watchgroup.StrategyLockKey(mapKey, best.Kind)
+	}
 	blocked := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 	ordered := false
 	var fills [3]float64
