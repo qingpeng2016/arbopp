@@ -1,17 +1,19 @@
 -- FB market_sync：降 detail 频率、保热场新鲜度。在 test/prod 业务库执行后重启 bot。
--- 依赖：market_category 已有 FB Football 行；config_strategy 表存在。
+-- 依赖：market_category 已有 FB Football 行；配置写入 config_strategy_threshold。
 
-INSERT INTO config_strategy (group_name, item_key, item_value, value_type, description, sort_no, is_enabled)
+INSERT INTO config_strategy_threshold (config_key, config_value, config_text, value_type, description, status)
 VALUES
-  ('market_sync', 'fb_detail_ttl_hot_sec', '90', 'DECIMAL', '已对盘/近开赛 FB 场：getMatchDetail 最短间隔（秒）', 20, 1),
-  ('market_sync', 'fb_detail_ttl_cold_sec', '300', 'DECIMAL', '其他 ACTIVE FB 场：detail 最短间隔（秒）', 21, 1),
-  ('market_sync', 'fb_detail_min_interval_ms', '100', 'DECIMAL', '每次 getMatchDetail 前间隔（毫秒）', 22, 1),
-  ('market_sync', 'fb_cold_detail_max_per_round', '250', 'DECIMAL', '每轮非优先场 detail 上限（0=用默认 250）', 23, 1),
-  ('market_sync', 'fb_pre_event_priority_minutes', '60', 'DECIMAL', '近开赛纳入优先刷新（分钟，UTC event_start_time）', 24, 1)
+  ('legacy.market_sync.fb_detail_ttl_hot_sec', 90, '90', 'DECIMAL', '已对盘/近开赛 FB 场：getMatchDetail 最短间隔（秒）', 1),
+  ('legacy.market_sync.fb_detail_ttl_cold_sec', 300, '300', 'DECIMAL', '其他 ACTIVE FB 场：detail 最短间隔（秒）', 1),
+  ('legacy.market_sync.fb_detail_min_interval_ms', 100, '100', 'DECIMAL', '每次 getMatchDetail 前间隔（毫秒）', 1),
+  ('legacy.market_sync.fb_cold_detail_max_per_round', 250, '250', 'DECIMAL', '每轮非优先场 detail 上限（0=用默认 250）', 1),
+  ('legacy.market_sync.fb_pre_event_priority_minutes', 60, '60', 'DECIMAL', '近开赛纳入优先刷新（分钟，UTC event_start_time）', 1)
 ON DUPLICATE KEY UPDATE
-  item_value = VALUES(item_value),
+  config_value = VALUES(config_value),
+  config_text = VALUES(config_text),
+  value_type = VALUES(value_type),
   description = VALUES(description),
-  is_enabled = VALUES(is_enabled);
+  status = VALUES(status);
 
 -- 仅同步 league_aliases 中的联赛；去掉滚球 type=1，降低列表与 detail 基数。
 UPDATE market_category
