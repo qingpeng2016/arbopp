@@ -14,6 +14,7 @@ import (
 	strategyentry "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry"
 	entrystat "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/stat"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
+	mysqlclient "github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/mysql"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -100,20 +101,22 @@ func (c *Collect) Run(ctx context.Context) {
 	}
 
 	// 快路径 SQL 先落库；应对场次计数放在后面，避免前面全量 outcome 拖死整轮。
-	err = c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for _, g := range []string{groupMarketCount, groupOutcomeCount, groupMapKeyCount} {
-			if err := c.statRepo.DeleteByGroup(ctx, tx, g); err != nil {
+	err = mysqlclient.WithDeadlockRetry(func() error {
+		return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for _, g := range []string{groupMarketCount, groupOutcomeCount, groupMapKeyCount} {
+				if err := c.statRepo.DeleteByGroup(ctx, tx, g); err != nil {
+					return err
+				}
+			}
+			all := make([]*persistententity.StatKV, 0, len(marketRows)+len(outcomeRows)+len(mapKeyRows))
+			all = append(all, marketRows...)
+			all = append(all, outcomeRows...)
+			all = append(all, mapKeyRows...)
+			if err := c.statRepo.BatchCreate(ctx, tx, all); err != nil {
 				return err
 			}
-		}
-		all := make([]*persistententity.StatKV, 0, len(marketRows)+len(outcomeRows)+len(mapKeyRows))
-		all = append(all, marketRows...)
-		all = append(all, outcomeRows...)
-		all = append(all, mapKeyRows...)
-		if err := c.statRepo.BatchCreate(ctx, tx, all); err != nil {
-			return err
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		notification.SendErrorLog(ctx, "stat_collect-persist-counts-failed", zap.Error(err))
@@ -159,18 +162,20 @@ func (c *Collect) Run(ctx context.Context) {
 	}
 	auditRows := mapKeyAuditRows(audit)
 
-	err = c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := c.statRepo.DeleteByGroupItems(ctx, tx, groupMapKeyAudit, mapKeyAuditPurgeItemKeys()); err != nil {
-			return err
-		}
-		if err := c.statRepo.UpsertBatch(ctx, tx, auditRows); err != nil {
-			return err
-		}
-		metaRows := []*persistententity.StatKV{
-			kvStat(groupStatMeta, "last_refreshed_at", start.UTC().Format(time.RFC3339), "datetime", "最近一次统计时间", 1),
-			kvStat(groupStatMeta, "refresh_ms", strconv.FormatInt(time.Since(start).Milliseconds(), 10), "int", "本轮写入耗时（毫秒）", 2),
-		}
-		return c.statRepo.UpsertBatch(ctx, tx, metaRows)
+	err = mysqlclient.WithDeadlockRetry(func() error {
+		return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := c.statRepo.DeleteByGroupItems(ctx, tx, groupMapKeyAudit, mapKeyAuditPurgeItemKeys()); err != nil {
+				return err
+			}
+			if err := c.statRepo.UpsertBatch(ctx, tx, auditRows); err != nil {
+				return err
+			}
+			metaRows := []*persistententity.StatKV{
+				kvStat(groupStatMeta, "last_refreshed_at", start.UTC().Format(time.RFC3339), "datetime", "最近一次统计时间", 1),
+				kvStat(groupStatMeta, "refresh_ms", strconv.FormatInt(time.Since(start).Milliseconds(), 10), "int", "本轮写入耗时（毫秒）", 2),
+			}
+			return c.statRepo.UpsertBatch(ctx, tx, metaRows)
+		})
 	})
 	if err != nil {
 		notification.SendErrorLog(ctx, "stat_collect-persist-failed", zap.Error(err))
