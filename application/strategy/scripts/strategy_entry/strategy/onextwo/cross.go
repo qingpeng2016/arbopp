@@ -150,7 +150,7 @@ func (r *Runner) crossPicks() []TriplePick {
 	if len(poly) < 3 || len(handicaps) == 0 {
 		return nil
 	}
-	var draw crossPolyLeg
+	draw := crossPolyLeg{idx: -1}
 	var teams []crossPolyLeg
 	for _, p := range poly {
 		if p.draw {
@@ -159,7 +159,7 @@ func (r *Runner) crossPicks() []TriplePick {
 			teams = append(teams, p)
 		}
 	}
-	if draw.idx == 0 || len(teams) != 2 {
+	if draw.idx < 0 || len(teams) != 2 {
 		return nil
 	}
 	var out []TriplePick
@@ -179,12 +179,12 @@ func (r *Runner) crossPicks() []TriplePick {
 		}
 		// -0.5 side. SX YES means minus team wins. The opposite orientation uses SX NO.
 		sxBuyMinus := sxMinusYes
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_VS_HALF_SPREAD_3LEG", 1))
+		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, false, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
+		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, true, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_VS_HALF_SPREAD_3LEG", 1))
 		// +0.5 side. SX NO means minus team does not win.
 		sxBuyPlus := !sxBuyMinus
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_NO_VS_HALF_SPREAD_3LEG", 2))
+		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, true, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
+		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, false, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_NO_VS_HALF_SPREAD_3LEG", 2))
 	}
 	filtered := out[:0]
 	for _, p := range out {
@@ -195,7 +195,16 @@ func (r *Runner) crossPicks() []TriplePick {
 	return filtered
 }
 
-func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSide, sxBuy bool, polys []crossPolyLeg, kind string, payout float64) TriplePick {
+// TryCrossPicks returns the currently valid §5.3 combinations without firing
+// orders. Backtest replay uses this read-only path after a complete snapshot.
+func (r *Runner) TryCrossPicks() []TriplePick {
+	if r == nil || r.w == nil {
+		return nil
+	}
+	return r.crossPicks()
+}
+
+func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSide, sxBuy bool, polyBuyYes bool, polys []crossPolyLeg, kind string, payout float64) TriplePick {
 	p := TriplePick{Kind: kind, LegCount: 1 + len(polys), BuyYes: payout < 1.5, At: at}
 	p.BuyYesByLeg[0] = sxBuy
 	p.Legs[0] = sx
@@ -207,11 +216,10 @@ func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSi
 		if !ok {
 			return TriplePick{}
 		}
-		buy := payout >= 1.5
-		p.BuyYesByLeg[j] = buy
+		p.BuyYesByLeg[j] = polyBuyYes
 		p.Legs[j] = side
-		p.Prices[j], p.LegSizes[j], _ = side.TopAskSz(buy)
-		p.Costs[j], _, _ = side.PayoutQuote(buy, at)
+		p.Prices[j], p.LegSizes[j], _ = side.TopAskSz(polyBuyYes)
+		p.Costs[j], _, _ = side.PayoutQuote(polyBuyYes, at)
 	}
 	var sum float64
 	for i := 0; i < p.count(); i++ {

@@ -343,11 +343,22 @@ func (r *Runner) OnBookUpdateAfterReplay() {
 		return
 	}
 	r.grabOneBacktest()
+	r.grabCrossBacktest()
 }
 
 // TryTriplePick 只读试算（历史扫描等）。
 func (r *Runner) TryTriplePick() (TriplePick, bool) {
 	return r.bestTriplePick()
+}
+
+func (r *Runner) grabCrossBacktest() {
+	if r == nil || r.w == nil || !r.w.Ops.BacktestMode {
+		return
+	}
+	lim := r.limits()
+	for _, p := range r.TryCrossPicks() {
+		SaveGrabHit(r.w.Context(), r.persistDeps(), r.w.MapKey, GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim})
+	}
 }
 
 func (r *Runner) grabOneBacktest() {

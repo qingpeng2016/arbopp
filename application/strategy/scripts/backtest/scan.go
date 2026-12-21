@@ -38,8 +38,8 @@ func ScanMapKeyOpportunities(
 		return out, fmt.Errorf("repo nil")
 	}
 	_, snaps, err := historyRepo.List(ctx, nil, map[string]interface{}{
-		"map_key = ?":      mapKey,
-		"record_kind = ?":  persistententity.HistoryRecordKindSnapshot,
+		"map_key = ?":        mapKey,
+		"record_kind = ?":    persistententity.HistoryRecordKindSnapshot,
 		"snapshot_at_ms > ?": 0,
 	}, "snapshot_at_ms asc, id asc", "")
 	if err != nil {
@@ -89,6 +89,14 @@ func ScanMapKeyOpportunities(
 		}
 		if sess.onextwo != nil {
 			if pick, ok := sess.onextwo.TryTriplePick(); ok {
+				out.TotalHits++
+				secHit = true
+				if out.FirstHitSec < 0 {
+					out.FirstHitSec = sec
+					out.SamplePer = pick.Per
+				}
+			}
+			for _, pick := range sess.onextwo.TryCrossPicks() {
 				out.TotalHits++
 				secHit = true
 				if out.FirstHitSec < 0 {
