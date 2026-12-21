@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS `account` (
 
 CREATE TABLE IF NOT EXISTS `config_strategy_threshold` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-  `config_key` varchar(64) NOT NULL,
+  `config_key` varchar(128) NOT NULL,
   `config_value` decimal(20,8) NOT NULL,
   `config_text` text COMMENT '文本配置值',
   `value_type` varchar(16) NOT NULL DEFAULT 'DECIMAL',
