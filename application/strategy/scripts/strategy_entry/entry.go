@@ -16,6 +16,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/persist"
 	entrystat "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/stat"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/wsbookqueue"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/notification"
@@ -59,16 +60,16 @@ type Entry struct {
 	paramBox     atomic.Value
 	credBox      atomic.Value
 	wsStaggerBox atomic.Value
-	// openOrderKeysBox：仍有未终态订单的 map_key 集合（reconcile 刷库；WS 热路径只读内存）。
+	// openOrderKeysBox：仍有未终态订单的 比赛+策略锁键集合（reconcile 刷库；WS 热路径只读内存）。
 	openOrderKeysBox atomic.Value
 	// warnKalshiKey 没有 Kalshi 签名账户时只打一次日志。
 	warnKalshiKey atomic.Bool
 	// orderCount 本进程 Fire 占坑次数（与 max_order_count 共用）。
 	orderCount       atomic.Int64
 	fireCooldownMu   sync.Mutex
-	fireCooldown     map[string]time.Time // map_key → 冷却截止
+	fireCooldown     map[string]time.Time // 比赛+策略锁键 → 冷却截止
 	mapKeyPinsMu     sync.Mutex
-	mapKeyPins       map[string]time.Time // Fire 后 pinned 到首 sync / 非终态清除
+	mapKeyPins       map[string]time.Time // 比赛+策略锁键，Fire 后 pinned 到首 sync / 非终态清除
 	detectLatYesno   *DetectLatency
 	detectLatOnextwo *DetectLatency
 	fireLatYesno     *DetectLatency
@@ -236,6 +237,11 @@ func (e *Entry) waitForFBBetSlot(ctx context.Context) error {
 // openOrderPersistGrace 异步落库 + 对端 RELAY_IN 写入前，内存先挡一段时间。
 const openOrderPersistGrace = 5 * time.Second
 
+type strategyLockOrderRepo interface {
+	ListNonTerminalStrategyKeys(context.Context) ([]string, error)
+	HasNonTerminalByStrategyKey(context.Context, string, string) (bool, error)
+}
+
 // MapKeyInFireCooldown 冷却期内视为「有未完成单」，阻塞新开仓。
 func (e *Entry) MapKeyInFireCooldown(mapKey string) bool {
 	if e == nil {
@@ -298,7 +304,13 @@ func (e *Entry) TryConsumeOrderSlot() bool {
 func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 	out := map[string]struct{}{}
 	if e.orderRepo != nil {
-		keys, err := e.orderRepo.ListNonTerminalMapKeys(ctx)
+		var keys []string
+		var err error
+		if scoped, ok := e.orderRepo.(strategyLockOrderRepo); ok {
+			keys, err = scoped.ListNonTerminalStrategyKeys(ctx)
+		} else {
+			keys, err = e.orderRepo.ListNonTerminalMapKeys(ctx)
+		}
 		if err != nil {
 			notification.SendErrorLog(ctx, "strategy_entry-ListNonTerminalMapKeysFailed", zap.Error(err))
 			if v := e.openOrderKeysBox.Load(); v != nil {
@@ -320,7 +332,17 @@ func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 		if since.IsZero() || now.Sub(since) < openOrderPersistGrace || e.orderRepo == nil {
 			continue
 		}
-		nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, k)
+		var nt bool
+		var err error
+		if scoped, ok := e.orderRepo.(strategyLockOrderRepo); ok {
+			if rawMapKey, strategyType, valid := watchgroup.SplitStrategyLockKey(k); valid {
+				nt, err = scoped.HasNonTerminalByStrategyKey(ctx, rawMapKey, strategyType)
+			} else {
+				nt, err = e.orderRepo.HasNonTerminalByMapKey(ctx, k)
+			}
+		} else {
+			nt, err = e.orderRepo.HasNonTerminalByMapKey(ctx, k)
+		}
 		if err != nil {
 			continue
 		}
@@ -472,7 +494,17 @@ func (e *Entry) refreshMapKeyOpenState(ctx context.Context, mapKey string) {
 	if since.IsZero() || time.Since(since) < openOrderPersistGrace {
 		return
 	}
-	nt, err := e.orderRepo.HasNonTerminalByMapKey(ctx, mapKey)
+	var nt bool
+	var err error
+	if scoped, ok := e.orderRepo.(strategyLockOrderRepo); ok {
+		if rawMapKey, strategyType, valid := watchgroup.SplitStrategyLockKey(mapKey); valid {
+			nt, err = scoped.HasNonTerminalByStrategyKey(ctx, rawMapKey, strategyType)
+		} else {
+			nt, err = e.orderRepo.HasNonTerminalByMapKey(ctx, mapKey)
+		}
+	} else {
+		nt, err = e.orderRepo.HasNonTerminalByMapKey(ctx, mapKey)
+	}
 	if err != nil || nt {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderelay"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/noderoute"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 )
 
 func (e *Entry) NodeProfile() *noderoute.Profile {
@@ -75,10 +76,16 @@ func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) {
 	e.mu.Lock()
 	r := e.watches[mapKey]
 	e.mu.Unlock()
+	strategyType := strings.TrimSpace(cmd.StrategyType)
+	if strategyType == "" {
+		strategyType = "BINARY_YES_NO"
+	}
 	orders := distributed.InboundOrders{
-		OppRepo:         e.oppRepo,
-		OrderRepo:       e.orderRepo,
-		OnOrdersWritten: e.MarkMapKeyOpenOrders,
+		OppRepo:   e.oppRepo,
+		OrderRepo: e.orderRepo,
+		OnOrdersWritten: func(key string) {
+			e.MarkMapKeyOpenOrders(watchgroup.StrategyLockKey(key, strategyType))
+		},
 	}
 	simOrders := func() bool { return e.Params().SimOrdersEnabled }
 	if r == nil || r.ws == nil {

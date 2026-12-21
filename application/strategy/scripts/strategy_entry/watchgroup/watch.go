@@ -2,6 +2,7 @@ package watchgroup
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +12,38 @@ import (
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
 )
+
+const strategyLockSeparator = "\x1f"
+
+// StrategyLockKey scopes execution protection to one strategy within a match.
+// The separator is kept out of persisted map_key values and is only used for
+// the in-memory lock and open-order cache.
+func StrategyLockKey(mapKey, strategyType string) string {
+	mapKey = strings.TrimSpace(mapKey)
+	strategyType = strings.TrimSpace(strategyType)
+	if mapKey == "" || strategyType == "" {
+		return mapKey
+	}
+	return mapKey + strategyLockSeparator + strategyType
+}
+
+// SplitStrategyLockKey decodes a key created by StrategyLockKey.
+func SplitStrategyLockKey(key string) (mapKey, strategyType string, ok bool) {
+	key = strings.TrimSpace(key)
+	if strings.Count(key, strategyLockSeparator) != 1 {
+		return key, "", false
+	}
+	idx := strings.LastIndex(key, strategyLockSeparator)
+	if idx <= 0 || idx >= len(key)-1 {
+		return key, "", false
+	}
+	mapKey = strings.TrimSpace(key[:idx])
+	strategyType = strings.TrimSpace(key[idx+len(strategyLockSeparator):])
+	if mapKey == "" || strategyType == "" {
+		return key, "", false
+	}
+	return mapKey, strategyType, true
+}
 
 type LocalLegSender func(outcomeIndex int, platform string, buyYes bool, px, qty float64) (SendResult, error)
 type LegSender func(outcomeIndex int, buyYes bool, px, qty float64, sideNo uint8) (SendResult, error)

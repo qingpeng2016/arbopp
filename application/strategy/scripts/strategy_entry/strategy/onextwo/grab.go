@@ -82,7 +82,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ctx := r.w.Context()
 	mapKey := r.w.MapKey
 	deps := r.persistDeps()
-	orderBlockSource := yesno.OrderBlockSource(&r.w.Ops, mapKey)
 	simOn := yesno.SimOrdersEnabled(&r.w.Ops)
 
 	var tradePick TriplePick
@@ -103,6 +102,12 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			tradePick, tradeOK, tradeMock = p, true, mock
 		}
 	}
+	strategyType := StrategyTypeYesTriple
+	if tradeOK && !tradePick.BuyYes {
+		strategyType = StrategyTypeNoTriple
+	}
+	lockKey := watchgroup.StrategyLockKey(mapKey, strategyType)
+	orderBlockSource := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 
 	r.noteDetectLatency(platform, start, computeStart)
 
@@ -116,17 +121,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
 	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
-		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, lockKey)) {
 			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
-				yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				yesno.ReleaseMapKeyFire(&r.w.Ops, lockKey)
 				orderCapHit = true
 			} else {
 				arbID = yesno.NewArbID()
 				fireStart = time.Now()
-				strategyType := StrategyTypeYesTriple
-				if !tradePick.BuyYes {
-					strategyType = StrategyTypeNoTriple
-				}
 				sender := r.w.Ops.SendOnOutcome
 				if tradeMock {
 					sender = r.w.Ops.SendMockOnOutcome
@@ -156,13 +157,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 					r.recent[fbMockTripleKey(tradePick)] = tradePick.At
 					r.w.ReleaseMockFire()
 				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
-					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+					r.w.Ops.NoteOpenOrdersWritten(lockKey)
 				}
 				ordered = true
 			}
 		} else {
 			if !tradeMock {
-				orderBlockSource = yesno.OrderBlockSource(&r.w.Ops, mapKey)
+				orderBlockSource = yesno.OrderBlockSource(&r.w.Ops, lockKey)
 			}
 			lockBlocked = orderBlockSource == ""
 		}

@@ -496,7 +496,7 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
 		} else {
 			if d.OnOrdersWritten != nil {
-				d.OnOrdersWritten(mapKey)
+				d.OnOrdersWritten(watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo))
 			}
 		}
 	}

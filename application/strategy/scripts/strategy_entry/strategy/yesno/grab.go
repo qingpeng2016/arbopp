@@ -291,8 +291,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 
 	ctx := r.grabContext()
 	mapKey := r.w.MapKey
+	lockKey := watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo)
 	persist := r.grabPersist()
-	orderBlockSource := OrderBlockSource(&r.w.Ops, mapKey)
+	orderBlockSource := OrderBlockSource(&r.w.Ops, lockKey)
 	simOn := SimOrdersEnabled(&r.w.Ops)
 
 	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、Predict 费后份额盖得住内存簿）
@@ -344,9 +345,9 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 	}
 	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
-		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, mapKey)) {
+		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, lockKey)) {
 			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
-				ReleaseMapKeyFire(&r.w.Ops, mapKey)
+				ReleaseMapKeyFire(&r.w.Ops, lockKey)
 				orderCapHit = true
 			} else {
 				arbID = newArbID()
@@ -409,16 +410,16 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 					r.recent[fbMockPairKey(tradePick)] = tradePick.At
 					r.w.ReleaseMockFire()
 				} else if releaseRejectedFB {
-					ReleaseMapKeyFire(&r.w.Ops, mapKey)
+					ReleaseMapKeyFire(&r.w.Ops, lockKey)
 				} else if r.w.Ops.NoteOpenOrdersWritten != nil && (simOn || yesRes.RoutedPeer || noRes.RoutedPeer ||
 					(!yesRes.Pending && !noRes.Pending && (yesRes.Fill > 0) == (noRes.Fill > 0))) {
 					// 本地单边/待确认仅由落库成功回调启动解锁检查，写库失败保持暂停。
-					r.w.Ops.NoteOpenOrdersWritten(mapKey)
+					r.w.Ops.NoteOpenOrdersWritten(lockKey)
 				}
 			}
 		} else {
 			if !tradeMock {
-				orderBlockSource = OrderBlockSource(&r.w.Ops, mapKey)
+				orderBlockSource = OrderBlockSource(&r.w.Ops, lockKey)
 			}
 			lockBlocked = orderBlockSource == ""
 		}

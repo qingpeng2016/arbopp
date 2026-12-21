@@ -64,16 +64,18 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 		}
 	}
 	mapKey := r.w.MapKey
-	blocked := yesno.OrderBlockSource(&r.w.Ops, mapKey)
+	strategyType := best.Kind
+	lockKey := watchgroup.StrategyLockKey(mapKey, strategyType)
+	blocked := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 	ordered := false
 	var fills [3]float64
 	var errs [3]error
 	var sends [3]watchgroup.SendResult
 	arbID := ""
 	var fireJSON string
-	if best != nil && blocked == "" && r.w.Context().Err() == nil && yesno.TryAcquireMapKeyFire(&r.w.Ops, mapKey) {
+	if best != nil && blocked == "" && r.w.Context().Err() == nil && yesno.TryAcquireMapKeyFire(&r.w.Ops, lockKey) {
 		if !yesno.TryConsumeOrderSlot(&r.w.Ops) {
-			yesno.ReleaseMapKeyFire(&r.w.Ops, mapKey)
+			yesno.ReleaseMapKeyFire(&r.w.Ops, lockKey)
 		} else {
 			arbID = yesno.NewArbID()
 			sender := r.w.Ops.SendOnOutcome
@@ -92,7 +94,7 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 				fire()
 			}
 			if r.w.Ops.NoteOpenOrdersWritten != nil {
-				r.w.Ops.NoteOpenOrdersWritten(mapKey)
+				r.w.Ops.NoteOpenOrdersWritten(lockKey)
 			}
 			ordered = true
 		}

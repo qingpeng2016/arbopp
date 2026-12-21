@@ -261,6 +261,21 @@ func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, mapKey 
 	return n > 0, nil
 }
 
+// HasNonTerminalByStrategyKey applies the risk lock to one strategy within a
+// match. A one-sided terminal result remains protected for that same strategy.
+func (r *ArbBinaryOrderImpl) HasNonTerminalByStrategyKey(ctx context.Context, mapKey, strategyType string) (bool, error) {
+	mapKey = strings.TrimSpace(mapKey)
+	strategyType = entity.NormalizeMakerArbStrategyType(strategyType)
+	if mapKey == "" || strategyType == "" {
+		return false, nil
+	}
+	var n int64
+	err := r.blockedOrdersForStrategy(ctx, strategyType).
+		Where("map_key = ?", mapKey).
+		Limit(1).Count(&n).Error
+	return n > 0, err
+}
+
 func (r *ArbBinaryOrderImpl) BackfillTradeAmount(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 200
@@ -366,4 +381,55 @@ func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]stri
 		return nil, err
 	}
 	return keys, nil
+}
+
+// ListNonTerminalStrategyKeys returns match-plus-strategy keys for the
+// in-memory risk reconciliation. The legacy ListNonTerminalMapKeys method is
+// retained for callers that still need match-wide protection.
+func (r *ArbBinaryOrderImpl) ListNonTerminalStrategyKeys(ctx context.Context) ([]string, error) {
+	strategyTypes := []string{
+		entity.StrategyTypeBinaryYesNo,
+		entity.StrategyTypeOneX2YesTriple,
+		entity.StrategyTypeOneX2NoTriple,
+		entity.StrategyTypeOneX2VsHalfSpread2Leg,
+		entity.StrategyTypeOneX2VsHalfSpread3Leg,
+		entity.StrategyTypeOneX2NoVsHalfSpread3Leg,
+		entity.StrategyTypeHandicapHalfYesNo,
+		entity.StrategyTypeTotalHalfYesNo,
+	}
+	keys := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, strategyType := range strategyTypes {
+		var maps []string
+		if err := r.blockedOrdersForStrategy(ctx, strategyType).
+			Select("DISTINCT map_key").Where("map_key <> ''").Pluck("map_key", &maps).Error; err != nil {
+			return nil, err
+		}
+		for _, mapKey := range maps {
+			mapKey = strings.TrimSpace(mapKey)
+			if mapKey == "" {
+				continue
+			}
+			key := mapKey + "\x1f" + strategyType
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys, nil
+}
+
+func (r *ArbBinaryOrderImpl) blockedOrdersForStrategy(ctx context.Context, strategyType string) *gorm.DB {
+	strategyType = entity.NormalizeMakerArbStrategyType(strategyType)
+	oneSided := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("map_key").
+		Where("is_sim = 0 AND strategy_mode = ? AND arb_opp_no <> ''", entity.StrategyModeWSTaker).
+		Where("(strategy_type = ? OR (? = ? AND strategy_type = ?))", strategyType, strategyType, entity.StrategyTypeBinaryYesNo, entity.LegacyStrategyTypeMakerArb).
+		Group("map_key, arb_opp_no").
+		Having("COUNT(*) >= 2 AND MIN(trade_qty) = 0 AND MAX(trade_qty) > 0 AND SUM(CASE WHEN status IN ? THEN 1 ELSE 0 END) = COUNT(*)", orderTerminalStatuses)
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("is_sim = 0 AND strategy_mode = ?", entity.StrategyModeWSTaker).
+		Where("(strategy_type = ? OR (? = ? AND strategy_type = ?))", strategyType, strategyType, entity.StrategyTypeBinaryYesNo, entity.LegacyStrategyTypeMakerArb).
+		Where("(UPPER(TRIM(status)) NOT IN ? OR map_key IN (?))", orderTerminalStatuses, oneSided)
 }
