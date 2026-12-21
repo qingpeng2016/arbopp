@@ -15,7 +15,7 @@
 | — | task_alert | 1–5m | 机会、敞口、拒单率等告警 | 日志、通知 |
 | — | report_daily | 1d | 机会数、成交率、滑点、复盘报表 | 各业务表 |
 
-**合计：7 个业务任务**（无独立 `fair_price`、`risk_filter`、`exposure_manage`）。已实现：**market_sync**、**market_map**（写 `map_key`）、**strategy_entry**（5.2 二元全覆盖检测）、**orderbook** 探针。
+**合计：7 个业务任务**（无独立 `fair_price`、`risk_filter`、`exposure_manage`）。已实现：**market_sync**、**market_map**（写 `map_key`）、**strategy_entry**（5.1 二元套利、5.2 二元全覆盖检测、5.3 One-X-Two 互补套利）、**orderbook** 探针。回测优先读取 `data_history_order_book`，无数据时回退到 `market_order_book_ws`。
 
 `market_sync` 代码目录：`application/strategy/scripts/marketsync/`（根目录编排 + 落库）、`polymarket/`、`kalshi/` 各平台拉数；一次同步写 **`market`（场次）** 与 **`market_outcome`（盘口）** 两张表。
 

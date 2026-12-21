@@ -30,7 +30,7 @@
    - 若为 **高置信 P0/P1 且用户已授权自动修改/推送/部署**：
      1. 发 Lark 阶段通知：`./aiagent/scripts/notify_lark.sh "$IP" "发现问题，开始修复" WARN "..."`
      2. 最小修复 + 补单测
-     3. 跑门禁：`go test -race -count=1 ./application/strategy/scripts/maker_arb/... ./application/strategy/scripts/orderfillsync/... ./application/strategy/scripts/strategy_entry/... && go build ./cmd/maker_arb/...`
+     3. 跑门禁：`go test -race -count=1 ./application/strategy/scripts/orderfillsync/... ./application/strategy/scripts/strategy_entry/... ./application/strategy/scripts/backtest/... ./application/strategy/scripts/manualevent/...`
      4. `git commit` + `git push origin "$BRANCH"`
      5. `./deploy/deploy-service.sh "$BRANCH" deploy ALL "$IP"`
      6. 等待 8 秒后重跑 `./aiagent/scripts/run_agent.sh IP="$IP" INTERVAL="$INTERVAL" ONCE=1` 复检，并调用 `./aiagent/scripts/notify_lark.sh "$IP" "修复推送并部署完成" SUCCESS "..."`
