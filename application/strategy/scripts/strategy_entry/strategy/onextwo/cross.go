@@ -100,6 +100,14 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 	if best == nil {
 		return
 	}
+	key := watchgroup.HitKey{Kind: best.Kind, Indices: [3]int{best.Legs[0].Index, best.Legs[1].Index, -1}, Prices: best.Prices, Cost: best.Per, Quantity: best.Qty}
+	if best.count() > 2 {
+		key.Indices[2] = best.Legs[2].Index
+	}
+	if !r.recent[key].IsZero() {
+		return
+	}
+	r.recent[key] = best.At
 	hit := GrabHit{Pick: *best, Limits: lim, ArbOppNo: arbID, TimeListJSON: fireJSON, Fills: fills, FillErrs: errs, Sends: sends}
 	hit.Legs = r.snapTripleLegs(*best)
 	detail := map[string]any{"ordered": ordered, "trigger_platform": platform, "trigger_at_ms": start.UnixMilli(), "strategy_53": true, "route_strategy": best.Kind}

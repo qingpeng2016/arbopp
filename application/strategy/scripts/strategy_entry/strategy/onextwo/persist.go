@@ -307,14 +307,23 @@ func tripleArbQtyProfit(profitSpace float64, pick TriplePick) (decimal.Decimal, 
 
 func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPersistSnap) (leg1Info, leg1Books, leg2Info, leg2Books, leg3Info, leg3Books string) {
 	leg1Info, leg1Books, leg2Info, leg2Books, leg3Info, leg3Books = "{}\n", "{}\n", "{}\n", "{}\n", "{}\n", "{}\n"
-	if d.drawLegInfo != nil {
-		leg1Info = d.drawLegInfo(pick.Legs[0].Index, pick.buyYesAt(0))
-	}
-	if d.yesLegInfo != nil {
-		leg2Info = d.yesLegInfo(pick.Legs[1].Index, pick.buyYesAt(1))
-	}
-	if d.noLegInfo != nil {
-		leg3Info = d.noLegInfo(pick.Legs[2].Index, pick.buyYesAt(2))
+	if pick.count() == 2 {
+		if d.yesLegInfo != nil {
+			leg1Info = d.yesLegInfo(pick.Legs[0].Index, pick.buyYesAt(0))
+		}
+		if d.noLegInfo != nil {
+			leg2Info = d.noLegInfo(pick.Legs[1].Index, pick.buyYesAt(1))
+		}
+	} else {
+		if d.drawLegInfo != nil {
+			leg1Info = d.drawLegInfo(pick.Legs[0].Index, pick.buyYesAt(0))
+		}
+		if d.yesLegInfo != nil {
+			leg2Info = d.yesLegInfo(pick.Legs[1].Index, pick.buyYesAt(1))
+		}
+		if d.noLegInfo != nil {
+			leg3Info = d.noLegInfo(pick.Legs[2].Index, pick.buyYesAt(2))
+		}
 	}
 	for i := range snaps {
 		if strings.TrimSpace(snaps[i].OrderBooks) == "" {
