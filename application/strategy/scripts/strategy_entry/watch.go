@@ -1358,18 +1358,6 @@ func (w *watch) recordPreAPI(platform string) {
 	w.fireTimeline.SetPreAPI(platform, time.Now().UnixMilli())
 }
 
-func (w *watch) recordFBWait(waitMS int64) {
-	if w == nil || waitMS <= 0 {
-		return
-	}
-	w.fireTimelineMu.Lock()
-	defer w.fireTimelineMu.Unlock()
-	if w.fireTimeline == nil {
-		return
-	}
-	w.fireTimeline.SetWait(appcommon.PlatformFB, waitMS)
-}
-
 func (w *watch) mergeSendTiming(platform string, t watchgroup.LegTiming) {
 	if w == nil {
 		return

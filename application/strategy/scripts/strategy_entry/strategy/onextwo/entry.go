@@ -21,8 +21,30 @@ type Runner struct {
 	w             *watchgroup.Watch
 	outcomeGroups map[string]yesno.OutcomeGroup
 	recent        watchgroup.RecentHits
-	orderMu       sync.Mutex
-	pending       atomic.Pointer[pendingDetect]
+	// pendingMu only protects pending-event coalescing. It is not held while
+	// calculating or sending an order, so different strategy types can run in
+	// parallel. The strategy-scoped map key lock is the execution gate.
+	pendingMu sync.Mutex
+	recentMu  sync.Mutex
+	pending   atomic.Pointer[pendingDetect]
+}
+
+func (r *Runner) recentSeen(key watchgroup.HitKey) bool {
+	r.recentMu.Lock()
+	defer r.recentMu.Unlock()
+	return !r.recent[key].IsZero()
+}
+
+func (r *Runner) recentMark(key watchgroup.HitKey, at time.Time) {
+	r.recentMu.Lock()
+	r.recent[key] = at
+	r.recentMu.Unlock()
+}
+
+func (r *Runner) recentPrune(at time.Time) {
+	r.recentMu.Lock()
+	r.recent.Prune(at)
+	r.recentMu.Unlock()
 }
 
 // Entry 绑定 watch，预建 OutcomeGroup。

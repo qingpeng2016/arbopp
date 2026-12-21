@@ -44,10 +44,6 @@ func (r *Runner) OnCrossMarketUpdate(outcomeID uint, platform string, start time
 }
 
 func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
-	if !r.orderMu.TryLock() {
-		return
-	}
-	defer r.orderMu.Unlock()
 	picks := r.crossPicks()
 	if len(picks) == 0 {
 		return
@@ -108,10 +104,10 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 	if best.count() > 2 {
 		key.Indices[2] = best.Legs[2].Index
 	}
-	if !r.recent[key].IsZero() {
+	if r.recentSeen(key) {
 		return
 	}
-	r.recent[key] = best.At
+	r.recentMark(key, best.At)
 	hit := GrabHit{Pick: *best, Limits: lim, ArbOppNo: arbID, TimeListJSON: fireJSON, Fills: fills, FillErrs: errs, Sends: sends}
 	hit.Legs = r.snapTripleLegs(*best)
 	detail := map[string]any{"ordered": ordered, "trigger_platform": platform, "trigger_at_ms": start.UnixMilli(), "strategy_53": true, "route_strategy": best.Kind}
@@ -285,12 +281,19 @@ func fireCross(send watchgroup.LegSender, p TriplePick) (fills [3]float64, errs 
 	}
 	if fb >= 0 {
 		sendOne(fb)
-		if errs[fb] != nil || sends[fb].Pending || sends[fb].Fill <= 0 {
+		if !fbLegSucceeded(sends[fb], errs[fb]) {
 			return
+		}
+		// Poly legs are serial after FB succeeds.
+		for i := 0; i < p.count(); i++ {
+			if i == fb || !strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
+				continue
+			}
+			sendOne(i)
 		}
 		var wg sync.WaitGroup
 		for i := 0; i < p.count(); i++ {
-			if i == fb {
+			if i == fb || strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
 				continue
 			}
 			wg.Add(1)
@@ -299,8 +302,17 @@ func fireCross(send watchgroup.LegSender, p TriplePick) (fills [3]float64, errs 
 		wg.Wait()
 		return
 	}
+	// Without FB, keep Poly submissions serial as well.
+	for i := 0; i < p.count(); i++ {
+		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
+			sendOne(i)
+		}
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < p.count(); i++ {
+		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
+			continue
+		}
 		wg.Add(1)
 		go func(j int) { defer wg.Done(); sendOne(j) }(i)
 	}

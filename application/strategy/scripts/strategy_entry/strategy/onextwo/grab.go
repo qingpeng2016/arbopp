@@ -1,9 +1,11 @@
 package onextwo
 
 import (
+	"strings"
 	"sync"
 	"time"
 
+	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/watchgroup"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
@@ -52,22 +54,18 @@ func (r *Runner) noteFireLatency(platforms []string, fireStart time.Time) {
 }
 
 func (r *Runner) kickDetect() {
-	if !r.orderMu.TryLock() {
+	r.pendingMu.Lock()
+	p := r.pending.Swap(nil)
+	r.pendingMu.Unlock()
+	if p == nil {
 		return
 	}
-	defer func() {
-		r.orderMu.Unlock()
+	go func() {
+		r.grabOneLocked(p.outcomeID, p.platform, p.start)
 		if r.pending.Load() != nil {
-			go r.kickDetect()
+			r.kickDetect()
 		}
 	}()
-	for {
-		p := r.pending.Swap(nil)
-		if p == nil {
-			return
-		}
-		r.grabOneLocked(p.outcomeID, p.platform, p.start)
-	}
 }
 
 func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
@@ -86,13 +84,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 
 	var tradePick TriplePick
 	var tradeOK, tradeMock bool
-	r.recent.Prune(all[0].At)
+	r.recentPrune(all[0].At)
 	for _, p := range all {
 		mock := p.mockOnly()
 		if !p.SizeCheckOK {
 			continue
 		}
-		if mock && (r.w.Ops.SendMockOnOutcome == nil || !r.recent[fbMockTripleKey(p)].IsZero()) {
+		if mock && (r.w.Ops.SendMockOnOutcome == nil || r.recentSeen(fbMockTripleKey(p))) {
 			continue
 		}
 		if !predictTripleBookOK(p) {
@@ -154,7 +152,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				}
 				r.noteFireLatency(plats, fireStart)
 				if tradeMock {
-					r.recent[fbMockTripleKey(tradePick)] = tradePick.At
+					r.recentMark(fbMockTripleKey(tradePick), tradePick.At)
 					r.w.ReleaseMockFire()
 				} else if r.w.Ops.NoteOpenOrdersWritten != nil {
 					r.w.Ops.NoteOpenOrdersWritten(lockKey)
@@ -212,7 +210,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "strategy_sim_disabled"
 		case p.mockOnly() && r.w.Ops.SendMockOnOutcome == nil:
 			reason = "mock_execution_unavailable"
-		case p.mockOnly() && !r.recent[fbMockTripleKey(p)].IsZero():
+		case p.mockOnly() && r.recentSeen(fbMockTripleKey(p)):
 			reason = "mock_repeat"
 		case !predOK:
 			reason = "predict_fee_shares_gt_book"
@@ -238,10 +236,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		if detail != "" {
 			key.SkipReason += "/" + detail
 		}
-		if !r.recent[key].IsZero() {
+		if r.recentSeen(key) {
 			continue
 		}
-		r.recent[key] = p.At
+		r.recentMark(key, p.At)
 		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, SkipOrderReason: reason}
 		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
@@ -305,17 +303,48 @@ func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 }
 
 func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
-	var wg sync.WaitGroup
-	wg.Add(3)
+	if send == nil {
+		return
+	}
+	sendOne := func(i int) {
+		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.Qty, uint8(i+1))
+		sends[i], fills[i], errs[i] = res, res.Fill, err
+	}
+
+	// FB is the first leg. Poly is submitted only after FB has succeeded.
+	fb := -1
 	for i := 0; i < pick.count(); i++ {
+		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) {
+			fb = i
+			break
+		}
+	}
+	if fb >= 0 {
+		sendOne(fb)
+		if !fbLegSucceeded(sends[fb], errs[fb]) {
+			return
+		}
+	}
+
+	// Poly legs are always sent serially after the FB gate.
+	for i := 0; i < pick.count(); i++ {
+		if i == fb || !strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
+			continue
+		}
+		sendOne(i)
+	}
+
+	// Preserve parallelism for any non-Poly legs, but only after FB succeeds.
+	var wg sync.WaitGroup
+	for i := 0; i < pick.count(); i++ {
+		if i == fb || strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
+			continue
+		}
 		i := i
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if send == nil {
-				return
-			}
-			res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.Qty, uint8(i+1))
-			sends[i], fills[i], errs[i] = res, res.Fill, err
+			sendOne(i)
 		}()
 	}
 	wg.Wait()
@@ -336,6 +365,16 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 	// 	}
 	// }
 	return fills, errs, sends
+}
+
+func fbLegSucceeded(res watchgroup.SendResult, err error) bool {
+	if err != nil || res.Pending {
+		return false
+	}
+	// RoutedPeer is the distributed execution acknowledgement. The local
+	// process has no fill count yet, but the remote FB leg was accepted and
+	// Poly must continue with the same FB-first sequence.
+	return res.RoutedPeer || res.Fill > 0 || res.OrderedQty > 0
 }
 
 // OnBookUpdateAfterReplay 回测：本 snapshot 全部盘口写入后试一次 1X2（避免同一毫秒重复落库）。
@@ -363,10 +402,6 @@ func (r *Runner) grabCrossBacktest() {
 }
 
 func (r *Runner) grabOneBacktest() {
-	if !r.orderMu.TryLock() {
-		return
-	}
-	defer r.orderMu.Unlock()
 	lim := r.limits()
 	all := r.allTriplePicks(lim)
 	_, ok := bestTripleFrom(all)
