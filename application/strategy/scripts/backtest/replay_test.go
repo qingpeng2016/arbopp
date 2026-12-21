@@ -29,3 +29,13 @@ func TestConvertWSRowsNormalizesPolyNoToken(t *testing.T) {
 		t.Fatalf("NO book was not inverted to YES view: bids=%s asks=%s", converted[0].OrderBookBids, converted[0].OrderBookAsks)
 	}
 }
+
+func TestParseLevelPairsAcceptsStringNumbers(t *testing.T) {
+	levels, err := parseLevelPairs(`[["0.016","362"],[0.02,3]]`)
+	if err != nil {
+		t.Fatalf("parseLevelPairs returned error: %v", err)
+	}
+	if len(levels) != 2 || levels[0].Price != 0.016 || levels[0].Size != 362 || levels[1].Price != 0.02 || levels[1].Size != 3 {
+		t.Fatalf("unexpected levels: %+v", levels)
+	}
+}

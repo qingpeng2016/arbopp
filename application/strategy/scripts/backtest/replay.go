@@ -3,6 +3,7 @@ package backtest
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,18 +18,45 @@ func parseLevelPairs(raw string) ([]book.Level, error) {
 	if raw == "" || raw == "[]" {
 		return nil, nil
 	}
-	var pairs [][2]float64
+	var pairs [][]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &pairs); err != nil {
 		return nil, err
 	}
 	out := make([]book.Level, 0, len(pairs))
-	for _, p := range pairs {
-		if p[1] <= 0 {
+	for _, pair := range pairs {
+		if len(pair) < 2 {
 			continue
 		}
-		out = append(out, book.Level{Price: p[0], Size: p[1]})
+		price, err := parseLevelNumber(pair[0])
+		if err != nil {
+			return nil, err
+		}
+		size, err := parseLevelNumber(pair[1])
+		if err != nil {
+			return nil, err
+		}
+		if size <= 0 {
+			continue
+		}
+		out = append(out, book.Level{Price: price, Size: size})
 	}
 	return out, nil
+}
+
+func parseLevelNumber(raw json.RawMessage) (float64, error) {
+	var number float64
+	if err := json.Unmarshal(raw, &number); err == nil {
+		return number, nil
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return 0, err
+	}
+	number, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid order book level %q: %w", text, err)
+	}
+	return number, nil
 }
 
 func outcomeByID(outcomes []persistententity.MarketOutcome, id uint) *persistententity.MarketOutcome {
