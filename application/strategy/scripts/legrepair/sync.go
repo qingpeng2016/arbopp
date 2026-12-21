@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
@@ -15,6 +16,7 @@ import (
 	httprepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/http/repository"
 	persistententity "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	persistentrepo "github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
+	apphttp "github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/http"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 )
@@ -31,10 +33,14 @@ type Sync struct {
 	accounts   persistentrepo.AccountRepo
 	thresholds persistentrepo.ConfigStrategyThresholdRepo
 	poly       httprepo.PolymarketRepo
+	bookMu     sync.Mutex
+	bookMisses map[string]time.Time
 }
 
+const bookNotFoundCooldown = 5 * time.Minute
+
 func NewSync(orders persistentrepo.ArbBinaryOrderRepo, accounts persistentrepo.AccountRepo, thresholds persistentrepo.ConfigStrategyThresholdRepo, poly httprepo.PolymarketRepo) *Sync {
-	return &Sync{orders: orders, accounts: accounts, thresholds: thresholds, poly: poly}
+	return &Sync{orders: orders, accounts: accounts, thresholds: thresholds, poly: poly, bookMisses: make(map[string]time.Time)}
 }
 
 func (s *Sync) Run(ctx context.Context) {
@@ -99,6 +105,9 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 	if price <= 0.001 || price >= 0.999 || qty <= 0 {
 		return
 	}
+	if s.bookUnavailableRecently(empty.TokenID, time.Now()) {
+		return
+	}
 	// Polymarket validates limit prices against the token's tick size. The
 	// hedge price is a safety ceiling, so round down to the nearest legal tick
 	// to keep the combined cost within the configured threshold.
@@ -107,6 +116,15 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 		if parsed := parse(book.TickSize); parsed > 0 {
 			tickSize = parsed
 		}
+	} else if status, ok := apphttp.HTTPStatus(err); ok && status == 404 {
+		const reason = "polymarket orderbook 404; leg repair cannot be placed for this token"
+		if updateErr := s.orders.UpdateFill(ctx, empty.ID, 0, 0, 0, "NO_FILL", reason); updateErr != nil {
+			notification.SendErrorLog(ctx, "fb_poly_leg_repair-mark-no-fill-failed",
+				zap.Uint("order_id", empty.ID), zap.String("token_id", empty.TokenID), zap.Error(updateErr))
+			return
+		}
+		s.rememberBookUnavailable(empty.TokenID, time.Now())
+		return
 	}
 	price = floorToTick(price, tickSize)
 	if price <= 0.001 || price >= 0.999 {
@@ -137,6 +155,30 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 	_ = s.orders.UpdateFromHedgeAck(ctx, repair.ID, 0, 0, price, "PENDING", "", strings.TrimSpace(resp.OrderID), repair.ClientOrderID)
 }
 
+func (s *Sync) bookUnavailableRecently(token string, now time.Time) bool {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	s.bookMu.Lock()
+	defer s.bookMu.Unlock()
+	seen, ok := s.bookMisses[token]
+	return ok && now.Sub(seen) < bookNotFoundCooldown
+}
+
+func (s *Sync) rememberBookUnavailable(token string, now time.Time) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	s.bookMu.Lock()
+	if s.bookMisses == nil {
+		s.bookMisses = make(map[string]time.Time)
+	}
+	s.bookMisses[token] = now
+	s.bookMu.Unlock()
+}
+
 // repairEmptyCandidate excludes an in-flight exchange order from repair. A
 // pending row without a platform order id is still eligible because it can be
 // a local placeholder created before the exchange acknowledgement arrives.
@@ -145,7 +187,9 @@ func repairEmptyCandidate(row *persistententity.ArbBinaryOrder) bool {
 		return false
 	}
 	switch strings.ToUpper(strings.TrimSpace(row.Status)) {
-	case "NO_FILL", "ERROR":
+	case "NO_FILL":
+		return !strings.Contains(strings.ToLower(row.ErrMsg), "polymarket orderbook 404")
+	case "ERROR":
 		return true
 	case "PENDING":
 		return strings.TrimSpace(row.PlatformOrderID) == ""

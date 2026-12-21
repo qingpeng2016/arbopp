@@ -944,11 +944,18 @@ func (p *Polymarket) GetOrderBook(ctx context.Context, req entity.GetOrderBookRe
 	// 记录发起时间
 	startTime := time.Now()
 
-	resp, err := p.client.Get(ctx, api, params, nil)
+	// Closed or retired tokens commonly return 404 from /book. Handle that
+	// endpoint-specific response without creating a generic alert first.
+	resp, err := p.client.GetQuiet(ctx, api, params, nil)
 	// 检查超时并报警
 	p.checkTimeoutAndAlert(ctx, startTime, "GetOrderBook")
 
 	if err != nil {
+		if status, ok := http.HTTPStatus(err); ok && status == 404 {
+			notification.SendErrorLog(ctx, "polymarket-GetOrderBook-NotFound",
+				zap.String("tokenID", req.TokenID), zap.String("endpoint", api), zap.Error(err))
+			return nil, err
+		}
 		notification.SendErrorLog(ctx, "polymarket-GetOrderBook-RequestFailed",
 			zap.String("tokenID", req.TokenID),
 			zap.String("endpoint", api),

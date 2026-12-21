@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/trace"
@@ -20,6 +21,29 @@ import (
 
 type Client struct {
 	rc *resty.Client
+}
+
+// HTTPStatusError preserves the HTTP status for endpoint-specific handling.
+type HTTPStatusError struct {
+	API        string
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("get %s error, status code: %d", e.API, e.StatusCode)
+}
+
+// HTTPStatus extracts the status from an HTTPStatusError.
+func HTTPStatus(err error) (int, bool) {
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr == nil {
+		return 0, false
+	}
+	return statusErr.StatusCode, true
 }
 
 // newPooledTransport 复用连接的 Transport。
@@ -46,6 +70,16 @@ func NewHttpClient() *Client {
 }
 
 func (c *Client) Get(ctx context.Context, api string, params map[string][]string, headers map[string]string) (*resty.Response, error) {
+	return c.get(ctx, api, params, headers, true)
+}
+
+// GetQuiet performs a GET without emitting generic error alerts. The caller
+// remains responsible for deciding which responses are actionable.
+func (c *Client) GetQuiet(ctx context.Context, api string, params map[string][]string, headers map[string]string) (*resty.Response, error) {
+	return c.get(ctx, api, params, headers, false)
+}
+
+func (c *Client) get(ctx context.Context, api string, params map[string][]string, headers map[string]string, notifyErrors bool) (*resty.Response, error) {
 	reqParams := url.Values{}
 	for k, v := range params {
 		reqParams[k] = v
@@ -69,24 +103,29 @@ func (c *Client) Get(ctx context.Context, api string, params map[string][]string
 		Get(api)
 
 	if err != nil {
-		notification.SendErrorLog(ctx, "http get error", zap.String("api", api), zap.String("error", err.Error()))
+		if notifyErrors {
+			notification.SendErrorLog(ctx, "http get error", zap.String("api", api), zap.String("error", err.Error()))
+		}
 		return nil, err
 	}
 
 	// 记录响应状态码
 	if resp.StatusCode() != 200 {
+		body := string(resp.Body())
 		// 如果响应体中有内容，打印出来
-		if len(resp.Body()) > 0 {
-			notification.SendErrorLog(ctx, "http get error with response body",
-				zap.String("api", api),
-				zap.Int("status_code", resp.StatusCode()),
-				zap.String("response", string(resp.Body())))
-		} else {
-			notification.SendErrorLog(ctx, "http get error",
-				zap.String("api", api),
-				zap.Int("status_code", resp.StatusCode()))
+		if notifyErrors {
+			if len(resp.Body()) > 0 {
+				notification.SendErrorLog(ctx, "http get error with response body",
+					zap.String("api", api),
+					zap.Int("status_code", resp.StatusCode()),
+					zap.String("response", body))
+			} else {
+				notification.SendErrorLog(ctx, "http get error",
+					zap.String("api", api),
+					zap.Int("status_code", resp.StatusCode()))
+			}
 		}
-		return nil, fmt.Errorf("get %s error, status code: %d", api, resp.StatusCode())
+		return nil, &HTTPStatusError{API: api, StatusCode: resp.StatusCode(), Body: body}
 	}
 
 	return resp, err

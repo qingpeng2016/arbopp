@@ -13,6 +13,9 @@ func TestRepairEmptyCandidateSkipsAcknowledgedPendingOrder(t *testing.T) {
 	if !repairEmptyCandidate(&entity.ArbBinaryOrder{Status: "PENDING"}) {
 		t.Fatal("a local pending placeholder should remain eligible")
 	}
+	if repairEmptyCandidate(&entity.ArbBinaryOrder{Status: "NO_FILL", ErrMsg: "polymarket orderbook 404; leg repair cannot be placed for this token"}) {
+		t.Fatal("a permanently unavailable polymarket token must not be retried")
+	}
 	if !repairEmptyCandidate(&entity.ArbBinaryOrder{Status: "NO_FILL"}) {
 		t.Fatal("a terminal no-fill order should be eligible")
 	}
