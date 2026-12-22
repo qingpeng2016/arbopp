@@ -104,6 +104,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	if tradeOK && !tradePick.BuyYes {
 		strategyType = StrategyTypeNoTriple
 	}
+	bestBlocked := -1
+	if !tradeOK {
+		bestBlocked = bestBlockedPickIndex(all)
+	}
 	lockKey := watchgroup.StrategyLockKey(mapKey, strategyType)
 	orderBlockSource := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 
@@ -185,7 +189,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	}
 	placedN, maxN := yesno.OrderCountSnapshot(&r.w.Ops)
 
-	for _, p := range all {
+	for i, p := range all {
 		selected := tradeOK && sameTriple(p, tradePick)
 		isTrade := ordered && selected
 		predOK, predSnap := predictTripleBookDetail(p)
@@ -255,6 +259,15 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		if detail != "" {
 			key.SkipReason += "/" + detail
 		}
+		// A single snapshot can contain many platform combinations. Keep all
+		// audit rows, but use one stable alert signature for the blocked state.
+		// Quote and depth changes do not represent a new blocked condition.
+		if yesno.ShouldAlertBlockedReason(reason) && reason != "fb_order_failed_poly_not_sent" && reason != "fb_poly_serial_price_limit" {
+			key.Prices = [3]float64{}
+			key.Depths = [3]float64{}
+			key.Cost = 0
+			key.Quantity = 0
+		}
 		if r.recentSeen(key) {
 			continue
 		}
@@ -276,10 +289,24 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		}
 		hit.ExtData = yesno.ExtDataJSON(p.SizeCheck.Snapshot, predSnap, audit)
 		SaveGrabHitAsync(deps, mapKey, hit)
-		if !r.w.Ops.BacktestMode && yesno.ShouldAlertBlockedReason(reason) {
+		shouldNotify := selected || (!tradeOK && i == bestBlocked)
+		if !r.w.Ops.BacktestMode && shouldNotify && yesno.ShouldAlertBlockedReason(reason) {
 			go NotifyGrab(ctx, mapKey, hit)
 		}
 	}
+}
+
+func bestBlockedPickIndex(picks []TriplePick) int {
+	best := -1
+	for i, pick := range picks {
+		if pick.SizeCheckOK && predictTripleBookOK(pick) {
+			continue
+		}
+		if best < 0 || pick.Per < picks[best].Per {
+			best = i
+		}
+	}
+	return best
 }
 
 func fbMockTripleKey(p TriplePick) watchgroup.HitKey {
