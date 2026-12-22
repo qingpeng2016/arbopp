@@ -93,5 +93,9 @@ func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) {
 		e.distributed.HandleHedge(cmd, mapKey, nil, nil, simOrders, orders)
 		return
 	}
-	e.distributed.HandleHedge(cmd, mapKey, r.ws.Outcomes, r.ws.Ops.SendOnOutcome, simOrders, orders)
+	sender := r.ws.Ops.SendOnOutcome
+	if simOrders() {
+		sender = r.ws.Ops.SendMockOnOutcome
+	}
+	e.distributed.HandleHedge(cmd, mapKey, r.ws.Outcomes, sender, simOrders, orders)
 }
