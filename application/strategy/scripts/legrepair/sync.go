@@ -3,7 +3,6 @@ package legrepair
 import (
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,7 +100,11 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 		return
 	}
 	price := threshold - px
-	qty := math.Min(filled.TradeQty.InexactFloat64(), empty.Qty.InexactFloat64())
+	// FB rounds the accepted CNY stake and may return a fill slightly larger
+	// than the requested share quantity. The empty leg has zero fill here, so
+	// its original planned quantity must not cap the hedge. Use the actual FB
+	// fill to avoid leaving the rounding surplus unhedged.
+	qty := filled.TradeQty.InexactFloat64()
 	if price <= 0.001 || price >= 0.999 || qty <= 0 {
 		return
 	}
