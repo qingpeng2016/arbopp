@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
+	"github.com/shopspring/decimal"
 )
 
 func TestRepairEmptyCandidateSkipsAcknowledgedPendingOrder(t *testing.T) {
@@ -27,5 +28,17 @@ func TestFloorToTickKeepsRepairPriceWithinThreshold(t *testing.T) {
 	}
 	if got := floorToTick(0.6524, 0.001); got != 0.652 {
 		t.Fatalf("floorToTick() = %v, want 0.652", got)
+	}
+}
+
+func TestFloorQtyForTickKeepsEffectivePriceAligned(t *testing.T) {
+	price := floorToTick(0.8096280087527352, 0.01)
+	qty := floorQtyForTick(13.71232877, 0.01)
+	if price != 0.8 || qty != 13.71 {
+		t.Fatalf("aligned repair values = price %v qty %v, want 0.8 and 13.71", price, qty)
+	}
+	effective := decimal.NewFromFloat(price).Mul(decimal.NewFromFloat(qty)).Round(4).Div(decimal.NewFromFloat(qty))
+	if effective.InexactFloat64() != price {
+		t.Fatalf("effective price = %v, want %v", effective, price)
 	}
 }

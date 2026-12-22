@@ -127,7 +127,16 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 		return
 	}
 	price = floorToTick(price, tickSize)
+	// PlaceOrder converts the limit price and size to integer token and USDC
+	// amounts. A quantity with more decimal places than the market tick can be
+	// truncated during that conversion, changing an apparently aligned price
+	// such as 0.81 into an invalid effective price such as 0.809628. Align the
+	// quantity to the tick precision before signing the order.
+	qty = floorQtyForTick(qty, tickSize)
 	if price <= 0.001 || price >= 0.999 {
+		return
+	}
+	if qty <= 0 {
 		return
 	}
 	repair := &persistententity.ArbBinaryOrder{
@@ -261,6 +270,18 @@ func floorToTick(price, tick float64) float64 {
 		return 0
 	}
 	return decimal.NewFromFloat(price).Div(decimal.NewFromFloat(tick)).Floor().Mul(decimal.NewFromFloat(tick)).Round(8).InexactFloat64()
+}
+
+func floorQtyForTick(qty, tick float64) float64 {
+	if qty <= 0 || tick <= 0 {
+		return 0
+	}
+	places := decimal.NewFromFloat(tick).Exponent()
+	if places >= 0 {
+		return decimal.NewFromFloat(qty).Floor().InexactFloat64()
+	}
+	scale := decimal.New(1, -places)
+	return decimal.NewFromFloat(qty).Mul(scale).Floor().Div(scale).Round(8).InexactFloat64()
 }
 
 func formatOrderValue(value float64) string {
