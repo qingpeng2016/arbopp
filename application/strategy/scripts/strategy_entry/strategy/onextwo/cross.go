@@ -245,7 +245,11 @@ func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSi
 	if maxCost <= 0 || p.Per >= maxCost {
 		return TriplePick{}
 	}
-	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits})
+	legBuyYes := make([]bool, p.count())
+	for i := range legBuyYes {
+		legBuyYes[i] = p.buyYesAt(i)
+	}
+	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, LegBuyYes: legBuyYes, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits})
 	p.SizeCheckOK = p.SizeCheck.OK
 	if p.SizeCheckOK {
 		p.Qty = p.SizeCheck.Qty

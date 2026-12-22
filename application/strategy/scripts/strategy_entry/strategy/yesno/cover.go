@@ -98,7 +98,7 @@ func TopHit(yesPx, yesSz, noPx, noSz, yesFee, noFee, maxOrderQty, maxCost float6
 		return 0, 0, false
 	}
 	chk := CheckOrderSize(OrderSizeCheckInput{
-		BestAsks: []float64{yesPx, noPx}, AskSizes: []float64{yesSz, noSz},
+		BestAsks: []float64{yesPx, noPx}, AskSizes: []float64{yesSz, noSz}, LegBuyYes: []bool{true, false},
 		MaxOrderQty: maxOrderQty,
 	})
 	return chk.Qty, per, chk.OK
