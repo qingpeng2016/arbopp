@@ -193,7 +193,11 @@ func fbPolyShortDepthQty(in OrderSizeCheckInput, fbQty, availableQty float64) fl
 		(polyIndex < len(in.PriceOnly) && in.PriceOnly[polyIndex]) || in.AskSizes[polyIndex] != availableQty {
 		return 0
 	}
-	polyMin, _ := LegNetQtyBounds(appcommon.PlatformPolymarket, true, in.BestAsks[polyIndex], in.AmountLimits)
+	polyBuyYes := true
+	if polyIndex < len(in.LegBuyYes) {
+		polyBuyYes = in.LegBuyYes[polyIndex]
+	}
+	polyMin, _ := LegNetQtyBounds(appcommon.PlatformPolymarket, polyBuyYes, in.BestAsks[polyIndex], in.AmountLimits)
 	if availableQty+1e-12 < polyMin {
 		return 0
 	}

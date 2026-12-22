@@ -53,6 +53,7 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		Platforms:    []string{a.Platform, b.Platform, c.Platform},
 		BestAsks:     []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
 		AskSizes:     []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
+		LegBuyYes:    []bool{buyYes, buyYes, buyYes},
 		MaxOrderQty:  lim.MaxOrderQty,
 		AmountLimits: lim.AmountLimits,
 	}

@@ -69,6 +69,25 @@ func TestThreeUSDMatchesSixPolyShares(t *testing.T) {
 	}
 }
 
+func TestNoSideDoesNotApplyYesSideMinimums(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms:    []string{"FB", "POLYMARKET"},
+		BestAsks:     []float64{0.2, 0.8},
+		AskSizes:     []float64{500, 500},
+		PriceOnly:    []bool{true, false},
+		LegBuyYes:    []bool{false, false},
+		MaxOrderQty:  50,
+		AmountLimits: AmountLimits{FBMinStake: 10, MaxOrderAmount: 10},
+	}
+	chk := CheckOrderSize(in)
+	if !chk.OK {
+		t.Fatalf("NO-side sizing must not inherit YES-side FB minimum, got %+v", chk)
+	}
+	if chk.Qty > 12.6 {
+		t.Fatalf("POLY max amount cap not applied, qty=%v", chk.Qty)
+	}
+}
+
 func TestResolveNetQtyBandRejectsTightMax(t *testing.T) {
 	in := OrderSizeCheckInput{
 		Platforms:    []string{"POLYMARKET", "POLYMARKET", "FB"},
