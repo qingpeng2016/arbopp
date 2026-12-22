@@ -95,6 +95,7 @@ func BuildContainer() *dig.Container {
 	_ = c.Provide(mysql.NewBacktestArbBinaryOpportunityImpl)
 	_ = c.Provide(mysql.NewArbBinaryOpportunityImpl)
 	_ = c.Provide(mysql.NewArbBinaryOrderImpl)
+	_ = c.Provide(mysql.NewMonitorOrderImpl)
 	_ = c.Provide(mysql.NewMakerArbProfitImpl)
 	_ = c.Provide(mysql.NewBacktestOrderImpl)
 	_ = c.Provide(mysql.NewNodeConfigImpl)

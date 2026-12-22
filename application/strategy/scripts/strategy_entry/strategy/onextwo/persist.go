@@ -23,6 +23,7 @@ type persistDeps struct {
 	legBooks               func(outcomeIndex int, buyYes bool) string
 	opp                    persistentrepo.ArbBinaryOpportunityRepo
 	order                  persistentrepo.ArbBinaryOrderRepo
+	monitor                persistentrepo.MonitorOrderRepo
 	btOpp                  persistentrepo.BacktestArbBinaryOpportunityRepo
 	btOrd                  persistentrepo.BacktestOrderRepo
 	task                   uint
@@ -54,6 +55,9 @@ func (r *Runner) persistDeps() persistDeps {
 	}
 	if ops.OrderRepo != nil {
 		d.order = ops.OrderRepo()
+	}
+	if ops.MonitorOrderRepo != nil {
+		d.monitor = ops.MonitorOrderRepo()
 	}
 	if ops.SimOrdersEnabled != nil {
 		d.simOrders = ops.SimOrdersEnabled()
@@ -237,7 +241,7 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 		BookUpdatedAt: bt.BookUpdatedAt, SnapshotAt: bt.SnapshotAt, SnapshotAtMs: bt.SnapshotAtMs,
 		ExtData: extDataPtr(hit.ExtData),
 	}
-	pg := yesno.PersistGrab{OppRepo: d.opp, SimOrders: d.simOrders, ResolveFireOpportunity: d.resolveFireOpportunity}
+	pg := yesno.PersistGrab{OppRepo: d.opp, SimOrders: d.simOrders, MonitorOrderRepo: d.monitor, ResolveFireOpportunity: d.resolveFireOpportunity}
 	oppID := yesno.ResolveFireOppID(runCtx, pg, mapKey, hit.ReservedOppID, hit.ArbOppNo, hit.ExtData, 2*time.Second)
 	if oppID > 0 {
 		live.ID = oppID
@@ -258,7 +262,19 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 			strat = StrategyTypeYesTriple
 		}
 		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit.TimeListJSON, hit, live.SnapshotAt)
-		if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
+		if d.simOrders && d.monitor != nil {
+			monitorOrders := make([]*persistententity.MonitorOrder, 0, len(orders))
+			for _, order := range orders {
+				copy := persistententity.MonitorOrder(*order)
+				copy.IsSim = 1
+				monitorOrders = append(monitorOrders, &copy)
+			}
+			if err := d.monitor.BatchCreate(runCtx, nil, monitorOrders); err != nil {
+				notification.SendErrorLog(runCtx, "onextwo-MonitorOrderCreateFailed", zap.Error(err))
+			} else if d.onOrdersWritten != nil {
+				d.onOrdersWritten(watchgroup.StrategyLockKey(mapKey, strat))
+			}
+		} else if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
 		} else if d.onOrdersWritten != nil {
 			d.onOrdersWritten(watchgroup.StrategyLockKey(mapKey, strat))

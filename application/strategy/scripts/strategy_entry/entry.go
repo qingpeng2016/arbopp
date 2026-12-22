@@ -37,6 +37,7 @@ type Entry struct {
 	feeRepo            persistentrepo.ConfigStrategyFeeRepo
 	oppRepo            persistentrepo.ArbBinaryOpportunityRepo
 	orderRepo          persistentrepo.ArbBinaryOrderRepo
+	monitorOrderRepo   persistentrepo.MonitorOrderRepo
 	configStrategyRepo persistentrepo.ConfigStrategyRepo
 	statRepo           persistentrepo.StatKVRepo
 	platformRepo       persistentrepo.PlatformRepo
@@ -115,6 +116,7 @@ func NewEntry(
 	nodeRouteRepo persistentrepo.NodeRouteRepo,
 	fb httprepo.FBRepo,
 	fbExecutor httprepo.FBExecutorRepo,
+	monitorOrderRepo persistentrepo.MonitorOrderRepo,
 ) *Entry {
 	e := &Entry{
 		marketRepo:         marketRepo,
@@ -125,6 +127,7 @@ func NewEntry(
 		feeRepo:            feeRepo,
 		oppRepo:            oppRepo,
 		orderRepo:          orderRepo,
+		monitorOrderRepo:   monitorOrderRepo,
 		configStrategyRepo: configStrategyRepo,
 		statRepo:           statRepo,
 		platformRepo:       platformRepo,

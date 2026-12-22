@@ -34,6 +34,7 @@ func main() {
 		{"orders.order_trigger", ensureOrdersOrderTrigger},
 		{"orders.is_sim", ensureOrdersIsSim},
 		{"orders.node", ensureOrdersNode},
+		{"monitor_order", ensureMonitorOrder},
 		{"orders.arb_opp_no", ensureOrdersArbOppNo},
 		{"orders.time_list", ensureOrdersTimeList},
 		{"orders.notify_sent", ensureOrdersNotifySent},
@@ -52,6 +53,11 @@ func main() {
 		fmt.Printf("OK %s\n", s.name)
 	}
 	fmt.Println("done")
+}
+
+func ensureMonitorOrder(db *gorm.DB) error {
+	return db.Exec(`
+CREATE TABLE IF NOT EXISTS monitor_order LIKE orders`).Error
 }
 
 // ensureBacktestTaskTables creates the replay schema on installations that

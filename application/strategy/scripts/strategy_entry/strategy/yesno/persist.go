@@ -29,12 +29,13 @@ type PersistGrab struct {
 	ScopeForOutcomeIDs func(yesMoID, noMoID uint) watchgroup.FixtureScope
 	OppRepo            persistentrepo.ArbBinaryOpportunityRepo
 	OrderRepo          persistentrepo.ArbBinaryOrderRepo
+	MonitorOrderRepo   persistentrepo.MonitorOrderRepo
 	YesLegInfo         func(outcomeIndex int, buyYes bool) string
 	NoLegInfo          func(outcomeIndex int, buyYes bool) string
 	LegOrderBooks      func(outcomeIndex int, buyYes bool) string
 	// OnOrdersWritten 实盘写 orders 成功后回调（刷新内存未终态集合）。
 	OnOrdersWritten func(mapKey string)
-	// SimOrders 写入 orders.is_sim=1（当前 strategy_sim_orders_enabled）。
+	// SimOrders 写入 monitor_order，不进入实盘订单表。
 	SimOrders              bool
 	SkipUnsentOrders       bool // serial FB-first failure only persists legs that were actually attempted
 	ResolveFireOpportunity watchgroup.FireOpportunityResolver
@@ -494,6 +495,18 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
 		if len(orders) == 0 {
 			// 两腿均 relay：仅对端写 RELAY_IN
+		} else if d.SimOrders && d.MonitorOrderRepo != nil {
+			monitorOrders := make([]*persistententity.MonitorOrder, 0, len(orders))
+			for _, order := range orders {
+				copy := persistententity.MonitorOrder(*order)
+				copy.IsSim = 1
+				monitorOrders = append(monitorOrders, &copy)
+			}
+			if err := d.MonitorOrderRepo.BatchCreate(runCtx, nil, monitorOrders); err != nil {
+				notification.SendErrorLog(runCtx, "strategy_entry-MonitorOrderCreateFailed", zap.Error(err))
+			} else if d.OnOrdersWritten != nil {
+				d.OnOrdersWritten(watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo))
+			}
 		} else if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
 		} else {

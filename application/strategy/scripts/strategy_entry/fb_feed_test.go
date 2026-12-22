@@ -169,7 +169,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 						{ID: 321, SaleStatus: &open, Options: []httpentity.FBOption{{Type: 3, Odds: "1.5"}}},
 					}},
 				}}
-				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
+				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{}, nil)
 				params := defaultParams()
 				params.MaxCost, params.MaxOrderQty = .9, 20
 				params.FBMinStake = 1
@@ -287,7 +287,7 @@ func TestEndedFBMatchDropsWatch(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ended := 0
 				api := &fbStrategyAPI{detailOnly: tc.detailOnly, details: httpentity.FBMatch{ID: 42, MatchStatus: &ended}}
-				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{})
+				e := NewEntry(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, fbTestExecutor{}, nil)
 				mk := "v1|ended"
 				watchCtx, cancel := context.WithCancel(t.Context())
 				defer cancel()

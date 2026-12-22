@@ -81,13 +81,14 @@ func (e *Entry) onRelayHedge(cmd noderelay.HedgeCmd) {
 		strategyType = "BINARY_YES_NO"
 	}
 	orders := distributed.InboundOrders{
-		OppRepo:   e.oppRepo,
-		OrderRepo: e.orderRepo,
+		OppRepo:          e.oppRepo,
+		OrderRepo:        e.orderRepo,
+		MonitorOrderRepo: e.monitorOrderRepo,
 		OnOrdersWritten: func(key string) {
 			e.MarkMapKeyOpenOrders(watchgroup.StrategyLockKey(key, strategyType))
 		},
 	}
-	simOrders := func() bool { return e.Params().SimOrdersEnabled }
+	simOrders := func() bool { return e.simulationForMapKey(mapKey) }
 	if r == nil || r.ws == nil {
 		e.distributed.HandleHedge(cmd, mapKey, nil, nil, simOrders, orders)
 		return

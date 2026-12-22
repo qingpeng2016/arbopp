@@ -309,7 +309,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			if w.entry == nil {
 				return false
 			}
-			return w.entry.Params().SimOrdersEnabled
+			return w.entry.simulationForGroup(g)
 		},
 		// FlattenOnOutcome: w.flattenOnOutcome, // 暂时关闭：单边成交后不再自动反向平仓
 		// RecordDetectLatency：WS收包→下单前 + 纯试算（Fire 之前）。
@@ -346,6 +346,12 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 				return nil
 			}
 			return w.entry.orderRepo
+		},
+		MonitorOrderRepo: func() persistentrepo.MonitorOrderRepo {
+			if w.entry == nil {
+				return nil
+			}
+			return w.entry.monitorOrderRepo
 		},
 		BookRepo: func() persistentrepo.OrderBookRepo {
 			if w.entry == nil {

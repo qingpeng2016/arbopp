@@ -133,10 +133,11 @@ func (p OpportunityStore) Resolve(ctx context.Context, mapKey, arbOppNo, extData
 }
 
 type InboundOrders struct {
-	OppRepo         persistentrepo.ArbBinaryOpportunityRepo
-	OrderRepo       persistentrepo.ArbBinaryOrderRepo
-	OnOrdersWritten func(mapKey string)
-	SimOrders       bool
+	OppRepo          persistentrepo.ArbBinaryOpportunityRepo
+	OrderRepo        persistentrepo.ArbBinaryOrderRepo
+	MonitorOrderRepo persistentrepo.MonitorOrderRepo
+	OnOrdersWritten  func(mapKey string)
+	SimOrders        bool
 }
 
 // SaveInboundHedgeAsync 对端 TCP HEDGE 在本机 broker 成交后异步落库（单腿 + 关联 arb_id）。
@@ -208,7 +209,13 @@ func saveInboundHedge(ctx context.Context, d InboundOrders, mapKey string, cmd n
 		ErrMsg:       errMsg,
 		SentAt:       now,
 	}
-	if err := d.OrderRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOrder{ord}); err != nil {
+	if d.SimOrders && d.MonitorOrderRepo != nil {
+		monitor := persistententity.MonitorOrder(*ord)
+		monitor.IsSim = 1
+		if err := d.MonitorOrderRepo.BatchCreate(runCtx, nil, []*persistententity.MonitorOrder{&monitor}); err != nil {
+			return err
+		}
+	} else if err := d.OrderRepo.BatchCreate(runCtx, nil, []*persistententity.ArbBinaryOrder{ord}); err != nil {
 		return err
 	}
 	if d.OnOrdersWritten != nil {

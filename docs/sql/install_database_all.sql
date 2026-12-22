@@ -375,6 +375,8 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_orders_node` (`node`,`sent_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='strategy_entry 下单（实盘）';
 
+CREATE TABLE IF NOT EXISTS `monitor_order` LIKE `orders`;
+
 CREATE TABLE IF NOT EXISTS `maker_arb_profit` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'orders.arb_opp_no',

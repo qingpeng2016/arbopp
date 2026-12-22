@@ -35,7 +35,7 @@ func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px,
 	if strings.EqualFold(platform, appcommon.PlatformFB) {
 		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
 	}
-	if w.entry.Params().SimOrdersEnabled {
+	if w.Ops.SimOrdersEnabled != nil && w.Ops.SimOrdersEnabled() {
 		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
 	}
 	c := w.entry.credsNow()
@@ -102,9 +102,6 @@ func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun
 
 func (w *watch) sendMockLeg(outcomeIndex int, buyYes bool, px, qty float64, _ uint8) (watchgroup.SendResult, error) {
 	platform := strings.ToUpper(strings.TrimSpace(w.Outcomes[outcomeIndex].Platform))
-	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
-	}
 	w.recordPreAPI(platform)
 	res := broker.SimulateSend(px, qty)
 	now := time.Now().UnixMilli()

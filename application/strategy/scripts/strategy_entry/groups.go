@@ -2,6 +2,7 @@ package strategyentry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ const (
 	// 进程内实盘下单次数上限；≤0 表示不限制。仅内存计数，20s reconcile 重读上限。
 	thresholdMaxOrderCount       = "max_order_count"
 	thresholdStrategySimOrders   = "strategy_sim_orders_enabled"
+	thresholdStrategySimMatches  = "strategy_simulation_matches"
 	thresholdEnableBinary        = "strategy.enable_binary_yes_no"
 	thresholdEnableOneX2Yes      = "strategy.enable_one_x2_yes_triple"
 	thresholdEnableOneX2No       = "strategy.enable_one_x2_no_triple"
@@ -84,10 +86,11 @@ type Params struct {
 	FillShareMismatchPct           float64 // 下单结果：各平台成交 (max-min)/max 上限（0.01=1%）
 	MaxOrderCount                  int64   // 进程实盘下单次数上限；≤0 不限制
 	FBMinStake                     float64
-	FBPolySerialMaxCost            float64 // FB 成交价与 POLY 最新 ask 的串行总价上限
-	FBPolyEntryMaxShareMismatchPct float64 // 活跃配置缺失或为 0 时要求入场份额相同
-	MaxOrderAmount                 float64 // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
-	SimOrdersEnabled               bool    // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	FBPolySerialMaxCost            float64  // FB 成交价与 POLY 最新 ask 的串行总价上限
+	FBPolyEntryMaxShareMismatchPct float64  // 活跃配置缺失或为 0 时要求入场份额相同
+	MaxOrderAmount                 float64  // 单笔最大投入，美元。0=不限制。Poly 直接比；FB 本金先 ×6.6
+	SimOrdersEnabled               bool     // 模拟下单：不调用交易所，落库 FILLED；HEDGE 仍走内网
+	SimulationMatches              []string // 比赛级模拟盘匹配词，支持名称、map_key、运动分类
 	EnableBinaryYesNo              bool
 	EnableOneX2YesTriple           bool
 	EnableOneX2NoTriple            bool
@@ -190,6 +193,9 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	if row, ok := e.thresholdRow(ctx, thresholdStrategySimOrders); ok {
 		p.SimOrdersEnabled = row.ConfigValue.GreaterThanOrEqual(decimal.NewFromFloat(0.5))
 	}
+	if row, ok := e.thresholdRow(ctx, thresholdStrategySimMatches); ok && row.ConfigText != nil {
+		p.SimulationMatches = parseSimulationMatches(*row.ConfigText)
+	}
 	p.EnableBinaryYesNo = e.strategyEnabled(ctx, thresholdEnableBinary, true)
 	p.EnableOneX2YesTriple = e.strategyEnabled(ctx, thresholdEnableOneX2Yes, true)
 	p.EnableOneX2NoTriple = e.strategyEnabled(ctx, thresholdEnableOneX2No, true)
@@ -198,6 +204,81 @@ func (e *Entry) loadParams(ctx context.Context) Params {
 	p.EnableOneX2NoHalf3Leg = e.strategyEnabled(ctx, thresholdEnableNoHalf3Leg, true)
 	p.fees = e.loadFees(ctx, p.fees)
 	return p
+}
+
+func parseSimulationMatches(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var values []string
+	if strings.HasPrefix(raw, "[") {
+		_ = json.Unmarshal([]byte(raw), &values)
+	} else {
+		values = strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '，' })
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value = strings.ToLower(strings.TrimSpace(value)); value != "" {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+func simulationMatch(m persistententity.Market, matches []string) bool {
+	if len(matches) == 0 {
+		return false
+	}
+	values := []string{m.PlatformMarketID, stringValue(m.Name), stringValue(m.MapKey), stringValue(m.Category), stringValue(m.SubCategory), stringValue(m.SportCN), stringValue(m.Competition), stringValue(m.CompetitionEn)}
+	for _, raw := range values {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if value == "" {
+			continue
+		}
+		for _, match := range matches {
+			if value == match || strings.Contains(value, match) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func (e *Entry) simulationForGroup(g group) bool {
+	if e == nil {
+		return false
+	}
+	p := e.Params()
+	if p.SimOrdersEnabled {
+		return true
+	}
+	for _, market := range g.MarketsByRowID {
+		if simulationMatch(market, p.SimulationMatches) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Entry) simulationForMapKey(mapKey string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	r := e.watches[strings.TrimSpace(mapKey)]
+	e.mu.Unlock()
+	if r != nil {
+		return e.simulationForGroup(r.group)
+	}
+	return e.Params().SimOrdersEnabled
 }
 
 func (e *Entry) strategyEnabled(ctx context.Context, key string, fallback bool) bool {

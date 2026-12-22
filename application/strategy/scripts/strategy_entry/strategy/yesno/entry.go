@@ -327,6 +327,7 @@ func (r *Runner) grabPersist() PersistGrab {
 		ScopeForOutcomeIDs:     r.w.ScopeForOutcomeIDs,
 		OppRepo:                safeOppRepo(ops),
 		OrderRepo:              safeOrderRepo(ops),
+		MonitorOrderRepo:       safeMonitorOrderRepo(ops),
 		YesLegInfo:             func(i int, buyYes bool) string { return r.w.YesLegInfoJSON(i, buyYes) },
 		NoLegInfo:              func(i int, buyYes bool) string { return r.w.NoLegInfoJSON(i, buyYes) },
 		OnOrdersWritten:        ops.NoteOpenOrdersWritten,
@@ -364,4 +365,11 @@ func safeOrderRepo(ops *watchgroup.Ops) persistentrepo.ArbBinaryOrderRepo {
 		return nil
 	}
 	return ops.OrderRepo()
+}
+
+func safeMonitorOrderRepo(ops *watchgroup.Ops) persistentrepo.MonitorOrderRepo {
+	if ops.MonitorOrderRepo == nil {
+		return nil
+	}
+	return ops.MonitorOrderRepo()
 }
