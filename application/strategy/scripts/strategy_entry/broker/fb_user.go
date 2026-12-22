@@ -121,6 +121,41 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 			return out, newFBRejection(platformReason, reason)
 		}
 		out.PlatformOrderID = orderID
+		// FB can return a non-zero code while it has already created the
+		// order and is still processing exchange confirmation. Keep polling
+		// that order before deciding whether the hedge leg may be sent.
+		if !fbOrderTerminal(st) {
+			if hit, ok := fbUserPollOrder(ctx, apiBase, token, orderID); ok {
+				st = hit.Status
+				if hit.Reason != "" {
+					platformReason = hit.Reason
+				}
+				if hit.Odds > 1 {
+					acceptedOdds = hit.Odds
+				}
+				if hit.Stake > 0 {
+					acceptedStake = hit.Stake
+				}
+			}
+		}
+		if st == 4 || st == 5 {
+			if acceptedOdds <= 1 {
+				acceptedOdds = expectedOdds
+			}
+			if acceptedStake <= 0 {
+				acceptedStake = stake
+			}
+			out.TradePrice = 1 / acceptedOdds
+			fill := FBUSDSharesFromCNYPayout(acceptedStake * acceptedOdds)
+			if fill > netQty {
+				fill = netQty
+			}
+			out.Fill = fill
+			return out, nil
+		}
+		if st == 2 || st == 3 {
+			return out, newFBRejection(platformReason, fbReasonWithBoard(platformReason, fbCfg, oc, acceptedOdds))
+		}
 		out.Pending = true
 		return out, fmt.Errorf("fb order pending confirm: %s", reason)
 	}
