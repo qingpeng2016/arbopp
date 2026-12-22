@@ -200,25 +200,6 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return best, depth, nil
 		},
-		PolyMarketOpen: func(tokenID string) error {
-			if w.entry == nil || w.entry.poly == nil {
-				return errors.New("polymarket repo unavailable")
-			}
-			if strings.TrimSpace(tokenID) == "" {
-				return errors.New("polymarket token id empty")
-			}
-			ctx, cancel := context.WithTimeout(w.Ctx, 2*time.Second)
-			defer cancel()
-			ob, err := w.entry.poly.GetOrderBook(ctx, httpentity.GetOrderBookRequest{TokenID: tokenID})
-			if err != nil {
-				return err
-			}
-			if ob == nil {
-				return errors.New("polymarket orderbook response empty")
-			}
-			return nil
-		},
-		FBSaleOpen: w.fbSaleOpenForFire,
 		MaxOrderAmount: func() float64 {
 			if w.entry == nil {
 				return 0

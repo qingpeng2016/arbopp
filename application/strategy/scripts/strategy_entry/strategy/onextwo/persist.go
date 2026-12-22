@@ -68,7 +68,9 @@ func (r *Runner) persistDeps() persistDeps {
 func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	title := "strategy_entry 跨所下单"
 	mode := "live"
-	if hit.Pick.mockOnly() {
+	if hit.Simulated {
+		mode = "sim"
+	} else if hit.Pick.mockOnly() {
 		title = "strategy_entry FB 模拟成交"
 		mode = "fb_mock"
 	}
@@ -98,6 +100,25 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	if yesno.ShouldAlertBlockedReason(hit.SkipOrderReason) {
 		yesno.SendBlockedOpportunityAlert(ctx, yesno.AppendOrderBlockAlert(fields, hit.ExtData, hit.SkipOrderReason))
 		return
+	}
+	if hit.ArbOppNo != "" {
+		fields = append(fields, notification.FieldPair{Key: "arb_opp_no", Value: hit.ArbOppNo})
+		incomplete := false
+		for i := 0; i < pick.count(); i++ {
+			status, msg := yesno.OrderStatusFromSend(hit.Fills[i], pick.Qty, hit.FillErrs[i], hit.Sends[i])
+			if status != "FILLED" && status != "ROUTED_PEER" {
+				incomplete = true
+			}
+			prefix := "leg" + strconv.Itoa(i+1)
+			fields = append(fields, notification.FieldPair{Key: prefix + "_status", Value: status}, notification.FieldPair{Key: prefix + "_fill", Value: strconv.FormatFloat(hit.Fills[i], 'f', -1, 64)})
+			if msg != "" {
+				fields = append(fields, notification.FieldPair{Key: prefix + "_error", Value: msg})
+			}
+		}
+		if incomplete {
+			_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 三腿下单未全部成交，请核对持仓", fields)
+			return
+		}
 	}
 	_ = notification.GetGlobalNotificationManager().SendInfoAlert(ctx, title, fields)
 }
@@ -262,7 +283,11 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 			strat = StrategyTypeYesTriple
 		}
 		orders := liveOrdersForHit(pg, strat, mapKey, arbNo, hit.TimeListJSON, hit, live.SnapshotAt)
-		if d.simOrders && d.monitor != nil {
+		if d.simOrders {
+			if d.monitor == nil {
+				notification.SendErrorLog(runCtx, "onextwo-MonitorOrderRepoMissing", zap.String("map_key", mapKey))
+				return false
+			}
 			monitorOrders := make([]*persistententity.MonitorOrder, 0, len(orders))
 			for _, order := range orders {
 				copy := persistententity.MonitorOrder(*order)

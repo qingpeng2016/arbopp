@@ -196,3 +196,38 @@ func TestCheckOrderSizePassesHighMaxWithFBMin(t *testing.T) {
 		t.Fatalf("CheckOrderSize should pass, %+v", chk)
 	}
 }
+
+// Replay the two different 15:10:14 books for the same match.
+func TestTripleAmountAndDepthLimits151014(t *testing.T) {
+	for _, tc := range []struct {
+		name, third     string
+		ask, depth, low float64
+		wantFail        string
+	}{
+		{"16897", "FB", 1 / 14.2, 10, 28.4, "no_qty_satisfies_share_and_amount_limits"},
+		{"16898", "POLYMARKET", .08, 10, 12.6, "platform_depth_below_min_qty"},
+		{"16899", "POLYMARKET", .08, 110, 12.6, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CheckOrderSize(OrderSizeCheckInput{
+				Platforms: []string{"FB", "POLYMARKET", tc.third}, BestAsks: []float64{1 / 6.3, .68, tc.ask},
+				AskSizes: []float64{0, tc.depth, 34}, PriceOnly: []bool{true, false, tc.third == "FB"},
+				LegBuyYes: []bool{true, true, true}, AmountLimits: AmountLimits{FBMinStake: 2, MaxOrderAmount: 10},
+			})
+			lo := got.Snapshot["qty_low"].(float64)
+			hi := got.Snapshot["qty_high"].(float64)
+			if got.FailReason != tc.wantFail || got.OK != (tc.wantFail == "") || math.Abs(lo-tc.low) > 1e-8 || math.Abs(hi-14.72058823527941) > 1e-8 || (got.OK && got.Qty != hi) {
+				t.Fatalf("size=%+v", got)
+			}
+			if tc.name == "16897" {
+				fields := map[string]string{}
+				for _, field := range AppendOrderBlockAlert(nil, ExtDataJSON(got.Snapshot), "size_check_failed") {
+					fields[field.Key] = field.Value
+				}
+				if fields["size_fb_min_stake_usd"] != "2" || fields["size_max_order_amount_usd"] != "10" {
+					t.Fatalf("missing amount limits in alert: %v", fields)
+				}
+			}
+		})
+	}
+}

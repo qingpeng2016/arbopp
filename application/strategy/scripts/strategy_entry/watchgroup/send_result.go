@@ -22,3 +22,15 @@ type SendResult struct {
 	RoutedPeer      bool    // 对端节点代发单（HEDGE），本进程无直连平台回报
 	Timing          LegTiming
 }
+
+// FBConfirmed requires a confirmed full fill. A relay send acknowledgement
+// or a requested quantity alone does not confirm execution.
+func (r SendResult) FBConfirmed(err error, qty float64) bool {
+	if err != nil || r.Pending || r.RoutedPeer {
+		return false
+	}
+	if r.OrderedQty > 0 {
+		qty = r.OrderedQty
+	}
+	return qty > 0 && r.Fill > 0 && r.Fill+1e-8 >= qty
+}

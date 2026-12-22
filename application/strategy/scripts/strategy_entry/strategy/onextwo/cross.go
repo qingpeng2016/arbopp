@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
@@ -64,6 +63,7 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 	if best != nil {
 		lockKey = watchgroup.StrategyLockKey(mapKey, best.Kind)
 	}
+	deps := r.persistDeps()
 	blocked := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 	ordered := false
 	var fills [3]float64
@@ -77,7 +77,7 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 		} else {
 			arbID = yesno.NewArbID()
 			sender := r.w.Ops.SendOnOutcome
-			if r.w.Ops.SimOrdersEnabled != nil && r.w.Ops.SimOrdersEnabled() && r.w.Ops.SendMockOnOutcome != nil {
+			if deps.simOrders {
 				sender = r.w.Ops.SendMockOnOutcome
 			}
 			fire := func() {
@@ -113,7 +113,7 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 	detail := map[string]any{"ordered": ordered, "trigger_platform": platform, "trigger_at_ms": start.UnixMilli(), "strategy_53": true, "route_strategy": best.Kind}
 	hit.ExtData = yesno.ExtDataJSON(best.SizeCheck.Snapshot, detail)
 	if ordered {
-		SaveGrabHitAsync(r.persistDeps(), mapKey, hit)
+		SaveGrabHitAsync(deps, mapKey, hit)
 	}
 }
 
@@ -269,59 +269,7 @@ func validCrossLegs(p TriplePick) []yesno.ExecSide {
 }
 
 func fireCross(send watchgroup.LegSender, p TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
-	if send == nil {
-		return
-	}
-	fb := -1
-	for i := 0; i < p.count(); i++ {
-		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformFB) {
-			fb = i
-			break
-		}
-	}
-	sendOne := func(i int) {
-		sends[i], errs[i] = send(p.Legs[i].Index, p.buyYesAt(i), p.Prices[i], p.Qty, uint8(i+1))
-		fills[i] = sends[i].Fill
-	}
-	if fb >= 0 {
-		sendOne(fb)
-		if !fbLegSucceeded(sends[fb], errs[fb]) {
-			return
-		}
-		// Poly legs are serial after FB succeeds.
-		for i := 0; i < p.count(); i++ {
-			if i == fb || !strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
-				continue
-			}
-			sendOne(i)
-		}
-		var wg sync.WaitGroup
-		for i := 0; i < p.count(); i++ {
-			if i == fb || strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
-				continue
-			}
-			wg.Add(1)
-			go func(j int) { defer wg.Done(); sendOne(j) }(i)
-		}
-		wg.Wait()
-		return
-	}
-	// Without FB, keep Poly submissions serial as well.
-	for i := 0; i < p.count(); i++ {
-		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
-			sendOne(i)
-		}
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < p.count(); i++ {
-		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformPolymarket) {
-			continue
-		}
-		wg.Add(1)
-		go func(j int) { defer wg.Done(); sendOne(j) }(i)
-	}
-	wg.Wait()
-	return
+	return fireTriple(send, p)
 }
 
 func crossTeamName(oc *persistententity.MarketOutcome) (string, bool) {

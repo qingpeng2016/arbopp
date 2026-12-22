@@ -60,7 +60,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 	title := "strategy_entry 跨所下单"
 	mode := "live"
 	urgent := false
-	if hit.Pick.mockOnly() {
+	if check["execution_mode"] == "sim" {
+		mode = "sim"
+	} else if hit.Pick.mockOnly() {
 		title = "strategy_entry FB 模拟成交"
 		mode = "fb_mock"
 	} else if hit.YesSend.Pending || hit.NoSend.Pending {
@@ -127,6 +129,18 @@ func appendSizeCheckFields(fields []notification.FieldPair, data map[string]any)
 	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "platform_min_qty", "qty_rule", "depth_shortfall_qty", "depth_shortfall_pct", "max_share_mismatch_pct"} {
 		if value, ok := data[key]; ok {
 			fields = append(fields, notification.FieldPair{Key: "size_" + key, Value: formatAlertValue(value)})
+		}
+	}
+	if data["fail_reason"] == "no_qty_satisfies_share_and_amount_limits" {
+		limits, _ := data["amount_limits"].(map[string]any)
+		if minStake, _ := limits["FBMinStake"].(float64); minStake > 0 {
+			fields = append(fields, notification.FieldPair{Key: "size_fb_min_stake_usd", Value: formatAlertValue(minStake)})
+		}
+		if capUSD, _ := limits["MaxOrderAmount"].(float64); capUSD > 0 {
+			fields = append(fields, notification.FieldPair{Key: "size_max_order_amount_usd", Value: formatAlertValue(capUSD)})
+		}
+		if capQty, _ := data["max_order_qty"].(float64); capQty > 0 {
+			fields = append(fields, notification.FieldPair{Key: "size_max_order_qty", Value: formatAlertValue(capQty)})
 		}
 	}
 	if legs, ok := data["legs"].([]any); ok {
@@ -261,7 +275,7 @@ var blockDetailDescriptions = map[string]string{
 	"best_ask_invalid":                         "下单腿卖一价格无效",
 	"ask_size_invalid":                         "下单腿卖一深度无效",
 	"missing_counterparty_depth":               "缺少可用于计算下单量的对手盘深度",
-	"no_qty_satisfies_share_and_amount_limits": "最小下单量高于份额或金额上限",
+	"no_qty_satisfies_share_and_amount_limits": "各腿无法按同一份额下单，最低所需份额超过金额或份额上限",
 	"platform_depth_below_min_qty":             "盘口深度低于最低可下单量，未通过份额差异检查",
 	"net_qty_invalid":                          "计划下单份额无效",
 	"limit_px_invalid":                         "下单限价无效",
@@ -495,7 +509,11 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
 		if len(orders) == 0 {
 			// 两腿均 relay：仅对端写 RELAY_IN
-		} else if d.SimOrders && d.MonitorOrderRepo != nil {
+		} else if d.SimOrders {
+			if d.MonitorOrderRepo == nil {
+				notification.SendErrorLog(runCtx, "strategy_entry-MonitorOrderRepoMissing", zap.String("map_key", mapKey))
+				return false
+			}
 			monitorOrders := make([]*persistententity.MonitorOrder, 0, len(orders))
 			for _, order := range orders {
 				copy := persistententity.MonitorOrder(*order)
@@ -580,9 +598,6 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
 	tp, ta, tq := OrderTradeFill(px, fill)
 	isSim := OrderSimFlag(d.SimOrders, send)
-	if strings.EqualFold(s.Platform, appcommon.PlatformFB) {
-		isSim = 0
-	}
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType, StrategyMode: persistententity.StrategyModeWSTaker,
 		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,

@@ -70,11 +70,6 @@ type Ops struct {
 	FBPolySerialMaxCost            func() float64
 	FBPolyEntryMaxShareMismatchPct func() float64
 	LatestPolyAsk                  func(tokenID string) (price, size float64, err error)
-	// PolyMarketOpen performs a read-only CLOB availability check before the FB leg.
-	// It must not require an ask because a maker market can legitimately have an empty book.
-	PolyMarketOpen func(tokenID string) error
-	// FBSaleOpen 检查 FB 盘口对应 outcome 是否仍可下单。
-	FBSaleOpen func(outcomeIndex int, check map[string]any) (bool, error)
 	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
 	MaxOrderAmount  func() float64
 	OneX2Limits     func() (yesTripleMax, noTripleMax float64)

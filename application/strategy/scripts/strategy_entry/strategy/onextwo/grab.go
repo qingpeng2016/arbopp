@@ -1,6 +1,7 @@
 package onextwo
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ type GrabHit struct {
 	Legs            [3]watchgroup.LegPersistSnap
 	Limits          Limits
 	DryRun          bool
+	Simulated       bool
 	ExtData         string
 	SkipOrderReason string
 	Fills           [3]float64
@@ -80,7 +82,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ctx := r.w.Context()
 	mapKey := r.w.MapKey
 	deps := r.persistDeps()
-	simOn := yesno.SimOrdersEnabled(&r.w.Ops)
+	simOn := deps.simOrders
 
 	var tradePick TriplePick
 	var tradeOK, tradeMock bool
@@ -119,27 +121,10 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ordered := false
 	orderCapHit := false
 	lockBlocked := false
-	prefireBlockReason := ""
-	prefireBlockDetail := map[string]any{}
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !simOn {
-		hasFB := false
-		for i := 0; i < tradePick.count(); i++ {
-			if strings.EqualFold(tradePick.Legs[i].Platform, appcommon.PlatformFB) {
-				hasFB = true
-				break
-			}
-		}
-		if hasFB {
-			prefireBlockReason = yesno.FBSaleCheck(&r.w.Ops, prefireBlockDetail, tradePick.Legs[:]...)
-			if prefireBlockReason == "" {
-				prefireBlockReason = yesno.PolyMarketCheck(&r.w.Ops, prefireBlockDetail, tradePick.Legs[:]...)
-			}
-		}
-	}
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, lockKey)) {
 			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, lockKey)
@@ -148,7 +133,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				arbID = yesno.NewArbID()
 				fireStart = time.Now()
 				sender := r.w.Ops.SendOnOutcome
-				if tradeMock {
+				if tradeMock || simOn {
 					sender = r.w.Ops.SendMockOnOutcome
 				}
 				fireFn := func() {
@@ -194,7 +179,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 		isTrade := ordered && selected
 		predOK, predSnap := predictTripleBookDetail(p)
 		if isTrade {
-			hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim}
+			hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, Simulated: simOn}
 			hit.ArbOppNo = arbID
 			hit.TimeListJSON = fireTimeListJSON
 			hit.Fills, hit.FillErrs, hit.Sends = fills, fillErrs, sends
@@ -239,8 +224,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "non_terminal_orders"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
-		case selected && prefireBlockReason != "":
-			reason = prefireBlockReason
 		case orderCapHit:
 			reason = "max_order_count_reached"
 		default:
@@ -272,7 +255,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			continue
 		}
 		r.recentMark(key, p.At)
-		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, SkipOrderReason: reason}
+		hit := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: lim, DryRun: true, Simulated: simOn, SkipOrderReason: reason}
 		audit := map[string]any{
 			"node": conf.GetRunNode(), "map_key": mapKey, "ordered": false,
 			"order_count": placedN, "max_order_count": maxN,
@@ -281,9 +264,6 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			"trigger_at_ms": start.UnixMilli(),
 		}
 		yesno.SetOrderBlockAudit(audit, reason, detail)
-		if selected && prefireBlockReason != "" {
-			audit["prefire_check"] = prefireBlockDetail
-		}
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource
 		}
@@ -360,33 +340,32 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 		sends[i], fills[i], errs[i] = res, res.Fill, err
 	}
 
-	// FB is the first leg. Poly is submitted only after FB has succeeded.
-	fb := -1
+	// A triple can include two FB selections. Only confirmed fills allow
+	// the next leg to proceed. Keep side numbers in their original order.
 	for i := 0; i < pick.count(); i++ {
-		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) {
-			fb = i
-			break
-		}
-	}
-	if fb >= 0 {
-		sendOne(fb)
-		if !fbLegSucceeded(sends[fb], errs[fb]) {
-			return
-		}
-	}
-
-	// Poly legs are always sent serially after the FB gate.
-	for i := 0; i < pick.count(); i++ {
-		if i == fb || !strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
+		if !strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) {
 			continue
 		}
 		sendOne(i)
+		if !sends[i].FBConfirmed(errs[i], pick.Qty) {
+			for j := 0; j < pick.count(); j++ {
+				if j > i || !strings.EqualFold(pick.Legs[j].Platform, appcommon.PlatformFB) {
+					errs[j] = fmt.Errorf("not sent: FB leg %d not confirmed filled", i+1)
+				}
+			}
+			return
+		}
+	}
+	for i := 0; i < pick.count(); i++ {
+		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
+			sendOne(i)
+		}
 	}
 
 	// Preserve parallelism for any non-Poly legs, but only after FB succeeds.
 	var wg sync.WaitGroup
 	for i := 0; i < pick.count(); i++ {
-		if i == fb || strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
+		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) || strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
 			continue
 		}
 		i := i
@@ -397,33 +376,7 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 		}()
 	}
 	wg.Wait()
-	// 单腿成交不全时 flatten（暂时关闭）
-	// for i := 0; i < 3; i++ {
-	// 	othersOK := true
-	// 	for j := 0; j < 3; j++ {
-	// 		if i == j {
-	// 			continue
-	// 		}
-	// 		if fills[j] <= 0 {
-	// 			othersOK = false
-	// 			break
-	// 		}
-	// 	}
-	// 	if fills[i] > 0 && !othersOK && r.w.Ops.FlattenOnOutcome != nil {
-	// 		r.w.Ops.FlattenOnOutcome(pick.Legs[i].Index, pick.BuyYes, fills[i], 0)
-	// 	}
-	// }
 	return fills, errs, sends
-}
-
-func fbLegSucceeded(res watchgroup.SendResult, err error) bool {
-	if err != nil || res.Pending {
-		return false
-	}
-	// RoutedPeer is the distributed execution acknowledgement. The local
-	// process has no fill count yet, but the remote FB leg was accepted and
-	// Poly must continue with the same FB-first sequence.
-	return res.RoutedPeer || res.Fill > 0 || res.OrderedQty > 0
 }
 
 // OnBookUpdateAfterReplay 回测：本 snapshot 全部盘口写入后试一次 1X2（避免同一毫秒重复落库）。

@@ -45,7 +45,7 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 		} else {
 			rb, errB = fb, fbErr
 		}
-		if !legSucceeded(fb, fbErr, qty) {
+		if !fb.FBConfirmed(fbErr, qty) {
 			if fbFirst {
 				errB = errFBNotFilled
 			} else {
@@ -145,20 +145,6 @@ func IsPolyAskLimitError(err error) bool { return errors.Is(err, errPolyAskLimit
 func isFBPolyPair(a, b string) bool {
 	return (strings.EqualFold(a, appcommon.PlatformFB) && strings.EqualFold(b, appcommon.PlatformPolymarket)) ||
 		(strings.EqualFold(a, appcommon.PlatformPolymarket) && strings.EqualFold(b, appcommon.PlatformFB))
-}
-
-func legSucceeded(res watchgroup.SendResult, err error, qty float64) bool {
-	if err != nil || res.Pending {
-		return false
-	}
-	if res.RoutedPeer {
-		return true
-	}
-	target := qty
-	if res.OrderedQty > 0 {
-		target = res.OrderedQty
-	}
-	return res.Fill > 0 && res.Fill+1e-8 >= target
 }
 
 func errorText(err error) string {
@@ -294,7 +280,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	lockKey := watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo)
 	persist := r.grabPersist()
 	orderBlockSource := OrderBlockSource(&r.w.Ops, lockKey)
-	simOn := SimOrdersEnabled(&r.w.Ops)
+	simOn := persist.SimOrders
 
 	// 选一份可下单的最优（成本最低、份额+各平台金额预检通过、Predict 费后份额盖得住内存簿）
 	var tradePick FilledPick
@@ -331,23 +317,12 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	serialBlockReason := ""
 	serialBlockCode := ""
 	serialBlockDetail := map[string]any{}
-	prefireBlockReason := ""
-	prefireBlockDetail := map[string]any{}
 	releaseRejectedFB := false
 	var blockedAt time.Time
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !tradeMock && !simOn {
-		hasFB := strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) || strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB)
-		if hasFB {
-			prefireBlockReason = FBSaleCheck(&r.w.Ops, prefireBlockDetail, tradePick.Yes, tradePick.No)
-			if prefireBlockReason == "" {
-				prefireBlockReason = PolyMarketCheck(&r.w.Ops, prefireBlockDetail, tradePick.Yes, tradePick.No)
-			}
-		}
-	}
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && TryAcquireMapKeyFire(&r.w.Ops, lockKey)) {
 			if !tradeMock && !TryConsumeOrderSlot(&r.w.Ops) {
 				ReleaseMapKeyFire(&r.w.Ops, lockKey)
@@ -356,7 +331,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				arbID = newArbID()
 				fireStart = time.Now()
 				sender := r.w.Ops.SendOnOutcome
-				if tradeMock {
+				if tradeMock || simOn {
 					sender = r.w.Ops.SendMockOnOutcome
 				}
 				fireFn := func() {
@@ -385,7 +360,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 					}
 					polyErr := polySerialErr(yesErr, noErr, tradePick.Yes.Platform, tradePick.No.Platform)
 					polyAskBlocked := errors.Is(polyErr, errPolyAskLimit)
-					if !legSucceeded(fbRes, fbErr, tradePick.Qty) || polyAskBlocked {
+					if !fbRes.FBConfirmed(fbErr, tradePick.Qty) || polyAskBlocked {
 						ordered = false
 						blockedAt = time.Now()
 						releaseRejectedFB = !tradeMock && errors.Is(fbErr, broker.ErrFBRejected) &&
@@ -479,8 +454,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		switch {
 		case !fbClosedAt.IsZero() && !selected:
 			reason = fbMarketClosedWaitingQuote
-		case selected && prefireBlockReason != "":
-			reason = prefireBlockReason
 		case !fp.SizeCheckOK:
 			reason = "size_check_failed"
 		case fp.mockOnly() && !simOn:
@@ -544,9 +517,6 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 			"trigger_at_ms": start.UnixMilli(),
 		}
 		SetOrderBlockAudit(audit, reason, detail)
-		if selected && prefireBlockReason != "" {
-			audit["prefire_check"] = prefireBlockDetail
-		}
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource
 		}

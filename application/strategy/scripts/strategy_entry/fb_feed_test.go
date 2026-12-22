@@ -106,7 +106,25 @@ func (r *fbStrategyOpps) BatchCreate(_ context.Context, _ *gorm.DB, rows []*enti
 	return nil
 }
 
+type fbMonitorOrders struct {
+	rows []*entity.MonitorOrder
+}
+
+func (r *fbMonitorOrders) BatchCreate(_ context.Context, _ *gorm.DB, rows []*entity.MonitorOrder) error {
+	r.rows = append(r.rows, rows...)
+	return nil
+}
+
 func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
+	testFBExecution(t, true)
+}
+
+func TestDirectFBExecutionWithStubbedExchanges(t *testing.T) {
+	testFBExecution(t, false)
+}
+
+func testFBExecution(t *testing.T, sim bool) {
+	t.Helper()
 	logger.NewLogger("fb-strategy-test", t.TempDir(), zap.ErrorLevel)
 	for _, tc := range []struct {
 		node       string
@@ -173,25 +191,33 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				params := defaultParams()
 				params.MaxCost, params.MaxOrderQty = .9, 20
 				params.FBMinStake = 1
-				params.SimOrdersEnabled = true
+				params.SimOrdersEnabled = sim
 				if tc.triple {
 					params.OneX2YesMax = .9
 				}
 				e.paramBox.Store(params)
 				e.fbUserBox.Store(FBUserSession{Token: "test-token", APIBase: "https://api.example"})
 				w := newWatch(t.Context(), e, g)
-				// synctest 内不能访问真实网络；模拟报价与发单之间的开盘检查也要隔离。
-				w.Ops.FBSaleOpen = func(int, map[string]any) (bool, error) { return true, nil }
 				if tc.triple {
 					w.Books.ApplyPolyBook("yes-draw", nil, []book.Level{{Price: .2, Size: 100}}, .01, 1, time.Now())
 				} else {
 					w.Books.ApplyPolyBook("no-ars", nil, []book.Level{{Price: .3, Size: 100}}, .01, 1, time.Now())
 				}
-				opps, orders := &fbStrategyOpps{}, &fbStrategyOrders{}
+				opps, orders, live := &fbStrategyOpps{}, &fbMonitorOrders{}, &fbStrategyOrders{}
 				w.Ops.OppRepo = func() repository.ArbBinaryOpportunityRepo { return opps }
-				w.Ops.OrderRepo = func() repository.ArbBinaryOrderRepo { return orders }
-				w.Ops.SendOnOutcome = func(_ int, _ bool, _ float64, qty float64, _ uint8) (watchgroup.SendResult, error) {
+				w.Ops.OrderRepo = func() repository.ArbBinaryOrderRepo { return live }
+				w.Ops.MonitorOrderRepo = func() repository.MonitorOrderRepo { return orders }
+				var calls []string
+				w.Ops.SendOnOutcome = func(i int, _ bool, _ float64, qty float64, _ uint8) (watchgroup.SendResult, error) {
+					if sim {
+						t.Error("simulation called live sender")
+					}
+					calls = append(calls, w.Outcomes[i].Platform)
 					return watchgroup.SendResult{Fill: qty}, nil
+				}
+				w.Ops.LatestPolyAsk = func(token string) (float64, float64, error) {
+					calls = append(calls, "ask")
+					return .3, 100, nil
 				}
 				var req []httpentity.FBSelection
 				for _, item := range w.fbSelections {
@@ -218,6 +244,19 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				} else if len(api.request) != 3 || len(api.matchRequests) != 0 {
 					t.Fatalf("incorrect quote requests: %v %v", api.request, api.matchRequests)
 				}
+				if !sim {
+					want := "FB,ask,POLYMARKET"
+					if tc.triple {
+						want = "FB,FB,POLYMARKET"
+					}
+					if strings.Join(calls, ",") != want || len(live.rows) != expected || len(orders.rows) != 0 {
+						t.Fatalf("calls=%v want=%s live=%d monitor=%d", calls, want, len(live.rows), len(orders.rows))
+					}
+					return
+				}
+				if len(live.rows) != 0 {
+					t.Fatalf("simulation wrote %d live rows", len(live.rows))
+				}
 				if len(orders.rows) != expected {
 					for _, opp := range opps.rows {
 						if opp.ExtData != nil {
@@ -233,11 +272,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 				for _, o := range orders.rows {
 					okStatus := o.Status == "FILLED" || (strings.EqualFold(o.Platform, "FB") && o.Status == "PARTIAL" && o.TradeQty.IsPositive())
 					sameFill := !tc.triple && !o.TradeQty.Equal(orders.rows[0].TradeQty)
-					wantSim := 1
-					if strings.EqualFold(o.Platform, "FB") {
-						wantSim = 0
-					}
-					if o.IsSim != wantSim || !okStatus || sameFill || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
+					if o.IsSim != 1 || !strings.HasPrefix(o.PlatformOrderID, "sim-") || !okStatus || sameFill || o.TradeQty.IsZero() || o.ArbOppNo != orders.rows[0].ArbOppNo {
 						t.Fatalf("unexpected order %+v", o)
 					}
 				}
@@ -248,7 +283,7 @@ func TestFBHTTPQuotesReachSimulatedOrders(t *testing.T) {
 					}
 				}
 				if !found || e.OrderCount() != 1 {
-					t.Fatal("live execution mode was not saved or did not consume one order slot")
+					t.Fatal("simulation mode was not saved or did not consume one order slot")
 				}
 				api.quotes = nil
 				api.details.Groups = []httpentity.FBMarketGroup{}

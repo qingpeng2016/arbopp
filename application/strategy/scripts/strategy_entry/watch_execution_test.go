@@ -21,7 +21,7 @@ func TestWatchBindsExecutionFromStartupNode(t *testing.T) {
 			// Existing watchers and new watchers on the same Entry use the startup mode.
 			t.Setenv("RUN_NODE", "SXBET")
 			w := newWatch(t.Context(), e, group{MapKey: "match", Outcomes: []entity.MarketOutcome{
-				{Platform: "POLYMARKET"}, {Platform: "PREDICT"},
+				{Platform: "POLYMARKET"}, {Platform: "PREDICT"}, {Platform: "FB"},
 			}})
 			routed := node != "ALL"
 			if (w.Ops.ResolveFireOpportunity != nil) != routed || (w.publishBook != nil) != routed || (w.mayInitiate != nil) != routed {
@@ -47,7 +47,7 @@ func TestWatchBindsExecutionFromStartupNode(t *testing.T) {
 			if timeline.TriggerKind != ordertimelist.TriggerWS || timeline.TriggerMS != trigger {
 				t.Fatalf("wrong timeline trigger: %+v", timeline)
 			}
-			for _, platform := range []string{"POLYMARKET", "PREDICT"} {
+			for _, platform := range []string{"POLYMARKET", "PREDICT", "FB"} {
 				if timeline.PreAPIMS[platform] < trigger || timeline.TerminalMS[platform].KnownMS < timeline.PreAPIMS[platform] {
 					t.Fatalf("wrong timing for %s: %+v", platform, timeline)
 				}

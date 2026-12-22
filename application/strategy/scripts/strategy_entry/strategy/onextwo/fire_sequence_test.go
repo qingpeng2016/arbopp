@@ -65,3 +65,37 @@ func TestFireCrossFBFirstAndPolySerial(t *testing.T) {
 		t.Fatalf("unexpected errors: %#v", errs)
 	}
 }
+
+func TestTwoFBSelectionsMustBothConfirmBeforePoly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second watchgroup.SendResult
+		err    error
+		want   []int
+	}{
+		{"both filled", watchgroup.SendResult{Fill: 1}, nil, []int{0, 2, 1}},
+		{"rejected", watchgroup.SendResult{}, errors.New("market closed"), []int{0, 2}},
+		{"pending", watchgroup.SendResult{Pending: true, Fill: 1}, nil, []int{0, 2}},
+		{"partial", watchgroup.SendResult{Fill: .5}, nil, []int{0, 2}},
+		{"ordered only", watchgroup.SendResult{OrderedQty: 1}, nil, []int{0, 2}},
+		{"relay only", watchgroup.SendResult{RoutedPeer: true}, nil, []int{0, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pick := sequencePick("FB", "POLYMARKET", "FB")
+			var calls []int
+			fills, errs, _ := fireTriple(func(i int, _ bool, _, qty float64, sideNo uint8) (watchgroup.SendResult, error) {
+				if int(sideNo) != i+1 {
+					t.Errorf("wrong side number %d for %d", sideNo, i)
+				}
+				calls = append(calls, i)
+				if i == 2 {
+					return tc.second, tc.err
+				}
+				return watchgroup.SendResult{Fill: qty}, nil
+			}, pick)
+			if !reflect.DeepEqual(calls, tc.want) || fills[0] != 1 || (errs[1] != nil) != (len(tc.want) == 2) {
+				t.Fatalf("calls=%v fills=%v errors=%v", calls, fills, errs)
+			}
+		})
+	}
+}

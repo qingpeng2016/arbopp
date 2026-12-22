@@ -80,7 +80,7 @@ type Entry struct {
 	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
-	// fbSaleGate 封盘状态。正在盯的场在 20s reconcile 里复检；下单前再确认一次。
+	// fbSaleGate 封盘状态。正在盯的场在 20s reconcile 里后台复检，发单路径不查开盘状态。
 	fbSaleGate *fbSaleGate
 }
 

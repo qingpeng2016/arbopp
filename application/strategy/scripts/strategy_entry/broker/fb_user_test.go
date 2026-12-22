@@ -110,8 +110,9 @@ func TestSendFBUserClassifiesExplicitMarketClosure(t *testing.T) {
 func TestSendFBUserConfirmsFill(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/v1/order/batchBetMatchMarketOfJumpLine" {
-			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"bms":[{"ss":1,"op":{"od":2.5}}]}}`))
+		if r.URL.Path != "/v1/order/bet/singlePass" {
+			t.Errorf("unexpected request before direct FB submit: %s", r.URL.Path)
+			http.NotFound(w, r)
 			return
 		}
 		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":[{"id":"99","st":4,"ops":[{"od":2.5}]}]}`))

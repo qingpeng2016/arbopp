@@ -32,11 +32,11 @@ func (w *watch) bindExecution() {
 // sendLocalLeg is the shared exchange boundary for ALL and legs owned by this node.
 func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 	oc := &w.Outcomes[outcomeIndex]
-	if strings.EqualFold(platform, appcommon.PlatformFB) {
-		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
-	}
 	if w.Ops.SimOrdersEnabled != nil && w.Ops.SimOrdersEnabled() {
 		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
+	}
+	if strings.EqualFold(platform, appcommon.PlatformFB) {
+		return w.sendFBLeg(outcomeIndex, buyYes, px, qty, false)
 	}
 	c := w.entry.credsNow()
 	orderQty := qty
