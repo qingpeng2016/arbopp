@@ -76,29 +76,22 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		title = successTitle(strat)
 		profit, _ := calcArbProfitAmount(orders)
 		costSum := legCostSum(fills, limits)
-		if strat == strategyTypeYesTriple || strat == strategyTypeNoTriple {
-			settle := 1.0
-			if strat == strategyTypeNoTriple {
-				settle = 2.0
-			}
-			profit = settle*matched - costSum
+		if _, cost, _, valid := positions(orders, nil); valid {
+			costSum = cost
+		}
+		if profit < 0 {
+			title = "strategy_entry 各腿已成交，最坏赛果存在亏损"
 		}
 		fields = append(fields,
 			notification.FieldPair{Key: "matched_qty", Value: strconv.FormatFloat(matched, 'f', -1, 64)},
 			notification.FieldPair{Key: "cost_sum", Value: strconv.FormatFloat(costSum, 'f', -1, 64)},
 			notification.FieldPair{Key: "arb_profit", Value: strconv.FormatFloat(profit, 'f', -1, 64)},
 		)
-		if strat == strategyTypeYesTriple || strat == strategyTypeNoTriple {
-			settle := 1.0
-			if strat == strategyTypeNoTriple {
-				settle = 2.0
-			}
-			fields = append(fields, notification.FieldPair{Key: "settle_per_share", Value: strconv.FormatFloat(settle, 'f', -1, 64)})
-		}
+		fields = append(fields, notification.FieldPair{Key: "settle_per_share", Value: formatNum(persistententity.StrategyPayoutMultiplier(strat))})
 	} else if strat == strategyTypeBinary && len(fills) == 2 && !sim &&
 		orders[0].StrategyMode == persistententity.StrategyModeWSTaker && (fills[0] > 0) != (fills[1] > 0) {
-		title = "strategy_entry 单边成交：本场暂停开仓"
-		fields = append(fields, notification.FieldPair{Key: "风险", Value: "未自动补单或平仓，请核对实际持仓"})
+		title = "strategy_entry 单边成交，同场同策略暂停开仓"
+		fields = append(fields, notification.FieldPair{Key: "风险", Value: "仍有敞口，请核对后续补腿回报"})
 		if err := notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields); err != nil {
 			notification.SendErrorLog(ctx, "order_fill_sync-risk-alert", zap.Error(err))
 		}
@@ -112,9 +105,12 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 			amts[i] = limits[i] * fills[i]
 		}
 		est := yesno.EstProfitMaxQtyMinusCost(fills, amts, fees)
+		if _, cost, floor, valid := positions(orders, nil); valid {
+			est = floor - cost
+		}
 		fields = append(fields,
 			notification.FieldPair{Key: "note", Value: failNote(strat)},
-			notification.FieldPair{Key: "预计利润", Value: strconv.FormatFloat(est, 'f', -1, 64)},
+			notification.FieldPair{Key: "最坏赛果盈亏", Value: strconv.FormatFloat(est, 'f', -1, 64)},
 		)
 	}
 	if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
@@ -152,7 +148,7 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 			continue
 		}
 		if len(orders) < 2 {
-			if o := orders[0]; o.StrategyType == "RISK_REPAIR" && o.NotifySent == 0 {
+			if o := orders[0]; (o.StrategyType == "RISK_REPAIR" || o.StrategyType == persistententity.StrategyTypeLegRepair) && o.NotifySent == 0 {
 				if err := s.notifyRepairOrder(ctx, o); err != nil {
 					notification.SendErrorLog(ctx, "order_fill_sync-repair-notify", zap.String("arb_opp_no", no), zap.Error(err))
 					continue
@@ -267,6 +263,12 @@ func SendRepairResultAlert(ctx context.Context, in RepairNotify) error {
 		{Key: "成交份额", Value: formatNum(in.Fill)},
 		{Key: "order_id", Value: in.OrderID},
 	}
+	if in.Source != "" {
+		fields = append(fields, notification.FieldPair{Key: "source_arb_opp_no", Value: in.Source})
+		if in.Success {
+			title = "strategy_entry 本笔补腿挂单已成交，组合结果见持仓"
+		}
+	}
 	if in.Reason != "" {
 		fields = append(fields, notification.FieldPair{Key: "原因", Value: in.Reason})
 	}
@@ -290,6 +292,7 @@ func SendRepairResultAlert(ctx context.Context, in RepairNotify) error {
 
 // RepairNotify 补腿结果通知。
 type RepairNotify struct {
+	Source    string
 	MapKey    string
 	ArbOppNo  string
 	Action    string
@@ -324,7 +327,16 @@ func (s *Sync) notifyRepairOrder(ctx context.Context, repair *persistententity.A
 		Reason: repair.ErrMsg, OrderID: repair.PlatformOrderID, Qty: qty, Fill: fill,
 		Success: status == "FILLED" && fill > 0 && (qty <= 0 || fill+1e-6 >= qty),
 	}
-	if fill > 0 && s != nil && s.orderRepo != nil {
+	if repair.StrategyType == persistententity.StrategyTypeLegRepair {
+		if source := repairSourceArbOppNo(repair.TimeList); source != "" {
+			fields, err := s.repairedPosition(ctx, source)
+			if err != nil {
+				return err
+			}
+			in.PnLFields = fields
+			in.Source = source
+		}
+	} else if fill > 0 && s != nil && s.orderRepo != nil {
 		if source := repairSourceArbOppNo(repair.TimeList); source != "" {
 			pair, err := s.orderRepo.ListByArbOppNo(ctx, source)
 			if err != nil {
@@ -520,14 +532,14 @@ func legCostSum(fills, limits []float64) float64 {
 }
 
 func successTitle(strat string) string {
-	if strat == strategyTypeYesTriple || strat == strategyTypeNoTriple {
+	if persistententity.StrategyLegCount(strat) == 3 {
 		return "strategy_entry 1X2 下单结果：套利成功"
 	}
 	return "strategy_entry 下单结果：套利成功"
 }
 
 func failNote(strat string) string {
-	if strat == strategyTypeYesTriple || strat == strategyTypeNoTriple {
+	if persistententity.StrategyLegCount(strat) == 3 {
 		return "三腿成交份额差异超出容忍或未成交，未形成完整套利"
 	}
 	return "各平台成交份额差异超出容忍或未成交，未形成完整套利"

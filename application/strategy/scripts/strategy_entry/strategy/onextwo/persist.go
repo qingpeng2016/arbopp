@@ -92,9 +92,13 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		if i >= pick.count() {
 			break
 		}
+		dir := "NO"
+		if pick.buyYesAt(i) {
+			dir = "YES"
+		}
 		px := pick.Prices[i]
 		fields = append(fields,
-			notification.FieldPair{Key: "leg" + strconv.Itoa(i+1), Value: leg.Platform + " " + tripleSide},
+			notification.FieldPair{Key: "leg" + strconv.Itoa(i+1), Value: leg.Platform + " " + dir},
 			notification.FieldPair{Key: "leg" + strconv.Itoa(i+1) + "_ask", Value: strconv.FormatFloat(px, 'f', -1, 64)},
 		)
 	}
@@ -120,7 +124,11 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 			}
 		}
 		if incomplete {
-			_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, "strategy_entry 三腿下单未全部成交，请核对持仓", fields)
+			title := "strategy_entry 三腿下单未全部成交，请核对持仓"
+			if pick.count() == 2 {
+				title = "strategy_entry 两腿下单未全部成交，请核对持仓"
+			}
+			_ = notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
 			return
 		}
 	}
@@ -330,6 +338,9 @@ func ordersForHit(taskID uint, strategyType, mapKey string, oppID uint, hit Grab
 }
 
 func tripleArbQtyProfit(profitSpace float64, pick TriplePick) (decimal.Decimal, decimal.Decimal) {
+	if pick.SizeCheckOK && pick.Qty > 0 {
+		return decimal.NewFromFloat(pick.Qty).Round(8), decimal.NewFromFloat(pick.Qty * profitSpace).Round(8)
+	}
 	for i, leg := range pick.Legs {
 		if i >= pick.count() {
 			break

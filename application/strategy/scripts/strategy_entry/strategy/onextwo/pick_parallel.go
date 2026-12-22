@@ -92,6 +92,13 @@ func (r *Runner) allTriplePicks(lim Limits) []TriplePick {
 	view, at := r.w.StrategySnapshot()
 	var out []TriplePick
 	for _, buyYes := range []bool{true, false} {
+		kind := StrategyTypeYesTriple
+		if !buyYes {
+			kind = StrategyTypeNoTriple
+		}
+		if !crossEnabled(r.w, kind) {
+			continue
+		}
 		draws := r.priceGroup(view, at, draw, buyYes)
 		firstTeams := r.priceGroup(view, at, teamA, buyYes)
 		secondTeams := r.priceGroup(view, at, teamB, buyYes)

@@ -2,6 +2,7 @@ package onextwo
 
 import (
 	"encoding/json"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/strategy/yesno"
 	"testing"
 	"time"
 
@@ -159,4 +160,48 @@ func sameBools(a, b []bool) bool {
 		}
 	}
 	return true
+}
+
+func TestCrossDirectionsSurviveSourcePersistence(t *testing.T) {
+	for _, sides := range [][2]string{{"Home -0.5", "Away +0.5"}, {"Home +0.5", "Away -0.5"}} {
+		r := crossTestRunner(t, sides[0], sides[1])
+		picks := r.crossPicks()
+		if len(picks) != 4 {
+			t.Fatalf("directions=%d", len(picks))
+		}
+		for _, p := range picks {
+			h := GrabHit{Pick: p, Legs: r.snapTripleLegs(p), Limits: r.limits()}
+			if buildOppBacktest(persistDeps{}, r.w.MapKey, h) == nil {
+				t.Fatalf("%s rejected on save", p.Kind)
+			}
+			rows := liveOrdersForHit(yesno.PersistGrab{}, p.Kind, r.w.MapKey, "offline", "{}", h, time.Now())
+			if len(rows) != p.count() {
+				t.Fatalf("%s lost leg", p.Kind)
+			}
+			for i, o := range rows {
+				o.ID = uint(i + 1)
+				if !o.RepairSource() || o.SideNo != uint8(i+1) || (o.Side == "YES") != p.buyYesAt(i) {
+					t.Fatalf("bad source %s leg %d", p.Kind, i)
+				}
+				if o.Platform == "POLYMARKET" {
+					token := p.Legs[i].YesToken
+					if !p.buyYesAt(i) {
+						token = p.Legs[i].NoToken
+					}
+					if o.TokenID != token || token == "" {
+						t.Fatalf("wrong token for %s leg %d", p.Kind, i)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCrossHandicapConfigWithoutDisplayName(t *testing.T) {
+	oc := crossHandicapOutcome(12, "Home -0.5", "Away +0.5")
+	oc.OutcomeName = nil
+	h, ok := parseCrossHandicap(&oc)
+	if !ok || h.yesTeam != "Home" || h.yesLine != -.5 || h.noTeam != "Away" || h.noLine != .5 {
+		t.Fatalf("wrong config labels %+v", h)
+	}
 }

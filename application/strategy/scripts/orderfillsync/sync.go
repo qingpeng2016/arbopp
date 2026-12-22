@@ -211,6 +211,16 @@ func (s *Sync) maybeWriteOppProfitByNo(ctx context.Context, arbOppNo string) boo
 		return false
 	}
 	profit, ok := calcArbProfitAmount(orders)
+	if orders[0].RepairSource() {
+		repairs, err := s.orderRepo.ListRepairs(ctx, arbOppNo)
+		if err != nil {
+			return false
+		}
+		if len(repairs) > 0 {
+			_, cost, floor, valid := positions(orders, repairs)
+			profit, ok = floor-cost, valid
+		}
+	}
 	if !ok {
 		return false
 	}
@@ -244,6 +254,11 @@ func calcArbProfitAmount(orders []*persistententity.ArbBinaryOrder) (float64, bo
 	if len(orders) == 0 {
 		return 0, false
 	}
+	if orders[0] != nil && persistententity.StrategyLegCount(orders[0].StrategyType) > 0 {
+		_, cost, floor, valid := positions(orders, nil)
+		return floor - cost, valid
+	}
+	// Compatibility for old rows without strategy and side numbers.
 	var totalSumAmount float64
 	byPlatform := make(map[string]float64)
 	for _, o := range orders {
@@ -400,6 +415,19 @@ func (s *Sync) queryFill(ctx context.Context, row *persistententity.ArbBinaryOrd
 		if s.sxbet == nil || !creds.sxOK {
 			return 0, 0, 0, "", errUnavailable("sxbet")
 		}
+		if row.RepairSource() {
+			o, err := s.sxbet.GetOrderByID(ctx, creds.sxbet, oid)
+			if err != nil || o == nil {
+				return 0, 0, 0, "PENDING", err
+			}
+			f, err := s.sxbet.GetFillsByOrderID(ctx, creds.sxbet, oid)
+			if err != nil || !broker.SXOrderTerminal(o, f) || (row.TradeQty.IsPositive() && f.NetPayoutQty <= 0) {
+				return 0, 0, 0, "PENDING", err
+			}
+			// IOC has no remaining quantity. Preserve the exact net payout even
+			// when execution price differs from the top of book.
+			return f.NetPayoutQty, f.FeeUSDT, f.AvgPrice, "INACTIVE", nil
+		}
 		rowPx := row.Price.InexactFloat64()
 		if f, err := s.sxbet.GetFillsByOrderID(ctx, creds.sxbet, oid); err == nil && f != nil {
 			if f.NetPayoutQty > 0 {
@@ -523,7 +551,7 @@ func resolveFillUpdate(prevFill, fill, qty float64, exchangeStatus string) (outF
 			return 0, "PENDING", false
 		}
 		return fill, statusFromFill(fill, qty), true
-	case "CANCELLED", "CANCELED", "CANCELED_MARKET_RESOLVED", "EXPIRED", "INVALIDATED":
+	case "CANCELLED", "CANCELED", "CANCELED_MARKET_RESOLVED", "EXPIRED", "INVALIDATED", "INACTIVE":
 		// 市价单未成交取消 → NO_FILL；有成交再取消剩余 → PARTIAL/FILLED。
 		return fill, statusFromFill(fill, qty), true
 	case "FAILED", "CREATE_FAILED", "REJECTED", "INVALID":

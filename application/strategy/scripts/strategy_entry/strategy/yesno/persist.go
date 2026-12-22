@@ -596,8 +596,23 @@ func orderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 		qty = send.OrderedQty
 	}
 	status, errMsg := orderStatus(fill, qty, sendErr, send)
-	tp, ta, tq := OrderTradeFill(px, fill)
+	executionPrice := px
+	if send.TradePrice > 0 {
+		executionPrice = send.TradePrice
+	} else if send.PolyBuy != nil {
+		// Before trade sync, reserve the actual FAK ceiling, not a stale ask.
+		executionPrice = send.PolyBuy.Limit
+	}
+	tp, ta, tq := OrderTradeFill(executionPrice, fill)
 	isSim := OrderSimFlag(d.SimOrders, send)
+	if isSim == 0 && backtestTaskID == 0 {
+		timeListJSON = persistententity.WithRepairVersion(timeListJSON)
+		// SX IOC acknowledges stake. The fill worker reconciles net shares and
+		// terminal order state before a partial can trigger a second order.
+		if s.Platform == appcommon.PlatformSxbet && send.PlatformOrderID != "" {
+			status = "PENDING"
+		}
+	}
 	return &persistententity.ArbBinaryOrder{
 		BacktestTaskID: backtestTaskID, StrategyType: strategyType, StrategyMode: persistententity.StrategyModeWSTaker,
 		ArbOppNo: strings.TrimSpace(arbOppNo), TimeList: strings.TrimSpace(timeListJSON), MapKey: mapKey, SideNo: sideNo,

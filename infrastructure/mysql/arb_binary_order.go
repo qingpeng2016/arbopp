@@ -2,9 +2,8 @@ package mysql
 
 import (
 	"context"
-	"fmt"
+	"database/sql"
 	"strings"
-	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/repository"
@@ -21,73 +20,118 @@ func NewArbBinaryOrderImpl(db *gorm.DB) repository.ArbBinaryOrderRepo {
 	return &ArbBinaryOrderImpl{db: db}
 }
 
-func (r *ArbBinaryOrderImpl) ClaimRepair(ctx context.Context, source string, filledID, emptyID uint, repair *entity.ArbBinaryOrder) (bool, error) {
+func (r *ArbBinaryOrderImpl) ListRepairSources(ctx context.Context) ([]*entity.ArbBinaryOrder, error) {
+	var rows []*entity.ArbBinaryOrder
+	// Read complete groups only. A previous reservation, including a pending
+	// ack, owns the entire group. A definitive tick rejection gets one retry.
+	groups := r.db.WithContext(ctx).Table("orders o").Select("o.arb_opp_no").
+		Where("o.strategy_mode=? AND o.is_sim=0 AND o.order_trigger=? AND o.time_list LIKE ?", entity.StrategyModeWSTaker, entity.OrderTriggerLocal, `%"repair_version":2%`).
+		Where("o.arb_opp_no <> ''").
+		Group("o.arb_opp_no").Having("MAX(o.trade_qty) > MIN(o.trade_qty) AND COUNT(*) IN (2,3) AND SUM(o.status NOT IN ?) = 0", orderTerminalStatuses)
+	err := r.db.WithContext(ctx).Where("arb_opp_no IN (?)", groups).Order("id ASC").Find(&rows).Error
+	return rows, err
+}
+
+func (r *ArbBinaryOrderImpl) ListRepairs(ctx context.Context, source string) ([]*entity.ArbBinaryOrder, error) {
+	var rows []*entity.ArbBinaryOrder
+	err := r.db.WithContext(ctx).Where("strategy_type=? AND is_sim=0 AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(time_list),time_list,'{}'),'$.source_arb_opp_no')) = ?", entity.StrategyTypeLegRepair, source).Find(&rows).Error
+	return rows, err
+}
+
+func sameRepairSource(legs []*entity.ArbBinaryOrder, locked []entity.ArbBinaryOrder, repairs []*entity.ArbBinaryOrder) bool {
+	if len(legs) < 2 || len(locked) != len(legs) || len(repairs) == 0 || len(repairs) >= len(legs) || legs[0] == nil || entity.StrategyLegCount(legs[0].StrategyType) != len(legs) {
+		return false
+	}
+	bySide := map[uint8]*entity.ArbBinaryOrder{}
+	for _, o := range legs {
+		if !o.RepairSource() || o.ArbOppNo != legs[0].ArbOppNo || o.MapKey != legs[0].MapKey || o.StrategyType != legs[0].StrategyType || bySide[o.SideNo] != nil || o.SideNo == 0 || int(o.SideNo) > len(legs) {
+			return false
+		}
+		bySide[o.SideNo] = o
+	}
+	for i := range locked {
+		now := &locked[i]
+		prev := bySide[now.SideNo]
+		if prev == nil || !now.RepairSource() || now.ID != prev.ID || now.ArbOppNo != prev.ArbOppNo || now.MapKey != prev.MapKey || now.StrategyType != prev.StrategyType || now.Status != prev.Status ||
+			now.Platform != prev.Platform || now.PlatformOrderID != prev.PlatformOrderID || now.TokenID != prev.TokenID || now.PlatformMarketOutcomeID != prev.PlatformMarketOutcomeID || now.Side != prev.Side ||
+			!now.Qty.Equal(prev.Qty) || !now.Price.Equal(prev.Price) || !now.TradePrice.Equal(prev.TradePrice) || !now.TradeQty.Equal(prev.TradeQty) || !now.TradeAmount.Equal(prev.TradeAmount) || !now.Fee.Equal(prev.Fee) {
+			return false
+		}
+		switch now.Status {
+		case "NO_FILL", "FILLED", "PARTIAL", "ERROR":
+		default:
+			return false
+		}
+		if now.Platform == "FB" && (now.Status != "FILLED" || !now.TradeQty.IsPositive()) {
+			return false
+		}
+	}
+	for _, rep := range repairs {
+		if rep == nil {
+			return false
+		}
+		o := bySide[rep.SideNo]
+		if o == nil || rep.IsSim != 0 || rep.StrategyType != entity.StrategyTypeLegRepair || rep.Status != "PENDING" || rep.Action != "BUY" ||
+			rep.ArbOppNo != entity.RepairOrderNo(o.ID) || rep.MapKey != o.MapKey || rep.Platform != o.Platform || rep.Platform == "FB" || rep.Side != o.Side || rep.TokenID != o.TokenID || rep.PlatformMarketOutcomeID != o.PlatformMarketOutcomeID ||
+			!rep.Price.IsPositive() || rep.Price.GreaterThanOrEqual(decimal.NewFromInt(1)) || !rep.Qty.IsPositive() {
+			return false
+		}
+		delete(bySide, rep.SideNo)
+	}
+	return true
+}
+
+func (r *ArbBinaryOrderImpl) ClaimRepairs(ctx context.Context, legs, repairs []*entity.ArbBinaryOrder) (bool, error) {
+	if len(legs) == 0 || legs[0] == nil {
+		return false, nil
+	}
+	ids := make([]uint, len(legs))
+	for i, o := range legs {
+		if o == nil || o.ID == 0 {
+			return false, nil
+		}
+		ids[i] = o.ID
+	}
 	claimed := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var legs []entity.ArbBinaryOrder
 		lock := clause.Locking{Strength: "UPDATE"}
-		if err := tx.Clauses(lock).Where("arb_opp_no = ?", source).Order("id").Find(&legs).Error; err != nil {
+		var snapshot []entity.ArbBinaryOrder
+		// Lock in primary-key order. Secondary-index range locks here can
+		// deadlock with the insertion of a concurrent repair reservation.
+		if err := tx.Clauses(lock).Where("id IN ?", ids).Order("id").Find(&snapshot).Error; err != nil {
 			return err
 		}
-		if len(legs) != 2 {
+		if !sameRepairSource(legs, snapshot, repairs) {
+			return nil
+		}
+		var count int64
+		if err := tx.Model(&entity.ArbBinaryOrder{}).Where("arb_opp_no=?", legs[0].ArbOppNo).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != int64(len(legs)) {
 			return nil
 		}
 		for _, leg := range legs {
-			if leg.IsSim != 0 || leg.MapKey != repair.MapKey || leg.OrderTrigger != entity.OrderTriggerLocal ||
-				leg.StrategyMode != entity.StrategyModeWSTaker || leg.StrategyType != "BINARY_YES_NO" {
+			id := entity.RepairOrderNo(leg.ID)
+			var prior []entity.ArbBinaryOrder
+			if err := tx.Where("arb_opp_no=? OR arb_opp_no LIKE ?", id, id+"-retry-%").Find(&prior).Error; err != nil {
+				return err
+			}
+			if len(prior) == 0 {
+				continue
+			}
+			if len(repairs) != 1 || len(prior) != 1 || repairs[0].ArbOppNo != id || !prior[0].RetryableTickRejection(id) {
 				return nil
 			}
-			// 交易所可先于定时同步给出终态，但不能与已写回的结果冲突。
-			switch leg.ID {
-			case filledID:
-				if leg.Status != "PENDING" && !leg.TradeQty.IsPositive() {
-					return nil
-				}
-			case emptyID:
-				if !leg.TradeQty.IsZero() || (leg.Status != "PENDING" && leg.Status != "ERROR" && leg.Status != "NO_FILL") {
-					return nil
-				}
-				if leg.Status == "PENDING" && strings.TrimSpace(leg.PlatformOrderID) != "" {
-					return nil
-				}
-			default:
-				return nil
-			}
+			retry := id + "-retry-1"
+			repairs[0].ArbOppNo, repairs[0].ClientOrderID = retry, retry
 		}
-		// 按原始订单串行化。当前读可见上一个事务的占位，即使它尚未收到平台单号。
-		var existing []entity.ArbBinaryOrder
-		if err := tx.Clauses(lock).Where("arb_opp_no = ?", repair.ArbOppNo).Limit(1).Find(&existing).Error; err != nil {
-			return err
-		}
-		var retries []entity.ArbBinaryOrder
-		if err := tx.Clauses(lock).Where("arb_opp_no LIKE ?", repair.ArbOppNo+"-retry-%").Limit(1).Find(&retries).Error; err != nil {
-			return err
-		}
-		// A source may have at most one retry. This keeps a persistent exchange
-		// rejection from becoming a one-second database/order spam loop.
-		if len(retries) != 0 {
-			return nil
-		}
-		if len(existing) != 0 {
-			previous := existing[0]
-			// A repair rejected solely because its price was not aligned to the
-			// market tick can be retried after the caller recalculates the price.
-			// Keep the failed row for audit and give the retry a distinct id.
-			if strings.EqualFold(strings.TrimSpace(previous.Status), "ERROR") && previous.TradeQty.IsZero() &&
-				strings.TrimSpace(previous.PlatformOrderID) == "" && strings.Contains(strings.ToLower(previous.ErrMsg), "minimum tick size rule") {
-				retryID := time.Now().UnixNano()
-				repair.ArbOppNo = fmt.Sprintf("%s-retry-%d", repair.ArbOppNo, retryID)
-				repair.ClientOrderID = fmt.Sprintf("%s-retry-%d", repair.ClientOrderID, retryID)
-			} else {
-				return nil
-			}
-		}
-		if err := tx.Create(repair).Error; err != nil {
+		if err := tx.Create(&repairs).Error; err != nil {
 			return err
 		}
 		claimed = true
 		return nil
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	return claimed && err == nil, err
 }
 
@@ -117,10 +161,10 @@ func (r *ArbBinaryOrderImpl) DeleteWhere(ctx context.Context, tx *gorm.DB, where
 
 func (r *ArbBinaryOrderImpl) ListForFillSync(ctx context.Context, limit int, onlyMissing bool) ([]*entity.ArbBinaryOrder, error) {
 	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("is_sim = 0").
+		Where("is_sim = 0 AND strategy_type <> ?", entity.StrategyTypeLegRepair).
 		// 有平台单号，或 ERROR 的 err_msg 里藏了 orderID（Poly FAK 400）
 		Where("(platform_order_id <> '' OR (platform_order_id = '' AND err_msg LIKE ?))", "%orderID%").
-		Order("CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, id asc")
+		Order("CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, id desc")
 	if onlyMissing {
 		// FB 无手续费，不因 fee=0 反复查询已确认/已拒绝的注单。
 		q = q.Where("(platform <> 'FB' OR status = 'PENDING' OR (status = 'ERROR' AND err_msg LIKE ?))", "fb order pending confirm:%")
@@ -233,47 +277,50 @@ func (r *ArbBinaryOrderImpl) ListByArbOppNo(ctx context.Context, arbOppNo string
 // 终态：FAK/IOC 路径下成交完成或明确失败；其余（含空串）视为未终态。
 var orderTerminalStatuses = []string{"FILLED", "PARTIAL", "NO_FILL", "ERROR"}
 
-// 暂停范围为该场 map_key，重启后仍生效。按同一轮的两条实盘腿判定，
-// 待确认先由非终态条件拦截；补齐成交后自动解除，不按时间猜测风险消失。
-func (r *ArbBinaryOrderImpl) blockedOrders(ctx context.Context) *gorm.DB {
-	oneSided := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Select("map_key").
-		Where("is_sim = 0 AND strategy_type = 'BINARY_YES_NO' AND strategy_mode = ? AND arb_opp_no <> ''", entity.StrategyModeWSTaker).
-		Group("map_key, arb_opp_no").
-		Having("COUNT(*) = 2 AND COUNT(DISTINCT side_no) = 2 AND MIN(trade_qty) = 0 AND MAX(trade_qty) > 0 AND SUM(CASE WHEN status IN ? THEN 1 ELSE 0 END) = 2", orderTerminalStatuses)
-	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("(UPPER(TRIM(status)) NOT IN ? OR map_key IN (?))", orderTerminalStatuses, oneSided)
+// riskKeys includes open maker orders in the original strategy's lock and
+// credits only the matching source leg. A completed repair must not leave a
+// permanent lock on the original NO_FILL row.
+const riskSQL = `
+SELECT DISTINCT map_key, strategy_type FROM (
+ SELECT o.map_key, o.strategy_type, o.arb_opp_no,
+   MAX(IF(o.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR')
+       OR (r.id IS NOT NULL AND r.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR'))
+       OR (t.id IS NOT NULL AND t.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR')),1,0)) AS pending,
+   MIN(o.trade_qty + COALESCE(r.trade_qty,0) + COALESCE(t.trade_qty,0)) AS low_qty,
+   LEAST(MAX(o.trade_qty),MAX(o.qty)) AS target,
+   MAX(o.trade_qty) AS high_qty
+ FROM orders o
+ LEFT JOIN orders r ON r.arb_opp_no=CONCAT('leg-repair-',o.id) AND r.strategy_type='LEG_REPAIR' AND r.is_sim=0
+ LEFT JOIN orders t ON t.arb_opp_no=CONCAT('leg-repair-',o.id,'-retry-1') AND t.strategy_type='LEG_REPAIR' AND t.is_sim=0
+ WHERE o.is_sim=0 AND o.strategy_mode='WS_TAKER' AND o.strategy_type <> 'LEG_REPAIR' AND o.map_key <> ''
+   AND (?='' OR o.map_key=?) AND (?='' OR o.strategy_type=?)
+ GROUP BY o.map_key,o.strategy_type,o.arb_opp_no
+) grouped
+WHERE pending=1 OR (arb_opp_no<>'' AND high_qty>0 AND (low_qty=0 OR
+ low_qty+0.000001 < target*(1-COALESCE((SELECT config_value FROM config_strategy_threshold
+ WHERE config_key='fill_share_mismatch_pct' AND status=1 LIMIT 1),0.01))))`
+
+type riskKey struct{ MapKey, StrategyType string }
+
+func (r *ArbBinaryOrderImpl) riskKeys(ctx context.Context, m, k string) ([]riskKey, error) {
+	var keys []riskKey
+	err := r.db.WithContext(ctx).Raw(riskSQL, m, m, k, k).Scan(&keys).Error
+	return keys, err
 }
 
-func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, mapKey string) (bool, error) {
-	mapKey = strings.TrimSpace(mapKey)
-	if mapKey == "" {
+func (r *ArbBinaryOrderImpl) HasNonTerminalByMapKey(ctx context.Context, m string) (bool, error) {
+	if strings.TrimSpace(m) == "" {
 		return false, nil
 	}
-	var n int64
-	err := r.blockedOrders(ctx).
-		Where("map_key = ?", mapKey).
-		Limit(1).
-		Count(&n).Error
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	keys, err := r.riskKeys(ctx, strings.TrimSpace(m), "")
+	return len(keys) > 0, err
 }
-
-// HasNonTerminalByStrategyKey applies the risk lock to one strategy within a
-// match. A one-sided terminal result remains protected for that same strategy.
-func (r *ArbBinaryOrderImpl) HasNonTerminalByStrategyKey(ctx context.Context, mapKey, strategyType string) (bool, error) {
-	mapKey = strings.TrimSpace(mapKey)
-	strategyType = entity.NormalizeMakerArbStrategyType(strategyType)
-	if mapKey == "" || strategyType == "" {
+func (r *ArbBinaryOrderImpl) HasNonTerminalByStrategyKey(ctx context.Context, m, k string) (bool, error) {
+	if strings.TrimSpace(m) == "" || strings.TrimSpace(k) == "" {
 		return false, nil
 	}
-	var n int64
-	err := r.blockedOrdersForStrategy(ctx, strategyType).
-		Where("map_key = ?", mapKey).
-		Limit(1).Count(&n).Error
-	return n > 0, err
+	keys, err := r.riskKeys(ctx, strings.TrimSpace(m), entity.NormalizeMakerArbStrategyType(k))
+	return len(keys) > 0, err
 }
 
 func (r *ArbBinaryOrderImpl) BackfillTradeAmount(ctx context.Context, limit int) (int64, error) {
@@ -372,64 +419,23 @@ func (r *ArbBinaryOrderImpl) ListByStrategyMode(ctx context.Context, strategyMod
 }
 
 func (r *ArbBinaryOrderImpl) ListNonTerminalMapKeys(ctx context.Context) ([]string, error) {
+	rows, err := r.riskKeys(ctx, "", "")
+	seen := map[string]bool{}
 	var keys []string
-	err := r.blockedOrders(ctx).
-		Select("DISTINCT map_key").
-		Where("map_key <> ''").
-		Pluck("map_key", &keys).Error
-	if err != nil {
-		return nil, err
+	for _, row := range rows {
+		if !seen[row.MapKey] {
+			keys = append(keys, row.MapKey)
+			seen[row.MapKey] = true
+		}
 	}
-	return keys, nil
+	return keys, err
 }
 
-// ListNonTerminalStrategyKeys returns match-plus-strategy keys for the
-// in-memory risk reconciliation. The legacy ListNonTerminalMapKeys method is
-// retained for callers that still need match-wide protection.
 func (r *ArbBinaryOrderImpl) ListNonTerminalStrategyKeys(ctx context.Context) ([]string, error) {
-	strategyTypes := []string{
-		entity.StrategyTypeBinaryYesNo,
-		entity.StrategyTypeOneX2YesTriple,
-		entity.StrategyTypeOneX2NoTriple,
-		entity.StrategyTypeOneX2VsHalfSpread2Leg,
-		entity.StrategyTypeOneX2VsHalfSpread3Leg,
-		entity.StrategyTypeOneX2NoVsHalfSpread3Leg,
-		entity.StrategyTypeHandicapHalfYesNo,
-		entity.StrategyTypeTotalHalfYesNo,
+	rows, err := r.riskKeys(ctx, "", "")
+	var keys []string
+	for _, row := range rows {
+		keys = append(keys, row.MapKey+"\x1f"+entity.NormalizeMakerArbStrategyType(row.StrategyType))
 	}
-	keys := make([]string, 0)
-	seen := make(map[string]struct{})
-	for _, strategyType := range strategyTypes {
-		var maps []string
-		if err := r.blockedOrdersForStrategy(ctx, strategyType).
-			Select("DISTINCT map_key").Where("map_key <> ''").Pluck("map_key", &maps).Error; err != nil {
-			return nil, err
-		}
-		for _, mapKey := range maps {
-			mapKey = strings.TrimSpace(mapKey)
-			if mapKey == "" {
-				continue
-			}
-			key := mapKey + "\x1f" + strategyType
-			if _, ok := seen[key]; !ok {
-				seen[key] = struct{}{}
-				keys = append(keys, key)
-			}
-		}
-	}
-	return keys, nil
-}
-
-func (r *ArbBinaryOrderImpl) blockedOrdersForStrategy(ctx context.Context, strategyType string) *gorm.DB {
-	strategyType = entity.NormalizeMakerArbStrategyType(strategyType)
-	oneSided := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Select("map_key").
-		Where("is_sim = 0 AND strategy_mode = ? AND arb_opp_no <> ''", entity.StrategyModeWSTaker).
-		Where("(strategy_type = ? OR (? = ? AND strategy_type = ?))", strategyType, strategyType, entity.StrategyTypeBinaryYesNo, entity.LegacyStrategyTypeMakerArb).
-		Group("map_key, arb_opp_no").
-		Having("COUNT(*) >= 2 AND MIN(trade_qty) = 0 AND MAX(trade_qty) > 0 AND SUM(CASE WHEN status IN ? THEN 1 ELSE 0 END) = COUNT(*)", orderTerminalStatuses)
-	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("is_sim = 0 AND strategy_mode = ?", entity.StrategyModeWSTaker).
-		Where("(strategy_type = ? OR (? = ? AND strategy_type = ?))", strategyType, strategyType, entity.StrategyTypeBinaryYesNo, entity.LegacyStrategyTypeMakerArb).
-		Where("(UPPER(TRIM(status)) NOT IN ? OR map_key IN (?))", orderTerminalStatuses, oneSided)
+	return keys, err
 }

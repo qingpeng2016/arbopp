@@ -71,3 +71,36 @@ func TestPendingPolyUntilTerminal(t *testing.T) {
 		}
 	}
 }
+
+type pendingSX struct {
+	httprepo.SxbetRepo
+	order, fills httprepo.SxbetOrderFill
+}
+
+func (p *pendingSX) GetOrderByID(context.Context, httpentity.SxbetAccount, string) (*httprepo.SxbetOrderFill, error) {
+	return &p.order, nil
+}
+func (p *pendingSX) GetFillsByOrderID(context.Context, httpentity.SxbetAccount, string) (*httprepo.SxbetOrderFill, error) {
+	return &p.fills, nil
+}
+func TestCrossSXRequiresTerminalNetFill(t *testing.T) {
+	sx := &pendingSX{}
+	s := &Sync{sxbet: sx}
+	row := &entity.ArbBinaryOrder{ID: 11, MapKey: "m", ArbOppNo: "test", StrategyType: entity.StrategyTypeOneX2VsHalfSpread2Leg, StrategyMode: entity.StrategyModeWSTaker, Action: "BUY", OrderTrigger: entity.OrderTriggerLocal, TimeList: entity.WithRepairVersion("{}"), Platform: "SXBET", PlatformOrderID: "ioc"}
+	sx.order.Status = "ACTIVE"
+	sx.order.FillQty = 5
+	sx.fills = httprepo.SxbetOrderFill{FillQty: 3, NetPayoutQty: 10, AvgPrice: .3}
+	check := func(want string, expected float64) {
+		t.Helper()
+		q, _, _, st, err := s.queryFill(t.Context(), row, activeCreds{sxOK: true})
+		got, status, apply := resolveFillUpdate(0, q, 20, st)
+		if err != nil || got != expected || status != want || apply != (want != "PENDING") {
+			t.Fatalf("got %g %s apply=%v %v", got, status, apply, err)
+		}
+	}
+	check("PENDING", 0)
+	sx.order.Status = "INACTIVE"
+	check("PENDING", 0)
+	sx.fills = httprepo.SxbetOrderFill{FillQty: 5, NetPayoutQty: 16, AvgPrice: .3125}
+	check("PARTIAL", 16)
+}

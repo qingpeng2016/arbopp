@@ -97,24 +97,17 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 			ordered = true
 		}
 	}
-	if best == nil {
+	// Deduplication must never discard a fire after orders have been sent.
+	if !ordered {
 		return
 	}
-	key := watchgroup.HitKey{Kind: best.Kind, Indices: [3]int{best.Legs[0].Index, best.Legs[1].Index, -1}, Prices: best.Prices, Cost: best.Per, Quantity: best.Qty}
-	if best.count() > 2 {
-		key.Indices[2] = best.Legs[2].Index
-	}
-	if r.recentSeen(key) {
-		return
-	}
-	r.recentMark(key, best.At)
-	hit := GrabHit{Pick: *best, Limits: lim, ArbOppNo: arbID, TimeListJSON: fireJSON, Fills: fills, FillErrs: errs, Sends: sends}
+	hit := GrabHit{Simulated: deps.simOrders, Pick: *best, Limits: lim, ArbOppNo: arbID, TimeListJSON: fireJSON, Fills: fills, FillErrs: errs, Sends: sends}
 	hit.Legs = r.snapTripleLegs(*best)
 	detail := map[string]any{"ordered": ordered, "trigger_platform": platform, "trigger_at_ms": start.UnixMilli(), "strategy_53": true, "route_strategy": best.Kind}
+	detail["poly_buy_plans"] = [3]*watchgroup.PolyBuyPlan{sends[0].PolyBuy, sends[1].PolyBuy, sends[2].PolyBuy}
 	hit.ExtData = yesno.ExtDataJSON(best.SizeCheck.Snapshot, detail)
-	if ordered {
-		SaveGrabHitAsync(deps, mapKey, hit)
-	}
+	SaveGrabHitAsync(deps, mapKey, hit)
+	go NotifyGrab(r.w.Context(), mapKey, hit)
 }
 
 func crossEnabled(w *watchgroup.Watch, kind string) bool {
@@ -296,7 +289,8 @@ func crossTeamName(oc *persistententity.MarketOutcome) (string, bool) {
 }
 func parseCrossHandicap(oc *persistententity.MarketOutcome) (crossHandicap, bool) {
 	var b struct {
-		YesLabel, NoLabel string `json:"yes_label"`
+		YesLabel string `json:"yes_label"`
+		NoLabel  string `json:"no_label"`
 	}
 	yes, no := "", ""
 	if oc.Config != nil {

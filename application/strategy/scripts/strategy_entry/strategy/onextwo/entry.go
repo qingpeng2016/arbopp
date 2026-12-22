@@ -118,7 +118,10 @@ func (r *Runner) limits() Limits {
 func (r *Runner) snapTripleLegs(pick TriplePick) [3]watchgroup.LegPersistSnap {
 	var snaps [3]watchgroup.LegPersistSnap
 	for i, leg := range pick.Legs {
-		snaps[i] = leg.PersistQuote(pick.BuyYes, pick.Costs[i], pick.LegSizes[i])
+		if i >= pick.count() {
+			break
+		}
+		snaps[i] = leg.PersistQuote(pick.buyYesAt(i), pick.Costs[i], pick.LegSizes[i])
 	}
 	return snaps
 }
