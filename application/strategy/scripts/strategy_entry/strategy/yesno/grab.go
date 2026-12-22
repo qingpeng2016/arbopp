@@ -338,10 +338,13 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !tradeMock {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !tradeMock && !simOn {
 		hasFB := strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) || strings.EqualFold(tradePick.No.Platform, appcommon.PlatformFB)
 		if hasFB {
 			prefireBlockReason = FBSaleCheck(&r.w.Ops, prefireBlockDetail, tradePick.Yes, tradePick.No)
+			if prefireBlockReason == "" {
+				prefireBlockReason = PolyMarketCheck(&r.w.Ops, prefireBlockDetail, tradePick.Yes, tradePick.No)
+			}
 		}
 	}
 	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
@@ -542,7 +545,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 		}
 		SetOrderBlockAudit(audit, reason, detail)
 		if selected && prefireBlockReason != "" {
-			audit["fb_sale_check"] = prefireBlockDetail
+			audit["prefire_check"] = prefireBlockDetail
 		}
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource

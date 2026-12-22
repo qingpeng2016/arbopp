@@ -63,6 +63,15 @@ func extractPolymarketTimes(m *httpentity.Market) (eventStart, eventEnd, marketS
 			eventEnd = formatStd(parsePolyDT(e.ClosedTime))
 		}
 	}
+	// Flat Gamma market responses carry closedTime on the market itself when
+	// events are not embedded. Preserve it so stale closed markets leave a
+	// usable end time in the local fixture/outcome rows.
+	if marketEnd == "" {
+		marketEnd = formatStd(parsePolyDT(m.ClosedTime))
+	}
+	if eventEnd == "" && marketEnd != "" {
+		eventEnd = marketEnd
+	}
 	// 体育：无 finished/closed 时不拿 market endDate 当赛事结束（常为开赛时刻，会误杀 pre_event）。
 	if eventEnd == "" && !sportsGame {
 		if !m.EndDate.IsZero() {

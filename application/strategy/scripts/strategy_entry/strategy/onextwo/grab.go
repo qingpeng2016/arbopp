@@ -115,10 +115,27 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	ordered := false
 	orderCapHit := false
 	lockBlocked := false
+	prefireBlockReason := ""
+	prefireBlockDetail := map[string]any{}
 	arbID := ""
 	var fireStart, fireEnd time.Time
 	var fireTimeListJSON string
-	if tradeOK && orderBlockSource == "" && ctx.Err() == nil {
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && !simOn {
+		hasFB := false
+		for i := 0; i < tradePick.count(); i++ {
+			if strings.EqualFold(tradePick.Legs[i].Platform, appcommon.PlatformFB) {
+				hasFB = true
+				break
+			}
+		}
+		if hasFB {
+			prefireBlockReason = yesno.FBSaleCheck(&r.w.Ops, prefireBlockDetail, tradePick.Legs[:]...)
+			if prefireBlockReason == "" {
+				prefireBlockReason = yesno.PolyMarketCheck(&r.w.Ops, prefireBlockDetail, tradePick.Legs[:]...)
+			}
+		}
+	}
+	if tradeOK && orderBlockSource == "" && ctx.Err() == nil && prefireBlockReason == "" {
 		if (tradeMock && r.w.TryAcquireMockFire()) || (!tradeMock && yesno.TryAcquireMapKeyFire(&r.w.Ops, lockKey)) {
 			if !tradeMock && !yesno.TryConsumeOrderSlot(&r.w.Ops) {
 				yesno.ReleaseMapKeyFire(&r.w.Ops, lockKey)
@@ -218,6 +235,8 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			reason = "non_terminal_orders"
 		case lockBlocked:
 			reason = "map_key_lock_unavailable"
+		case selected && prefireBlockReason != "":
+			reason = prefireBlockReason
 		case orderCapHit:
 			reason = "max_order_count_reached"
 		default:
@@ -249,6 +268,9 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 			"trigger_at_ms": start.UnixMilli(),
 		}
 		yesno.SetOrderBlockAudit(audit, reason, detail)
+		if selected && prefireBlockReason != "" {
+			audit["prefire_check"] = prefireBlockDetail
+		}
 		if reason == "non_terminal_orders" {
 			audit["order_block_source"] = orderBlockSource
 		}

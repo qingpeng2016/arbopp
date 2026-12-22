@@ -223,6 +223,8 @@ func blockedReasonDescription(reason, detail string) string {
 		return "FB 下单失败，未继续下 POLY"
 	case "fb_poly_serial_price_limit":
 		return "FB 成交价与 POLY 最新卖一相加达到串行阈值"
+	case "poly_market_unavailable":
+		return "POLY 市场订单簿不可用，未发送 FB，避免形成单腿暴露"
 	case "size_check_failed":
 		return "下单份额、金额或盘口深度检查失败"
 	case "predict_fee_shares_gt_book":
