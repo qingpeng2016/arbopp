@@ -126,7 +126,7 @@ func appendSizeCheckFields(fields []notification.FieldPair, data map[string]any)
 	if len(data) == 0 {
 		return fields
 	}
-	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "platform_min_qty", "qty_rule", "depth_shortfall_qty", "depth_shortfall_pct", "max_share_mismatch_pct"} {
+	for _, key := range []string{"fail_reason", "qty_low", "qty_high", "poly_full_slip_max_qty", "platform_min_qty", "qty_rule", "depth_shortfall_qty", "depth_shortfall_pct", "max_share_mismatch_pct"} {
 		if value, ok := data[key]; ok {
 			fields = append(fields, notification.FieldPair{Key: "size_" + key, Value: formatAlertValue(value)})
 		}
@@ -257,7 +257,7 @@ func blockedReasonDescription(reason, detail string) string {
 
 var blockDetailDescriptions = map[string]string{
 	"database_order_protection":                "本场有数据库订单保护，存在待确认订单、未补齐单腿或尚未终态的补腿单",
-	"in_flight_order":                          "本场已有一次下单在途",
+	"in_flight_order":                          "同一比赛的同一策略已有订单在途，避免重复下单",
 	"fire_cooldown":                            "本场处于下单后的短冷却",
 	"awaiting_order_sync":                      "本场订单正在落库或等待终态同步",
 	"fb_rejected_zero_fill_released":           "FB 明确拒单且零成交，未下 POLY，本次同场下单占位已释放",

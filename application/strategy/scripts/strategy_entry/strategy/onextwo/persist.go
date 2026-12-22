@@ -2,6 +2,7 @@ package onextwo
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +112,9 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 			}
 			prefix := "leg" + strconv.Itoa(i+1)
 			fields = append(fields, notification.FieldPair{Key: prefix + "_status", Value: status}, notification.FieldPair{Key: prefix + "_fill", Value: strconv.FormatFloat(hit.Fills[i], 'f', -1, 64)})
+			if plan := hit.Sends[i].PolyBuy; plan != nil {
+				fields = append(fields, notification.FieldPair{Key: prefix + "_poly_request", Value: fmt.Sprintf("limit=%.4f size=%.2f budget=%.2f USDC", plan.Limit, plan.Size, plan.Budget)})
+			}
 			if msg != "" {
 				fields = append(fields, notification.FieldPair{Key: prefix + "_error", Value: msg})
 			}

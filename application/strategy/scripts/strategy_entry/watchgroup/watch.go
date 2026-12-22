@@ -72,6 +72,7 @@ type Ops struct {
 	LatestPolyAsk                  func(tokenID string) (price, size float64, err error)
 	// MaxOrderAmount config_strategy_threshold.max_order_amount。0=不限制。
 	MaxOrderAmount  func() float64
+	PolySlippage    func() float64
 	OneX2Limits     func() (yesTripleMax, noTripleMax float64)
 	StrategyEnabled func(strategy string) bool
 	// FillShareMismatchPct 下单结果判定：各平台成交份额 (max-min)/max 上限。

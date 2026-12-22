@@ -192,6 +192,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				"ordered": true, "order_qty": p.Qty, "fills": fills,
 				"order_count": placedN, "max_order_count": maxN,
 			}
+			execution["poly_buy_plans"] = [3]*watchgroup.PolyBuyPlan{sends[0].PolyBuy, sends[1].PolyBuy, sends[2].PolyBuy}
 			orderDeps := deps
 			if simOn {
 				orderDeps.simOrders = true

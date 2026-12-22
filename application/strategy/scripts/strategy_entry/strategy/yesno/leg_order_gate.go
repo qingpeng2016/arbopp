@@ -118,12 +118,9 @@ func (s ExecSide) checkPolyOrderGate(buyYes bool, netQty, orderQty, px float64, 
 		base["max_order_amount"] = amt.MaxOrderAmount
 		return failLegGate("poly_notional_above_max", base)
 	}
-	if buyYes {
-		minN := amt.polyMinBuyUSDC()
-		if notional+1e-12 < minN {
-			base["min_notional_usdc"] = minN
-			return failLegGate("poly_notional_below_min", base)
-		}
+	if minN := amt.polyMinBuyUSDC(); notional+1e-12 < minN {
+		base["min_notional_usdc"] = minN
+		return failLegGate("poly_notional_below_min", base)
 	}
 	return passLegGate(base)
 }

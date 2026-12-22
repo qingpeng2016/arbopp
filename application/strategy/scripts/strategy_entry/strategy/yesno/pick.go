@@ -102,10 +102,10 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 				sizeInput.FBPolyEntryMaxShareMismatchPct = lim.FBPolyEntryMaxShareMismatchPct
 				sizeInput.AskSizes = []float64{yesSize, noSize}
 				sizeInput.PriceOnly = []bool{yes.QuoteWithoutSize(true), no.QuoteWithoutSize(false)}
-				sizeInput.LegMinQty = []float64{
-					yes.FBMinPayoutQty(true),
-					no.FBMinPayoutQty(false),
-				}
+			}
+			sizeInput.LegMinQty = []float64{
+				yes.MinPayoutQty(true),
+				no.MinPayoutQty(false),
 			}
 			chk := CheckOrderSize(sizeInput)
 			if chk.OK {

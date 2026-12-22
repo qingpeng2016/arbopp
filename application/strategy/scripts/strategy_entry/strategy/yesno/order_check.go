@@ -6,12 +6,13 @@ import (
 	"strings"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
 )
 
 // OrderSizeCheckInput 多平台限价 FAK 下单前份额检查入参。
 //
 // 口径：
-//   - BestAsks[i]：平台 i 下单限价（= 该腿 best_ask）
+//   - BestAsks[i]：平台 i 卖一，POLY 发单限价另计滑点。
 //   - AskSizes[i]：该限价档挂单份额（平台原始份额）
 //   - MaxOrderQty：config max_order_qty（净兑付份额上限）。0=不限制，只按金额和深度。
 //   - 下限由各腿平台金额规则在 ResolveNetQtyBand 中推导
@@ -45,6 +46,8 @@ type OrderSizeCheckResult struct {
 func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	n := len(in.BestAsks)
 	legs := make([]map[string]any, 0, n)
+	polyHigh := math.Inf(1)
+	hasPoly := false
 	for i := 0; i < n; i++ {
 		plat := ""
 		if i < len(in.Platforms) {
@@ -58,6 +61,15 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			sz = in.AskSizes[i]
 		}
 		leg := map[string]any{"platform": plat, "best_ask": ask, "ask_size": sz, "limit_px": ask}
+		if strings.EqualFold(plat, appcommon.PlatformPolymarket) && in.AmountLimits.PolySlippage > 0 && ask > 0 && ask < 1 {
+			hasPoly = true
+			limit := broker.LimitPriceWithAbsSlip(ask, in.AmountLimits.PolySlippage)
+			leg["limit_px"] = limit
+			if capUSD := in.AmountLimits.MaxOrderAmount; capUSD > 0 {
+				// Leave room for the full limit. The signer floors shares to hundredths.
+				polyHigh = math.Min(polyHigh, math.Floor(math.Floor(capUSD*100+1e-9)/limit+1e-9)/100)
+			}
+		}
 		if i < len(in.PriceOnly) && in.PriceOnly[i] {
 			delete(leg, "ask_size")
 			leg["price_only"] = true
@@ -155,6 +167,26 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	if qty > qtyHigh+1e-12 {
 		qty = qtyHigh
 		rule = "cap_at_qty_high"
+	}
+	if hasPoly {
+		// The unslipped band is a hard constraint. If the full slippage
+		// allowance conflicts with FB's minimum, cap the POLY budget
+		// instead of rejecting an otherwise executable hedge.
+		minShares := math.Ceil(qtyLow*100-1e-9) / 100
+		if !math.IsInf(polyHigh, 1) {
+			extra["poly_full_slip_max_qty"] = polyHigh
+			if qty > polyHigh && polyQty == 0 {
+				qty = math.Min(qty, math.Max(minShares, polyHigh))
+				rule = "cap_at_poly_limit"
+				if polyHigh < minShares {
+					rule = "cap_poly_budget_at_min_qty"
+				}
+			}
+		}
+		rounded := math.Floor(qty*100+1e-9) / 100
+		if rounded >= minShares && polyQty == 0 {
+			qty = rounded
+		}
 	}
 	extra["order_qty"] = qty
 	extra["qty_rule"] = rule

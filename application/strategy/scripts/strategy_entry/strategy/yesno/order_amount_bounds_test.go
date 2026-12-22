@@ -231,3 +231,24 @@ func TestTripleAmountAndDepthLimits151014(t *testing.T) {
 		})
 	}
 }
+
+func TestEgyptTripleUsesSlippedAmountAndFlexibleMinimum(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms: []string{"POLYMARKET", "FB", "POLYMARKET"},
+		BestAsks:  []float64{.23, 1 / 6.45, .53}, AskSizes: []float64{20, 0, 496.47},
+		PriceOnly: []bool{false, true, false}, LegBuyYes: []bool{true, true, true},
+		AmountLimits: AmountLimits{FBMinStake: 2, MaxOrderAmount: 10, PolySlippage: .03},
+	}
+	for _, tc := range []struct {
+		odds, qty float64
+		rule      string
+	}{
+		{6.45, 17.85, "cap_at_poly_limit"}, {9, 18, "cap_poly_budget_at_min_qty"}, {10, 0, ""},
+	} {
+		in.BestAsks[1] = 1 / tc.odds
+		got := CheckOrderSize(in)
+		if got.OK != (tc.qty > 0) || got.Qty != tc.qty || (got.OK && got.Snapshot["qty_rule"] != tc.rule) {
+			t.Fatalf("odds=%v got=%+v", tc.odds, got)
+		}
+	}
+}

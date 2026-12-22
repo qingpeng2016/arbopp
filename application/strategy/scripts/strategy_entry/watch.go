@@ -200,6 +200,7 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 			}
 			return best, depth, nil
 		},
+		PolySlippage: func() float64 { return w.predictSlippage().Abs },
 		MaxOrderAmount: func() float64 {
 			if w.entry == nil {
 				return 0

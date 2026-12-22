@@ -11,6 +11,7 @@ import (
 
 // AmountLimits 平台金额规则（Poly 最小名义为代码常量；FB 最小本金和单笔最大投入可配置）。
 type AmountLimits struct {
+	PolySlippage   float64 // POLY 买入绝对滑点，与实际发单共用。
 	FBMinStake     float64
 	MaxOrderAmount float64 // 单笔最大投入，美元。0=不限制。FB 下单前乘 6.6 换成人民币本金。
 }
@@ -62,9 +63,8 @@ func LegNetQtyBounds(platform string, buyYes bool, limitPx float64, amt AmountLi
 		if amt.MaxOrderAmount > 0 {
 			maxNet = PolyMaxNetQtyForBuyUSDC(amt.MaxOrderAmount, limitPx)
 		}
-		if buyYes {
-			minNet = PolyMinNetQtyForBuyUSDC(amt.polyMinBuyUSDC(), limitPx)
-		}
+		// Both YES and NO tokens are bought via BUY.
+		minNet = PolyMinNetQtyForBuyUSDC(amt.polyMinBuyUSDC(), limitPx)
 	default:
 	}
 	return minNet, maxNet

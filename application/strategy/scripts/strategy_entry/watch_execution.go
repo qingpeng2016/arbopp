@@ -40,7 +40,24 @@ func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px,
 	}
 	c := w.entry.credsNow()
 	orderQty := qty
-	view, _ := w.StrategySnapshot()
+	view, now := w.StrategySnapshot()
+	if strings.EqualFold(platform, appcommon.PlatformPolymarket) {
+		token := strings.TrimSpace(oc.YesTokenID)
+		if !buyYes {
+			token = strings.TrimSpace(oc.NoTokenID)
+		}
+		b, _ := view.Get(appcommon.PlatformPolymarket, token)
+		plan, err := broker.PlanPolyBuy(px, qty, w.predictSlippage().Abs, w.entry.Params().MaxOrderAmount, b, now)
+		if err != nil {
+			return watchgroup.SendResult{}, err
+		}
+		w.recordPreAPI(platform)
+		res, err := broker.SendPoly(w.entry.poly, broker.PolyCreds{Account: c.poly, OK: c.polyOK}, token, plan.Limit, plan.Size, true,
+			outcomeIndex < len(w.negRisk) && w.negRisk[outcomeIndex])
+		res.PolyBuy = &plan
+		w.mergeSendTiming(platform, res.Timing)
+		return res, err
+	}
 	es, esOK := yesno.QuoteExecSide(w.Watch, view, outcomeIndex)
 	if esOK {
 		orderQty = es.OrderShares(buyYes, qty)

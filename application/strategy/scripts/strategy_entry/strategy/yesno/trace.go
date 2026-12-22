@@ -94,6 +94,9 @@ func fireTraceMap(
 	}
 	out["leg_yes_send"] = sendLegMeta(yesSend.RoutedPeer, yesSend.Fill, yesErr)
 	out["leg_no_send"] = sendLegMeta(noSend.RoutedPeer, noSend.Fill, noErr)
+	if yesSend.PolyBuy != nil || noSend.PolyBuy != nil {
+		out["poly_buy_plans"] = [2]*watchgroup.PolyBuyPlan{yesSend.PolyBuy, noSend.PolyBuy}
+	}
 	out["leg_risk_cause"] = classifyLegRisk(yesSend.Fill, noSend.Fill, yesErr, noErr, yesSend.RoutedPeer, noSend.RoutedPeer)
 	return out
 }

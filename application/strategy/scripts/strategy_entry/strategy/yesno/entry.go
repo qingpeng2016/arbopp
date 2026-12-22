@@ -200,6 +200,9 @@ func AmountLimitsFromOps(ops *watchgroup.Ops) AmountLimits {
 	if ops.MaxOrderAmount != nil {
 		amt.MaxOrderAmount = ops.MaxOrderAmount()
 	}
+	if ops.PolySlippage != nil {
+		amt.PolySlippage = ops.PolySlippage()
+	}
 	return amt
 }
 

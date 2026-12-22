@@ -7,8 +7,17 @@ type LegTiming struct {
 	KnownMS    int64
 }
 
+// PolyBuyPlan records the exact FAK request separately from the hedge target.
+type PolyBuyPlan struct {
+	Limit  float64 `json:"limit_price"`
+	Size   float64 `json:"request_size"`
+	Budget float64 `json:"maker_usdc"`
+	Target float64 `json:"target_qty"`
+}
+
 // SendResult 单腿发单回报（fill 已折成策略净兑付口径）。
 type SendResult struct {
+	PolyBuy *PolyBuyPlan
 	Pending bool // 已提交但结果未明；即使有部分成交也不能按终态处理。
 	Fill    float64
 	// TradePrice is the accepted execution price in strategy probability terms.

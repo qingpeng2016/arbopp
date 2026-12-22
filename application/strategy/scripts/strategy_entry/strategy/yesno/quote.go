@@ -91,6 +91,14 @@ func (s ExecSide) MockMinQty(buyYes bool) float64 {
 	return 0
 }
 
+// MinPayoutQty includes POLY's token minimum when allocating slippage.
+func (s ExecSide) MinPayoutQty(buyYes bool) float64 {
+	if s.Platform == appcommon.PlatformPolymarket {
+		return s.quote(buyYes).MinSize()
+	}
+	return s.FBMinPayoutQty(buyYes)
+}
+
 // FBMinPayoutQty 策略净兑付下限：仅盘口 min_payout_qty / smin，不再读 config fb_min_stake。
 func (s ExecSide) FBMinPayoutQty(buyYes bool) float64 {
 	if s.Platform != appcommon.PlatformFB {
