@@ -1,6 +1,7 @@
 package legrepair
 
 import (
+	"math"
 	"testing"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -40,5 +41,17 @@ func TestFloorQtyForTickKeepsEffectivePriceAligned(t *testing.T) {
 	effective := decimal.NewFromFloat(price).Mul(decimal.NewFromFloat(qty)).Round(4).Div(decimal.NewFromFloat(qty))
 	if effective.InexactFloat64() != price {
 		t.Fatalf("effective price = %v, want %v", effective, price)
+	}
+}
+
+func TestAlignPriceQtyForTickMatchesSignedCLOBPrice(t *testing.T) {
+	price, qty := alignPriceQtyForTick(0.77, 14.9425, 0.01)
+	if price != 0.77 || qty != 14 {
+		t.Fatalf("aligned repair values = price %v qty %v, want 0.77 and 14", price, qty)
+	}
+	amountCents := math.Floor(price*qty*100 + 1e-9)
+	effective := amountCents / 100 / qty
+	if math.Abs(effective-price) > 1e-12 {
+		t.Fatalf("signed effective price = %v, want %v", effective, price)
 	}
 }

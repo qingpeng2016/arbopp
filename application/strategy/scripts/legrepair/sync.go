@@ -3,6 +3,7 @@ package legrepair
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,7 +136,7 @@ func (s *Sync) repairGroup(ctx context.Context, source string, legs []*persisten
 	// truncated during that conversion, changing an apparently aligned price
 	// such as 0.81 into an invalid effective price such as 0.809628. Align the
 	// quantity to the tick precision before signing the order.
-	qty = floorQtyForTick(qty, tickSize)
+	price, qty = alignPriceQtyForTick(price, qty, tickSize)
 	if price <= 0.001 || price >= 0.999 {
 		return
 	}
@@ -285,6 +286,29 @@ func floorQtyForTick(qty, tick float64) float64 {
 	}
 	scale := decimal.New(1, -places)
 	return decimal.NewFromFloat(qty).Mul(scale).Floor().Div(scale).Round(8).InexactFloat64()
+}
+
+// alignPriceQtyForTick mirrors the CLOB signing precision. Limit amounts are
+// rounded down to cents and token sizes to 0.01 shares before the order is
+// signed. A price that is on the market tick can therefore become an invalid
+// effective price after those two roundings. Keep the highest legal price and
+// the largest quantity at that price whose signed ratio remains on tick.
+func alignPriceQtyForTick(price, qty, tick float64) (float64, float64) {
+	if price <= 0 || qty <= 0 || tick <= 0 {
+		return 0, 0
+	}
+	maxCents := int(math.Floor(qty*100 + 1e-9))
+	maxTicks := int(math.Floor(price/tick + 1e-9))
+	for priceTicks := maxTicks; priceTicks >= 1; priceTicks-- {
+		candidate := float64(priceTicks) * tick
+		for cents := maxCents; cents >= 1; cents-- {
+			product := candidate * float64(cents)
+			if math.Abs(product-math.Round(product)) <= 1e-8 {
+				return candidate, float64(cents) / 100
+			}
+		}
+	}
+	return 0, 0
 }
 
 func formatOrderValue(value float64) string {
