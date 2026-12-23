@@ -53,37 +53,18 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 			}
 			return
 		}
+		// FB confirmation is the only barrier. Do not perform another POLY
+		// quote request or local serial-cost rejection here. The book snapshot
+		// and size planner already produced the executable POLY plan, and the
+		// exchange must decide whether that order fills or rejects.
 		polyPx := SidePx(polySide.Side, polyBuyYes)
 		polyQty := qty
-		askDepth := 0.0
-		if provider, ok := snd.(PolyAskProvider); ok && maxCombinedCost > 0 {
-			token := polySide.NoToken
-			if polyBuyYes {
-				token = polySide.YesToken
-			}
-			ask, size, askErr := provider.LatestPolyAsk(token)
-			fbPrice := fb.TradePrice
-			if !(fbPrice > 0) {
-				fbPrice = SidePx(fbSide.Side, fbBuyYes)
-			}
-			if askErr != nil || ask <= 0 || fbPrice+ask >= maxCombinedCost {
-				polyErr := &polyAskCheckError{fbPrice: fbPrice, ask: ask, limit: maxCombinedCost, cause: askErr}
-				if fbFirst {
-					errB = polyErr
-				} else {
-					errA = polyErr
-				}
-				return
-			}
-			polyPx = ask
-			askDepth = size
-		}
 		if plannedPolyQty > 0 {
 			if fb.Fill > 0 {
 				polyQty = fb.Fill
 			}
 			// FAK can take partial liquidity when depth falls below the valid planned size.
-			polyQty = math.Min(polyQty, math.Max(plannedPolyQty, askDepth))
+			polyQty = math.Min(polyQty, plannedPolyQty)
 		}
 		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, polyPx, polyQty)
 		if plannedPolyQty > 0 && poly.OrderedQty == 0 {
@@ -359,8 +340,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 						fbRes, fbErr = noRes, noErr
 					}
 					polyErr := polySerialErr(yesErr, noErr, tradePick.Yes.Platform, tradePick.No.Platform)
-					polyAskBlocked := errors.Is(polyErr, errPolyAskLimit)
-					if !fbRes.FBConfirmed(fbErr, tradePick.Qty) || polyAskBlocked {
+					if !fbRes.FBConfirmed(fbErr, tradePick.Qty) {
 						ordered = false
 						blockedAt = time.Now()
 						releaseRejectedFB = !tradeMock && errors.Is(fbErr, broker.ErrFBRejected) &&

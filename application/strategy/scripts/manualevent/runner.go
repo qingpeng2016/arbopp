@@ -200,7 +200,6 @@ func executeOrderFlow(eventType string, payload eventPayload) (eventResult, erro
 	if strings.Contains(eventType, "POLY_PENDING") {
 		payload.PolyResult = statusPending
 	}
-	askLimitEvent := strings.Contains(eventType, "ASK_LIMIT")
 	if payload.Qty <= 0 {
 		payload.Qty = 1
 	}
@@ -212,9 +211,6 @@ func executeOrderFlow(eventType string, payload eventPayload) (eventResult, erro
 	}
 	if payload.PolyAsk <= 0 {
 		payload.PolyAsk = 0.6
-	}
-	if askLimitEvent && payload.PolyAsk < payload.MaxCost-payload.FBPrice {
-		payload.PolyAsk = payload.MaxCost - payload.FBPrice + 0.01
 	}
 	if payload.FBResult == "" {
 		payload.FBResult = statusSuccess
@@ -244,8 +240,6 @@ func executeOrderFlow(eventType string, payload eventPayload) (eventResult, erro
 	switch {
 	case len(sender.calls) == 1 && !yesno.IsPolyAskLimitError(errB):
 		result.Branch = "FB_FAILED_OR_PENDING_POLY_NOT_SENT"
-	case len(sender.calls) == 1 && yesno.IsPolyAskLimitError(errB):
-		result.Branch = "FB_SUCCESS_POLY_BLOCKED_BY_ASK_LIMIT"
 	case len(sender.calls) == 2 && result.PolyError != "":
 		result.Branch = "FB_SUCCESS_POLY_FAILED"
 		if payload.RepairThreshold <= 0 {

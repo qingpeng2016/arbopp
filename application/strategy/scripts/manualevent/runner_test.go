@@ -21,11 +21,11 @@ func TestExecuteOrderFlowBranches(t *testing.T) {
 			calls:   1,
 		},
 		{
-			name:      "ask risk blocks poly",
+			name:      "fb success sends poly without local ask gate",
 			eventType: "FB_SUCCESS_POLY_ASK_LIMIT",
 			payload:   `{"qty":100,"max_cost":1.01,"fb_price":0.4}`,
-			branch:    "FB_SUCCESS_POLY_BLOCKED_BY_ASK_LIMIT",
-			calls:     1,
+			branch:    "FB_SUCCESS_POLY_SUCCESS",
+			calls:     2,
 		},
 		{
 			name:      "poly failure is recorded",

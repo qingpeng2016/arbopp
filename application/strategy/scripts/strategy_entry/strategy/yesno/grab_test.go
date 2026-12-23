@@ -329,10 +329,10 @@ type serialAskSender struct {
 
 func (s *serialAskSender) LatestPolyAsk(string) (float64, float64, error) { return s.ask, s.size, nil }
 
-func TestFireFBPolyShareMismatchUsesLatestDepth(t *testing.T) {
+func TestFireFBPolyUsesPlannedQtyWithoutSecondQuote(t *testing.T) {
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .390625}}
 	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, NoPx: .53}, NoToken: "poly-no"}
-	for _, tt := range []struct{ depth, wantQty float64 }{{5, 5}, {10, 5.12}, {4, 5}} {
+	for _, tt := range []struct{ depth, wantQty float64 }{{5, 5}, {10, 5}, {4, 5}} {
 		snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 5.12}, ask: .53, size: tt.depth}
 		polyResult, _, errPoly, errFB := fire(snd, poly, fb, false, true, 5.12, 5, 1.01)
 		if errFB != nil || errPoly != nil || len(snd.calls) != 2 || snd.calls[0] != appcommon.PlatformFB ||
@@ -342,12 +342,12 @@ func TestFireFBPolyShareMismatchUsesLatestDepth(t *testing.T) {
 	}
 }
 
-func TestFireFBPolySerialAskLimit(t *testing.T) {
+func TestFireFBPolyIgnoresStaleSerialLimit(t *testing.T) {
 	snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 2}, ask: .62}
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
 	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}, YesToken: "poly-yes"}
 	_, rb, _, errB := Fire(snd, fb, poly, true, true, 2, 1.01)
-	if len(snd.calls) != 1 || rb.Fill != 0 || !errors.Is(errB, errPolyAskLimit) {
-		t.Fatalf("ask limit must skip POLY: calls=%v rb=%+v err=%v", snd.calls, rb, errB)
+	if len(snd.calls) != 2 || rb.Fill != 2 || errB != nil {
+		t.Fatalf("FB success must send POLY without a second quote gate: calls=%v rb=%+v err=%v", snd.calls, rb, errB)
 	}
 }

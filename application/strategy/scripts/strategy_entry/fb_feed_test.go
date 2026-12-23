@@ -262,7 +262,7 @@ func testFBExecution(t *testing.T, sim bool) {
 						sort.Strings(gotCalls)
 						want = "FB,FB,POLYMARKET"
 					} else {
-						want = "FB,ask,POLYMARKET"
+						want = "FB,POLYMARKET"
 					}
 					if strings.Join(gotCalls, ",") != want || len(live.rows) != expected || len(orders.rows) != 0 {
 						t.Fatalf("calls=%v want=%s live=%d monitor=%d", gotCalls, want, len(live.rows), len(orders.rows))
