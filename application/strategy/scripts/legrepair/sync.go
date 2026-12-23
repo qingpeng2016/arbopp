@@ -91,13 +91,15 @@ func (s *Sync) Run(ctx context.Context) {
 		notification.SendErrorLog(ctx, "leg-repair-list", zap.Error(err))
 		return
 	}
-	prior := map[string]*order{}
+	prior := map[string][]*order{}
 	var a accounts
 	for _, row := range existing {
 		if row == nil || row.IsSim != 0 {
 			continue
 		}
-		prior[row.ArbOppNo] = row
+		if key := repairReservationKey(row); key != "" {
+			prior[key] = append(prior[key], row)
+		}
 		if !terminal(row.Status) && row.PlatformOrderID != "" {
 			if a == nil {
 				a = s.accountsForRun(ctx)
@@ -151,10 +153,32 @@ func (s *Sync) Run(ctx context.Context) {
 	}
 }
 
-func reserved(legs []*order, prior map[string]*order) bool {
+func repairReservationKey(row *order) string {
+	if row == nil {
+		return ""
+	}
+	if id := persistententity.RepairSourceOrderID(row.TimeList); id > 0 {
+		return persistententity.RepairOrderNo(id)
+	}
+	// Legacy rows used ArbOppNo=leg-repair-<source-id>[-retry-*].
+	key := strings.TrimSpace(row.ArbOppNo)
+	if i := strings.Index(key, "-retry-"); i > 0 {
+		key = key[:i]
+	}
+	if strings.HasPrefix(key, "leg-repair-") {
+		return key
+	}
+	return ""
+}
+
+func reserved(legs []*order, prior map[string][]*order) bool {
 	for _, o := range legs {
 		id := persistententity.RepairOrderNo(o.ID)
-		if p := prior[id]; p != nil && (!p.RetryableTickRejection(id) || prior[id+"-retry-1"] != nil) {
+		rows := prior[id]
+		if len(rows) == 0 {
+			continue
+		}
+		if len(rows) != 1 || !rows[0].RetryableTickRejection(id) {
 			return true
 		}
 	}
@@ -240,6 +264,9 @@ func (s *Sync) marketFor(ctx context.Context, o *order, a accounts) (market, err
 	if err != nil {
 		if status, ok := apphttp.HTTPStatus(err); ok && status == 404 {
 			return m, fmt.Errorf("%w for leg %d", errBookGone, o.SideNo)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "invalid token") {
+			return m, fmt.Errorf("%w for leg %d: invalid token", errBookGone, o.SideNo)
 		}
 		return m, err
 	}

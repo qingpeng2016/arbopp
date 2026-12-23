@@ -95,8 +95,9 @@ func TestClaimRepairsAndStrategyLockMySQL(t *testing.T) {
 			cp := *o
 			cp.ID = 0
 			cp.StrategyType = entity.StrategyTypeLegRepair
-			cp.ArbOppNo = entity.RepairOrderNo(o.ID)
-			cp.TimeList = fmt.Sprintf(`{"source_arb_opp_no":"%s"}`, mk)
+			cp.ArbOppNo = mk
+			cp.ClientOrderID = entity.RepairOrderNo(o.ID)
+			cp.TimeList = fmt.Sprintf(`{"source_arb_opp_no":"%s","source_order_id":%d,"repair_order_no":"%s"}`, mk, o.ID, entity.RepairOrderNo(o.ID))
 			cp.Qty = cp.Qty.Sub(cp.TradeQty)
 			cp.TradeQty = decimal.Zero
 			cp.TradeAmount = decimal.Zero

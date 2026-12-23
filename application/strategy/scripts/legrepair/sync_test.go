@@ -2,6 +2,7 @@ package legrepair
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"testing"
@@ -108,8 +109,12 @@ func TestTwoMissingAndInvalidSources(t *testing.T) {
 	x, ok := inspect(legs, .01)
 	markets := map[uint]market{1: {tick: .01}, 3: {tick: .01}}
 	batch := x.plan(testLimits, markets)
-	if !ok || len(batch) != 2 || batch[0].stake+batch[1].stake > 10 || batch[0].row.ArbOppNo == batch[1].row.ArbOppNo {
+	if !ok || len(batch) != 2 || batch[0].stake+batch[1].stake > 10 || batch[0].row.ArbOppNo != batch[1].row.ArbOppNo || batch[0].row.ClientOrderID == batch[1].row.ClientOrderID {
 		t.Fatalf("batch=%+v", batch)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(batch[0].row.TimeList), &meta); err != nil || meta["source_arb_opp_no"] != legs[0].ArbOppNo || meta["order_type"] != "GTC" || meta["post_only"] != true {
+		t.Fatalf("repair metadata=%v err=%v", meta, err)
 	}
 	delete(markets, 3)
 	if x.plan(testLimits, markets) != nil {
@@ -152,16 +157,16 @@ func TestMakerTickAndLimits(t *testing.T) {
 		t.Fatal("loss cap ignored")
 	}
 	id := entity.RepairOrderNo(2)
-	prior := map[string]*order{id: {ArbOppNo: id, Status: "PENDING"}}
+	prior := map[string][]*order{id: {{ArbOppNo: "source", TimeList: fmt.Sprintf(`{"source_order_id":2}`), Status: "PENDING"}}}
 	if !reserved(legs, prior) {
 		t.Fatal("pending duplicated")
 	}
-	prior[id].Status = "ERROR"
-	prior[id].ErrMsg = "minimum tick size rule"
+	prior[id][0].Status = "ERROR"
+	prior[id][0].ErrMsg = "minimum tick size rule"
 	if reserved(legs, prior) {
 		t.Fatal("retry not allowed")
 	}
-	prior[id+"-retry-1"] = &order{}
+	prior[id] = append(prior[id], &order{ArbOppNo: "source", TimeList: fmt.Sprintf(`{"source_order_id":2,"repair_order_no":%q}`, id+"-retry-1"), Status: "ERROR"})
 	if !reserved(legs, prior) {
 		t.Fatal("repeated retry")
 	}
@@ -344,7 +349,7 @@ func TestScheduledRepairLifecycle(t *testing.T) {
 	if db.claims != 1 || len(poly.sent) != 1 || poly.sent[0].TokenID != legs[1].TokenID || parse(poly.sent[0].LimitSize) != 14 {
 		t.Fatalf("wrong 5.3 repair: %+v", poly.sent)
 	}
-	db.prior = []*order{{ArbOppNo: entity.RepairOrderNo(legs[1].ID), Platform: "POLYMARKET", Status: "PENDING", PlatformOrderID: "maker", Qty: decimal.NewFromInt(14)}}
+	db.prior = []*order{{ArbOppNo: legs[1].ArbOppNo, TimeList: fmt.Sprintf(`{"source_order_id":%d}`, legs[1].ID), Platform: "POLYMARKET", Status: "PENDING", PlatformOrderID: "maker", Qty: decimal.NewFromInt(14)}}
 	poly.state = "open"
 	s.Run(t.Context())
 	if db.claims != 1 || db.fill != 8 || db.result != "PENDING" {

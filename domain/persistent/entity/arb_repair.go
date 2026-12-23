@@ -40,6 +40,32 @@ func GuaranteedPayout(kind string, fills []float64) float64 {
 
 func RepairOrderNo(id uint) string { return fmt.Sprintf("leg-repair-%d", id) }
 
+// RepairSourceOrderID returns the original order id embedded in a repair
+// timeline. New repair rows keep the source opportunity number in ArbOppNo and
+// use this field to retain a stable per-leg reservation key.
+func RepairSourceOrderID(timeline string) uint {
+	var m struct {
+		SourceOrderID uint `json:"source_order_id"`
+	}
+	if strings.TrimSpace(timeline) == "" || json.Unmarshal([]byte(timeline), &m) != nil {
+		return 0
+	}
+	return m.SourceOrderID
+}
+
+// WithRepairAttempt updates the repair identity while preserving the source
+// opportunity number used for order-table alignment.
+func WithRepairAttempt(timeline, repairOrderNo string) string {
+	m := make(map[string]json.RawMessage)
+	if strings.TrimSpace(timeline) != "" {
+		_ = json.Unmarshal([]byte(timeline), &m)
+	}
+	b, _ := json.Marshal(repairOrderNo)
+	m["repair_order_no"] = b
+	b, _ = json.Marshal(m)
+	return string(b)
+}
+
 // Mark new live sources explicitly. Deploying wider eligibility must never
 // turn pre-upgrade history into new orders, even after a restart.
 func WithRepairVersion(timeline string) string {
@@ -63,5 +89,8 @@ func (o *ArbBinaryOrder) RepairSource() bool {
 }
 
 func (o *ArbBinaryOrder) RetryableTickRejection(id string) bool {
-	return o.ArbOppNo == id && o.Status == "ERROR" && o.PlatformOrderID == "" && o.TradeQty.IsZero() && strings.Contains(strings.ToLower(o.ErrMsg), "minimum tick size rule")
+	if o == nil || (id != "" && o.ArbOppNo != id && RepairSourceOrderID(o.TimeList) == 0) {
+		return false
+	}
+	return o.Status == "ERROR" && o.PlatformOrderID == "" && o.TradeQty.IsZero() && strings.Contains(strings.ToLower(o.ErrMsg), "minimum tick size rule")
 }

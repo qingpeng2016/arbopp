@@ -192,8 +192,8 @@ func (x exposure) plan(l limits, markets map[uint]market) []proposal {
 		fills[o.SideNo-1] += qty
 		spent += stake
 		id := entity.RepairOrderNo(o.ID)
-		meta, _ := json.Marshal(map[string]any{"source_arb_opp_no": o.ArbOppNo, "source_strategy": o.StrategyType, "source_order_id": o.ID, "target_qty": x.target, "stake": stake})
-		row := &order{StrategyType: repairType, StrategyMode: entity.StrategyModeWSTaker, ArbOppNo: id, ClientOrderID: id,
+		meta, _ := json.Marshal(map[string]any{"source_arb_opp_no": o.ArbOppNo, "source_strategy": o.StrategyType, "source_order_id": o.ID, "repair_order_no": id, "target_qty": x.target, "stake": stake, "order_type": "GTC", "post_only": true, "limit_price": price, "request_qty": qty})
+		row := &order{StrategyType: repairType, StrategyMode: entity.StrategyModeWSTaker, ArbOppNo: o.ArbOppNo, ClientOrderID: id,
 			MapKey: o.MapKey, SideNo: o.SideNo, Platform: o.Platform, PlatformMarketOutcomeID: o.PlatformMarketOutcomeID,
 			TokenID: o.TokenID, Side: o.Side, Action: "BUY", Price: decimal.NewFromFloat(price).Round(8), Qty: decimal.NewFromFloat(qty).Round(8),
 			Status: "PENDING", OrderTrigger: entity.OrderTriggerLocal, Node: o.Node, SentAt: time.Now(), TimeList: string(meta)}

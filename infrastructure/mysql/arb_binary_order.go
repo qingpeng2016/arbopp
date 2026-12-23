@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/domain/persistent/entity"
@@ -72,7 +73,7 @@ func sameRepairSource(legs []*entity.ArbBinaryOrder, locked []entity.ArbBinaryOr
 		}
 		o := bySide[rep.SideNo]
 		if o == nil || rep.IsSim != 0 || rep.StrategyType != entity.StrategyTypeLegRepair || rep.Status != "PENDING" || rep.Action != "BUY" ||
-			rep.ArbOppNo != entity.RepairOrderNo(o.ID) || rep.MapKey != o.MapKey || rep.Platform != o.Platform || rep.Platform == "FB" || rep.Side != o.Side || rep.TokenID != o.TokenID || rep.PlatformMarketOutcomeID != o.PlatformMarketOutcomeID ||
+			rep.ArbOppNo != o.ArbOppNo || entity.RepairSourceOrderID(rep.TimeList) != o.ID || rep.MapKey != o.MapKey || rep.Platform != o.Platform || rep.Platform == "FB" || rep.Side != o.Side || rep.TokenID != o.TokenID || rep.PlatformMarketOutcomeID != o.PlatformMarketOutcomeID ||
 			!rep.Price.IsPositive() || rep.Price.GreaterThanOrEqual(decimal.NewFromInt(1)) || !rep.Qty.IsPositive() {
 			return false
 		}
@@ -105,7 +106,7 @@ func (r *ArbBinaryOrderImpl) ClaimRepairs(ctx context.Context, legs, repairs []*
 			return nil
 		}
 		var count int64
-		if err := tx.Model(&entity.ArbBinaryOrder{}).Where("arb_opp_no=?", legs[0].ArbOppNo).Count(&count).Error; err != nil {
+		if err := tx.Model(&entity.ArbBinaryOrder{}).Where("arb_opp_no=? AND strategy_type<>?", legs[0].ArbOppNo, entity.StrategyTypeLegRepair).Count(&count).Error; err != nil {
 			return err
 		}
 		if count != int64(len(legs)) {
@@ -114,17 +115,18 @@ func (r *ArbBinaryOrderImpl) ClaimRepairs(ctx context.Context, legs, repairs []*
 		for _, leg := range legs {
 			id := entity.RepairOrderNo(leg.ID)
 			var prior []entity.ArbBinaryOrder
-			if err := tx.Where("arb_opp_no=? OR arb_opp_no LIKE ?", id, id+"-retry-%").Find(&prior).Error; err != nil {
+			if err := tx.Where("strategy_type=? AND is_sim=0 AND ((JSON_VALID(time_list) AND JSON_UNQUOTE(JSON_EXTRACT(time_list,'$.source_order_id'))=?) OR arb_opp_no=? OR arb_opp_no LIKE ?)", entity.StrategyTypeLegRepair, fmt.Sprint(leg.ID), id, id+"-retry-%").Find(&prior).Error; err != nil {
 				return err
 			}
 			if len(prior) == 0 {
 				continue
 			}
-			if len(repairs) != 1 || len(prior) != 1 || repairs[0].ArbOppNo != id || !prior[0].RetryableTickRejection(id) {
+			if len(repairs) != 1 || len(prior) != 1 || repairs[0].ArbOppNo != legs[0].ArbOppNo || !prior[0].RetryableTickRejection(id) {
 				return nil
 			}
 			retry := id + "-retry-1"
-			repairs[0].ArbOppNo, repairs[0].ClientOrderID = retry, retry
+			repairs[0].ClientOrderID = retry
+			repairs[0].TimeList = entity.WithRepairAttempt(repairs[0].TimeList, retry)
 		}
 		if err := tx.Create(&repairs).Error; err != nil {
 			return err
@@ -268,7 +270,7 @@ func (r *ArbBinaryOrderImpl) ListByArbOppNo(ctx context.Context, arbOppNo string
 	}
 	var list []*entity.ArbBinaryOrder
 	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("arb_opp_no = ?", arbOppNo).
+		Where("arb_opp_no = ? AND strategy_type <> ?", arbOppNo, entity.StrategyTypeLegRepair).
 		Order("side_no asc, id asc").
 		Find(&list).Error
 	return list, err
@@ -284,14 +286,24 @@ const riskSQL = `
 SELECT DISTINCT map_key, strategy_type FROM (
  SELECT o.map_key, o.strategy_type, o.arb_opp_no,
    MAX(IF(o.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR')
-       OR (r.id IS NOT NULL AND r.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR'))
-       OR (t.id IS NOT NULL AND t.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR')),1,0)) AS pending,
-   MIN(o.trade_qty + COALESCE(r.trade_qty,0) + COALESCE(t.trade_qty,0)) AS low_qty,
+       OR EXISTS (
+         SELECT 1 FROM orders r
+         WHERE r.strategy_type='LEG_REPAIR' AND r.is_sim=0 AND r.side_no=o.side_no
+           AND ((JSON_VALID(r.time_list) AND JSON_UNQUOTE(JSON_EXTRACT(r.time_list,'$.source_order_id'))=CAST(o.id AS CHAR))
+             OR r.arb_opp_no=CONCAT('leg-repair-',o.id)
+             OR r.arb_opp_no LIKE CONCAT('leg-repair-',o.id,'-retry-%'))
+           AND r.status NOT IN ('FILLED','PARTIAL','NO_FILL','ERROR')
+       ),1,0)) AS pending,
+   MIN(o.trade_qty + COALESCE((
+         SELECT SUM(r.trade_qty) FROM orders r
+         WHERE r.strategy_type='LEG_REPAIR' AND r.is_sim=0 AND r.side_no=o.side_no
+           AND ((JSON_VALID(r.time_list) AND JSON_UNQUOTE(JSON_EXTRACT(r.time_list,'$.source_order_id'))=CAST(o.id AS CHAR))
+             OR r.arb_opp_no=CONCAT('leg-repair-',o.id)
+             OR r.arb_opp_no LIKE CONCAT('leg-repair-',o.id,'-retry-%'))
+       ),0)) AS low_qty,
    LEAST(MAX(o.trade_qty),MAX(o.qty)) AS target,
    MAX(o.trade_qty) AS high_qty
  FROM orders o
- LEFT JOIN orders r ON r.arb_opp_no=CONCAT('leg-repair-',o.id) AND r.strategy_type='LEG_REPAIR' AND r.is_sim=0
- LEFT JOIN orders t ON t.arb_opp_no=CONCAT('leg-repair-',o.id,'-retry-1') AND t.strategy_type='LEG_REPAIR' AND t.is_sim=0
  WHERE o.is_sim=0 AND o.strategy_mode='WS_TAKER' AND o.strategy_type <> 'LEG_REPAIR' AND o.map_key <> ''
    AND (?='' OR o.map_key=?) AND (?='' OR o.strategy_type=?)
  GROUP BY o.map_key,o.strategy_type,o.arb_opp_no
