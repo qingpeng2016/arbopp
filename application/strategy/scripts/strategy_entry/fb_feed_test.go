@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -208,15 +209,20 @@ func testFBExecution(t *testing.T, sim bool) {
 				w.Ops.OrderRepo = func() repository.ArbBinaryOrderRepo { return live }
 				w.Ops.MonitorOrderRepo = func() repository.MonitorOrderRepo { return orders }
 				var calls []string
+				var callsMu sync.Mutex
 				w.Ops.SendOnOutcome = func(i int, _ bool, _ float64, qty float64, _ uint8) (watchgroup.SendResult, error) {
 					if sim {
 						t.Error("simulation called live sender")
 					}
+					callsMu.Lock()
 					calls = append(calls, w.Outcomes[i].Platform)
+					callsMu.Unlock()
 					return watchgroup.SendResult{Fill: qty}, nil
 				}
 				w.Ops.LatestPolyAsk = func(token string) (float64, float64, error) {
+					callsMu.Lock()
 					calls = append(calls, "ask")
+					callsMu.Unlock()
 					return .3, 100, nil
 				}
 				var req []httpentity.FBSelection
@@ -245,12 +251,21 @@ func testFBExecution(t *testing.T, sim bool) {
 					t.Fatalf("incorrect quote requests: %v %v", api.request, api.matchRequests)
 				}
 				if !sim {
+					callsMu.Lock()
+					gotCalls := append([]string(nil), calls...)
+					callsMu.Unlock()
 					want := "FB,ask,POLYMARKET"
 					if tc.triple {
 						want = "FB,FB,POLYMARKET"
 					}
-					if strings.Join(calls, ",") != want || len(live.rows) != expected || len(orders.rows) != 0 {
-						t.Fatalf("calls=%v want=%s live=%d monitor=%d", calls, want, len(live.rows), len(orders.rows))
+					if tc.triple {
+						sort.Strings(gotCalls)
+						want = "FB,FB,POLYMARKET"
+					} else {
+						want = "FB,ask,POLYMARKET"
+					}
+					if strings.Join(gotCalls, ",") != want || len(live.rows) != expected || len(orders.rows) != 0 {
+						t.Fatalf("calls=%v want=%s live=%d monitor=%d", gotCalls, want, len(live.rows), len(orders.rows))
 					}
 					return
 				}
