@@ -110,7 +110,7 @@ func NotifyGrab(ctx context.Context, mapKey string, hit GrabHit) {
 		fields = append(fields, notification.FieldPair{Key: "arb_opp_no", Value: hit.ArbOppNo})
 		incomplete := false
 		for i := 0; i < pick.count(); i++ {
-			status, msg := yesno.OrderStatusFromSend(hit.Fills[i], pick.Qty, hit.FillErrs[i], hit.Sends[i])
+			status, msg := yesno.OrderStatusFromSend(hit.Fills[i], pick.qtyAt(i), hit.FillErrs[i], hit.Sends[i])
 			if status != "FILLED" && status != "ROUTED_PEER" {
 				incomplete = true
 			}
@@ -430,7 +430,7 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeL
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.Qty, px, fill, sendErr, send); o != nil {
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.qtyAt(i), px, fill, sendErr, send); o != nil {
 			out = append(out, o)
 		}
 	}

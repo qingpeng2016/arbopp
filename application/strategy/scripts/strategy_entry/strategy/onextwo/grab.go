@@ -320,7 +320,7 @@ func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 	legs := make([]map[string]any, 0, 3)
 	ok = true
 	for i := 0; i < p.count(); i++ {
-		fit, need, have := p.Legs[i].PredictFeeSharesFitBook(p.buyYesAt(i), p.Qty)
+		fit, need, have := p.Legs[i].PredictFeeSharesFitBook(p.buyYesAt(i), p.qtyAt(i))
 		legs = append(legs, map[string]any{
 			"platform": p.Legs[i].Platform, "need": need, "book": have, "ok": fit,
 		})
@@ -337,7 +337,7 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 		return
 	}
 	sendOne := func(i int) {
-		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.Qty, uint8(i+1))
+		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.qtyAt(i), uint8(i+1))
 		sends[i], fills[i], errs[i] = res, res.Fill, err
 	}
 
@@ -348,7 +348,7 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 			continue
 		}
 		sendOne(i)
-		if !sends[i].FBConfirmed(errs[i], pick.Qty) {
+		if !sends[i].FBConfirmed(errs[i], pick.qtyAt(i)) {
 			for j := 0; j < pick.count(); j++ {
 				if j > i || !strings.EqualFold(pick.Legs[j].Platform, appcommon.PlatformFB) {
 					errs[j] = fmt.Errorf("not sent: FB leg %d not confirmed filled", i+1)

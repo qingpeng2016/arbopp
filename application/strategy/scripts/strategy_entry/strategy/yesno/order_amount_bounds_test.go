@@ -252,3 +252,32 @@ func TestEgyptTripleUsesSlippedAmountAndFlexibleMinimum(t *testing.T) {
 		}
 	}
 }
+
+func TestFlexibleUnequalQtyAllowsProfitableMinimumStake(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms: []string{"FB", "POLYMARKET"}, BestAsks: []float64{1 / 4.34, .35},
+		AskSizes: []float64{0, 8}, PriceOnly: []bool{true, false}, LegBuyYes: []bool{true, false},
+		AmountLimits: AmountLimits{FBMinStake: 2, MaxOrderAmount: 10}, LegCosts: []float64{.24, .35},
+		PayoutMultiplier: 1, AllowUnequalQty: true,
+	}
+	got := CheckOrderSize(in)
+	if !got.OK || got.TargetQty < 7.99 || len(got.LegQty) != 2 || got.LegQty[0] <= got.LegQty[1] {
+		t.Fatalf("expected unequal profitable plan, got %+v", got)
+	}
+	if got.Snapshot["flexible_share_mismatch"] != true {
+		t.Fatalf("missing flexible audit %+v", got.Snapshot)
+	}
+}
+
+func TestFlexibleUnequalQtyRejectsNegativeWorstCase(t *testing.T) {
+	in := OrderSizeCheckInput{
+		Platforms: []string{"POLYMARKET", "FB", "POLYMARKET"}, BestAsks: []float64{.24, 1 / 7.7, .46},
+		AskSizes: []float64{7, 0, 10}, PriceOnly: []bool{false, true, false}, LegBuyYes: []bool{true, true, true},
+		AmountLimits: AmountLimits{FBMinStake: 2, MaxOrderAmount: 10}, LegCosts: []float64{.24912, .13552032, .47242},
+		PayoutMultiplier: 1, AllowUnequalQty: true,
+	}
+	got := CheckOrderSize(in)
+	if got.OK || got.FailReason != "platform_depth_below_min_qty" {
+		t.Fatalf("negative worst case must remain blocked, got %+v", got)
+	}
+}

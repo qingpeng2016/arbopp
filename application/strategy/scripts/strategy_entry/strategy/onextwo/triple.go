@@ -20,6 +20,7 @@ type TriplePick struct {
 	At          time.Time
 	LegSizes    [3]float64 // 各腿卖一原始挂单量（arb_qty 取 min）
 	Qty, Per    float64
+	QtyByLeg    [3]float64 // actual quantity sent on each leg, target Qty is guaranteed payout
 	SizeCheck   yesno.OrderSizeCheckResult
 	SizeCheckOK bool
 }
@@ -99,4 +100,11 @@ func (p TriplePick) buyYesAt(i int) bool {
 		return p.BuyYesByLeg[i]
 	}
 	return p.BuyYes
+}
+
+func (p TriplePick) qtyAt(i int) float64 {
+	if i >= 0 && i < len(p.QtyByLeg) && p.QtyByLeg[i] > 0 {
+		return p.QtyByLeg[i]
+	}
+	return p.Qty
 }

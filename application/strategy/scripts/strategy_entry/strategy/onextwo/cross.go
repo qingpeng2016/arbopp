@@ -244,8 +244,12 @@ func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSi
 		legBuyYes[i] = p.buyYesAt(i)
 		minQty[i] = p.Legs[i].MinPayoutQty(legBuyYes[i])
 	}
-	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, LegBuyYes: legBuyYes, LegMinQty: minQty, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits})
+	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, LegBuyYes: legBuyYes, LegMinQty: minQty, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits,
+		LegCosts: append([]float64(nil), p.Costs[:p.count()]...), PayoutMultiplier: payout, AllowUnequalQty: true})
 	p.SizeCheckOK = p.SizeCheck.OK
+	if len(p.SizeCheck.LegQty) > 0 {
+		copy(p.QtyByLeg[:], p.SizeCheck.LegQty)
+	}
 	if p.SizeCheckOK {
 		p.Qty = p.SizeCheck.Qty
 	}

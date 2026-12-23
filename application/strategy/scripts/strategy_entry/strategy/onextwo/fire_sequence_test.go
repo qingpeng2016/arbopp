@@ -99,3 +99,17 @@ func TestTwoFBSelectionsMustBothConfirmBeforePoly(t *testing.T) {
 		})
 	}
 }
+
+func TestFireTripleUsesFlexibleLegQuantities(t *testing.T) {
+	pick := sequencePick("POLYMARKET", "FB", "POLYMARKET")
+	pick.Qty = 8
+	pick.QtyByLeg = [3]float64{8, 8.68, 8}
+	var got []float64
+	_, errs, _ := fireTriple(func(index int, _ bool, _, qty float64, _ uint8) (watchgroup.SendResult, error) {
+		got = append(got, qty)
+		return watchgroup.SendResult{Fill: qty}, nil
+	}, pick)
+	if !reflect.DeepEqual(got, []float64{8.68, 8, 8}) || errs[0] != nil || errs[1] != nil || errs[2] != nil {
+		t.Fatalf("quantities=%v errors=%v", got, errs)
+	}
+}

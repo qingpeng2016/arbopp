@@ -50,12 +50,14 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		return TriplePick{}, false
 	}
 	sizeInput := yesno.OrderSizeCheckInput{
-		Platforms:    []string{a.Platform, b.Platform, c.Platform},
-		BestAsks:     []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
-		AskSizes:     []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
-		LegBuyYes:    []bool{buyYes, buyYes, buyYes},
-		MaxOrderQty:  lim.MaxOrderQty,
-		AmountLimits: lim.AmountLimits,
+		Platforms:        []string{a.Platform, b.Platform, c.Platform},
+		BestAsks:         []float64{legs[0].topPx, legs[1].topPx, legs[2].topPx},
+		AskSizes:         []float64{legs[0].topSize, legs[1].topSize, legs[2].topSize},
+		LegBuyYes:        []bool{buyYes, buyYes, buyYes},
+		MaxOrderQty:      lim.MaxOrderQty,
+		AmountLimits:     lim.AmountLimits,
+		LegCosts:         []float64{legs[0].cost, legs[1].cost, legs[2].cost},
+		PayoutMultiplier: map[bool]float64{true: 1, false: 2}[buyYes], AllowUnequalQty: true,
 	}
 	if watchgroup.HasFB(a.Platform, b.Platform, c.Platform) {
 		sizeInput.AskSizes = []float64{legs[0].size, legs[1].size, legs[2].size}
@@ -75,6 +77,9 @@ func (r *Runner) priceTriple(legs [3]pricedLeg, at time.Time, buyYes bool, lim L
 		qty = min(legs[0].topSize, legs[1].topSize, legs[2].topSize)
 	}
 	pick := TriplePick{Kind: kind, BuyYes: buyYes, At: at, Qty: qty, Per: cost, SizeCheck: chk, SizeCheckOK: chk.OK}
+	if len(chk.LegQty) > 0 {
+		copy(pick.QtyByLeg[:], chk.LegQty)
+	}
 	for i, leg := range legs {
 		pick.Legs[i] = leg.side
 		pick.Prices[i] = leg.topPx

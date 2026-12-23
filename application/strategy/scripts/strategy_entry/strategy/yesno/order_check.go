@@ -26,6 +26,9 @@ type OrderSizeCheckInput struct {
 	AmountLimits                   AmountLimits
 	LegBuyYes                      []bool // 缺省为 true
 	FBPolyEntryMaxShareMismatchPct float64
+	LegCosts                       []float64 // net cost per guaranteed payout share
+	PayoutMultiplier               float64   // 1 for YES coverage, 2 for NO triple
+	AllowUnequalQty                bool
 }
 
 // OrderSizeCheckResult 下单前份额检查结果；FailReason/Snapshot 写入 arb_binary_opportunity.ext_data。
@@ -37,6 +40,8 @@ type OrderSizeCheckResult struct {
 	MinQty           float64
 	MaxQty           float64
 	PlatformMinQty   float64
+	LegQty           []float64 // actual platform quantities, indexed by leg
+	TargetQty        float64   // guaranteed payout quantity
 	FailReason       string
 	// Snapshot 完整检查现场，便于排查。
 	Snapshot map[string]any
@@ -155,6 +160,25 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 			extra["share_mismatch_pct"] = (qty - polyQty) / qty
 		}
 	}
+	if !bandOK && in.AllowUnequalQty {
+		if target, actual, cost, ok := flexibleUnequalPlan(in, qtyLow, qtyHigh); ok {
+			bandOK = true
+			qty = target
+			extra["qty_rule"] = "flexible_min_profit"
+			extra["target_qty"] = target
+			extra["leg_qty"] = actual
+			extra["flexible_total_cost"] = cost
+			extra["flexible_profit"] = in.PayoutMultiplier*target - cost
+			extra["flexible_share_mismatch"] = true
+			// Return immediately because the ordinary common-qty rounding below
+			// would erase the per-leg quantities selected by the optimizer.
+			snap := cloneMap(base)
+			for k, v := range extra {
+				snap[k] = v
+			}
+			return OrderSizeCheckResult{OK: true, Qty: target, TargetQty: target, LegQty: actual, MinQty: qtyLow, MaxQty: qtyHigh, PlatformMinPrice: minPrice, PlatformMinQty: minQtyAtAsk, Snapshot: snap}
+		}
+	}
 	if !bandOK {
 		extra["fail_reason"] = bandReason
 		return fail(bandReason, extra)
@@ -196,9 +220,22 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 	for k, v := range extra {
 		snap[k] = v
 	}
+	legQty := make([]float64, n)
+	for i := range legQty {
+		legQty[i] = qty
+	}
+	if polyQty > 0 {
+		for i, plat := range in.Platforms {
+			if strings.EqualFold(plat, appcommon.PlatformPolymarket) {
+				legQty[i] = polyQty
+			}
+		}
+	}
 	return OrderSizeCheckResult{
 		OK:               true,
 		Qty:              qty,
+		TargetQty:        qty,
+		LegQty:           legQty,
 		PolyQty:          polyQty,
 		PlatformMinPrice: minPrice,
 		MinQty:           qtyLow,
@@ -206,6 +243,61 @@ func CheckOrderSize(in OrderSizeCheckInput) OrderSizeCheckResult {
 		PlatformMinQty:   minQtyAtAsk,
 		Snapshot:         snap,
 	}
+}
+
+// flexibleUnequalPlan permits each platform to receive a different quantity while
+// guaranteeing target shares. Excess on a leg only exists to satisfy that leg's
+// minimum stake. A positive worst-case profit is mandatory.
+func flexibleUnequalPlan(in OrderSizeCheckInput, qtyLow, qtyHigh float64) (float64, []float64, float64, bool) {
+	n := len(in.BestAsks)
+	if n < 2 || len(in.LegCosts) != n || !(in.PayoutMultiplier > 0) {
+		return 0, nil, 0, false
+	}
+	upper := qtyHigh
+	for i := 0; i < n; i++ {
+		if i < len(in.PriceOnly) && in.PriceOnly[i] {
+			continue
+		}
+		upper = math.Min(upper, in.AskSizes[i])
+	}
+	if !(upper > 0) || math.IsInf(upper, 0) {
+		return 0, nil, 0, false
+	}
+	candidates := []float64{upper, qtyLow, 0}
+	for i := 0; i < n; i++ {
+		lo, _ := LegNetQtyBounds(in.Platforms[i], i < len(in.LegBuyYes) && in.LegBuyYes[i], in.BestAsks[i], in.AmountLimits)
+		candidates = append(candidates, lo)
+	}
+	bestProfit := -math.Inf(1)
+	var bestQ float64
+	var best []float64
+	var bestCost float64
+	for _, q := range candidates {
+		q = math.Floor(math.Min(q, upper)*100+1e-9) / 100
+		if q <= 0 {
+			continue
+		}
+		actual := make([]float64, n)
+		cost := 0.0
+		valid := true
+		for i := 0; i < n; i++ {
+			lo, hi := LegNetQtyBounds(in.Platforms[i], i < len(in.LegBuyYes) && in.LegBuyYes[i], in.BestAsks[i], in.AmountLimits)
+			actual[i] = math.Max(q, lo)
+			if actual[i] > hi+1e-8 || (!(i < len(in.PriceOnly) && in.PriceOnly[i]) && actual[i] > in.AskSizes[i]+1e-8) {
+				valid = false
+				break
+			}
+			cost += actual[i] * in.LegCosts[i]
+		}
+		if !valid {
+			continue
+		}
+		profit := in.PayoutMultiplier*q - cost
+		if profit > bestProfit+1e-9 {
+			bestProfit, bestQ, best, bestCost = profit, q, actual, cost
+		}
+	}
+	return bestQ, best, bestCost, bestQ > 0 && bestProfit > 1e-8
 }
 
 // fbPolyShortDepthQty allows only a bounded POLY depth shortage. FB still
@@ -234,6 +326,13 @@ func fbPolyShortDepthQty(in OrderSizeCheckInput, fbQty, availableQty float64) fl
 		return 0
 	}
 	return availableQty
+}
+
+func (r OrderSizeCheckResult) qtyForLeg(index int, platform string, commonQty float64) float64 {
+	if index >= 0 && index < len(r.LegQty) && r.LegQty[index] > 0 {
+		return r.LegQty[index]
+	}
+	return r.qtyForPlatform(platform, commonQty)
 }
 
 func (r OrderSizeCheckResult) qtyForPlatform(platform string, commonQty float64) float64 {
