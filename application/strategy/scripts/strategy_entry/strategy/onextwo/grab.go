@@ -340,43 +340,44 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.qtyAt(i), uint8(i+1))
 		sends[i], fills[i], errs[i] = res, res.Fill, err
 	}
-
-	// A triple can include two FB selections. Only confirmed fills allow
-	// the next leg to proceed. Keep side numbers in their original order.
-	for i := 0; i < pick.count(); i++ {
-		if !strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) {
-			continue
+	parallel := func(indices []int) {
+		var wg sync.WaitGroup
+		for _, i := range indices {
+			i := i
+			wg.Add(1)
+			go func() { defer wg.Done(); sendOne(i) }()
 		}
-		sendOne(i)
+		wg.Wait()
+	}
+	fb, poly, other := make([]int, 0, pick.count()), make([]int, 0, pick.count()), make([]int, 0, pick.count())
+	for i := 0; i < pick.count(); i++ {
+		switch {
+		case strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB):
+			fb = append(fb, i)
+		case strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket):
+			poly = append(poly, i)
+		default:
+			other = append(other, i)
+		}
+	}
+	// All FB legs of this opportunity are submitted concurrently. POLY is
+	// held back until every FB leg has a confirmed full fill.
+	parallel(fb)
+	for _, i := range fb {
 		if !sends[i].FBConfirmed(errs[i], pick.qtyAt(i)) {
-			for j := 0; j < pick.count(); j++ {
-				if j > i || !strings.EqualFold(pick.Legs[j].Platform, appcommon.PlatformFB) {
-					errs[j] = fmt.Errorf("not sent: FB leg %d not confirmed filled", i+1)
-				}
+			for _, j := range poly {
+				errs[j] = fmt.Errorf("not sent: FB legs not confirmed filled")
+			}
+			for _, j := range other {
+				errs[j] = fmt.Errorf("not sent: FB legs not confirmed filled")
 			}
 			return
 		}
 	}
-	for i := 0; i < pick.count(); i++ {
-		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
-			sendOne(i)
-		}
-	}
-
-	// Preserve parallelism for any non-Poly legs, but only after FB succeeds.
-	var wg sync.WaitGroup
-	for i := 0; i < pick.count(); i++ {
-		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformFB) || strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) {
-			continue
-		}
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sendOne(i)
-		}()
-	}
-	wg.Wait()
+	// Multiple POLY legs are independent after the FB barrier and are sent
+	// concurrently to reduce the chance of losing the second book level.
+	parallel(poly)
+	parallel(other)
 	return fills, errs, sends
 }
 

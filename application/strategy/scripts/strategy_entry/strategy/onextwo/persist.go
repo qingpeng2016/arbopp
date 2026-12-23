@@ -2,6 +2,7 @@ package onextwo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -413,6 +414,20 @@ func tripleLegFields(d persistDeps, pick TriplePick, snaps [3]watchgroup.LegPers
 	return
 }
 
+func legTimeListJSON(base string, sideNo uint8, timing watchgroup.LegTiming) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(base), &m) != nil || m == nil {
+		m = map[string]any{}
+	}
+	m["leg_no"] = sideNo
+	m["leg_timing"] = map[string]int64{"pre_api_ms": timing.PreAPIMS, "exchange_ms": timing.ExchangeMS, "known_ms": timing.KnownMS}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return base
+	}
+	return string(b)
+}
+
 func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeListJSON string, hit GrabHit, sentAt time.Time) []*persistententity.ArbBinaryOrder {
 	pick := hit.Pick
 	out := make([]*persistententity.ArbBinaryOrder, 0, 3)
@@ -430,7 +445,8 @@ func liveOrdersForHit(d yesno.PersistGrab, strategyType, mapKey, arbOppNo, timeL
 		if i < len(hit.Sends) {
 			send = hit.Sends[i]
 		}
-		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.qtyAt(i), px, fill, sendErr, send); o != nil {
+		perLegTime := legTimeListJSON(timeListJSON, uint8(i+1), send.Timing)
+		if o := yesno.OrderForSide(d, strategyType, 0, mapKey, arbOppNo, perLegTime, sentAt, uint8(i+1), leg, pick.buyYesAt(i), pick.qtyAt(i), px, fill, sendErr, send); o != nil {
 			out = append(out, o)
 		}
 	}

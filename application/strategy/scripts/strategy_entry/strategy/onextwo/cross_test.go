@@ -180,6 +180,15 @@ func TestCrossDirectionsSurviveSourcePersistence(t *testing.T) {
 			}
 			for i, o := range rows {
 				o.ID = uint(i + 1)
+				var timeline struct {
+					LegNo  uint8 `json:"leg_no"`
+					Timing struct {
+						Pre int64 `json:"pre_api_ms"`
+					} `json:"leg_timing"`
+				}
+				if json.Unmarshal([]byte(o.TimeList), &timeline) != nil || timeline.LegNo != uint8(i+1) {
+					t.Fatalf("missing per-leg timeline %s", o.TimeList)
+				}
 				if !o.RepairSource() || o.SideNo != uint8(i+1) || (o.Side == "YES") != p.buyYesAt(i) {
 					t.Fatalf("bad source %s leg %d", p.Kind, i)
 				}
