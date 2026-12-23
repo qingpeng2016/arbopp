@@ -32,6 +32,14 @@ func TestArbQtyFromPickTopSizes(t *testing.T) {
 	}
 }
 
+func TestBinaryPickProfitUsesCalculatedQtyForPriceOnlyLeg(t *testing.T) {
+	p := FilledPick{Qty: 12.5, TopSizes: [2]float64{0, 80}}
+	qty, profit := binaryPickProfit(p, 0.04, Side{}, Side{}, false, false)
+	if qty.InexactFloat64() != 12.5 || profit.InexactFloat64() != 0.5 {
+		t.Fatalf("qty=%v profit=%v want 12.5 and 0.5", qty, profit)
+	}
+}
+
 func TestOrderSharesAndFillToNetRoundTrip(t *testing.T) {
 	const netQty = 10.0
 	pred := ExecSide{

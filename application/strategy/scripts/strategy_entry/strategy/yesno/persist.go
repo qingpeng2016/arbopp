@@ -771,7 +771,13 @@ func legAskPrices(_ GrabHit, a, b ExecSide, aYes, bYes bool, aPx, bPx float64) (
 }
 
 func binaryPickProfit(pick FilledPick, profitSpace float64, _ Side, _ Side, _, _ bool) (decimal.Decimal, decimal.Decimal) {
-	q := arbQtyFromPick(pick)
+	// Qty is the quantity selected by the same amount/depth checks used by the
+	// order path. FB quotes are price-only, so their raw top size can be zero
+	// even when the calculated order quantity is valid.
+	q := pick.Qty
+	if q <= 0 {
+		q = arbQtyFromPick(pick)
+	}
 	if q <= 0 {
 		return decimal.Zero, decimal.Zero
 	}
