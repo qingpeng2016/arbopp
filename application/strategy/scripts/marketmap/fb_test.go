@@ -128,6 +128,25 @@ func TestFBSameFixtureLooseNames(t *testing.T) {
 	}
 }
 
+func TestFBSameFixtureBasketballNicknames(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	row := func(platform, name string) *entity.Market {
+		return &entity.Market{
+			Platform: platform, Name: ptr(name), EventStartTime: ptr("2026-12-24 03:00:00"),
+			Category: ptr("Sports"), SubCategory: ptr("Basketball"), CompetitionEn: ptr("NBA"),
+		}
+	}
+	for _, pair := range [][2]string{
+		{"Los Angeles Lakers vs Denver Nuggets", "Nuggets vs. Lakers"},
+		{"LA Clippers vs Golden State Warriors", "Warriors vs. Clippers"},
+		{"Sacramento Kings vs Dallas Mavericks", "Mavericks vs. Kings"},
+	} {
+		if !fbSameFixture(row("FB", pair[0]), row("POLYMARKET", pair[1])) {
+			t.Fatalf("NBA nicknames did not match %q / %q", pair[0], pair[1])
+		}
+	}
+}
+
 func TestMatchFBFixturesWithinAlignedLeague(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	start := "2026-12-15 20:00:00"

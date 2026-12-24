@@ -157,9 +157,25 @@ func fbSameFixture(a, b *persistententity.Market) bool {
 	if !oka || !okb || ka.scope != kb.scope || !fbKickoffClose(ka.start, kb.start) {
 		return false
 	}
-	direct := fbSideCompatible(ka.teams[0], kb.teams[0]) && fbSideCompatible(ka.teams[1], kb.teams[1])
-	swap := fbSideCompatible(ka.teams[0], kb.teams[1]) && fbSideCompatible(ka.teams[1], kb.teams[0])
+	direct := fbFixtureSideCompatible(ka.teams[0], kb.teams[0], a, b) && fbFixtureSideCompatible(ka.teams[1], kb.teams[1], a, b)
+	swap := fbFixtureSideCompatible(ka.teams[0], kb.teams[1], a, b) && fbFixtureSideCompatible(ka.teams[1], kb.teams[0], a, b)
 	return direct || swap
+}
+
+func fbFixtureSideCompatible(a, b string, left, right *persistententity.Market) bool {
+	if fbSideCompatible(a, b) {
+		return true
+	}
+	if left == nil || right == nil || left.SubCategory == nil || right.SubCategory == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(*left.SubCategory), "Basketball") ||
+		!strings.EqualFold(strings.TrimSpace(*right.SubCategory), "Basketball") {
+		return false
+	}
+	// Basketball feeds commonly use the nickname on Polymarket and the full
+	// city-plus-nickname on FB, such as "Lakers" and "Los Angeles Lakers".
+	return teamNameSuffixMatch(a, b)
 }
 
 func fbKickoffClose(a, b int64) bool {
