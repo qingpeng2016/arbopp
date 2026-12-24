@@ -147,6 +147,25 @@ func (s *Sync) notifyPendingByArbOppNo(ctx context.Context, mismatch float64) in
 		if len(orders) == 0 || !allOrdersTerminal(orders) {
 			continue
 		}
+		// Repair rows share the source opportunity number so the original
+		// result notification cannot be allowed to consume their notify flag.
+		// Emit each terminal repair result independently before evaluating the
+		// original opportunity rows.
+		for _, o := range orders {
+			if o == nil || o.NotifySent != 0 || o.StrategyType != persistententity.StrategyTypeLegRepair {
+				continue
+			}
+			if err := s.notifyRepairOrder(ctx, o); err != nil {
+				notification.SendErrorLog(ctx, "order_fill_sync-repair-notify", zap.String("arb_opp_no", no), zap.Error(err))
+				continue
+			}
+			if err := s.orderRepo.MarkNotifySentByID(ctx, o.ID); err != nil {
+				notification.SendErrorLog(ctx, "order_fill_sync-repair-notify-mark", zap.Uint("id", o.ID), zap.Error(err))
+				continue
+			}
+			o.NotifySent = 1
+			sent++
+		}
 		if len(orders) < 2 {
 			if o := orders[0]; (o.StrategyType == "RISK_REPAIR" || o.StrategyType == persistententity.StrategyTypeLegRepair) && o.NotifySent == 0 {
 				if err := s.notifyRepairOrder(ctx, o); err != nil {

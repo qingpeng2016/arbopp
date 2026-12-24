@@ -379,7 +379,16 @@ func (r *ArbBinaryOrderImpl) MarkNotifySentByArbOppNo(ctx context.Context, arbOp
 		return nil
 	}
 	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
-		Where("arb_opp_no = ?", arbOppNo).
+		Where("arb_opp_no = ? AND strategy_type <> ?", arbOppNo, entity.StrategyTypeLegRepair).
+		Update("notify_sent", 1).Error
+}
+
+func (r *ArbBinaryOrderImpl) MarkNotifySentByID(ctx context.Context, id uint) error {
+	if id == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("id = ?", id).
 		Update("notify_sent", 1).Error
 }
 
