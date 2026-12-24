@@ -40,10 +40,14 @@ func FBStrategyOutcomeKey(fixtureName, mapKey string, selection int, peers []per
 		competition := ""
 		if peer.CompetitionEn != nil {
 			competition = *peer.CompetitionEn
+		} else if peer.Competition != nil {
+			// Some synced Polymarket rows carry only the display competition.
+			// It is still enough to classify NBA and other basketball rows.
+			competition = *peer.Competition
 		}
 		polyName := fbScopedTeamName(fbTeamName(foldFixtureName(p.OutcomeTeam)), competition)
-		matchWanted := fbOutcomeSideMatch(fbScopedTeamName(wanted, competition), wantedNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
-		matchOther := fbOutcomeSideMatch(fbScopedTeamName(other, competition), otherNorm, polyName, p.OutcomeTeam, p.OutcomeNorm)
+		matchWanted := fbOutcomeSideMatch(fbScopedTeamName(wanted, competition), wantedNorm, polyName, p.OutcomeTeam, p.OutcomeNorm, competition)
+		matchOther := fbOutcomeSideMatch(fbScopedTeamName(other, competition), otherNorm, polyName, p.OutcomeTeam, p.OutcomeNorm, competition)
 		if matchWanted && matchOther {
 			return ""
 		}
@@ -61,12 +65,34 @@ func FBStrategyOutcomeKey(fixtureName, mapKey string, selection int, peers []per
 
 // fbOutcomeSideMatch uses the same loose team rule as fixture mapping, and keeps
 // the old exact-norm fallback so already aligned names stay aligned.
-func fbOutcomeSideMatch(fbName, fbNorm, polyName, polyTeam, polyNorm string) bool {
+func fbOutcomeSideMatch(fbName, fbNorm, polyName, polyTeam, polyNorm, competition string) bool {
 	if fbSideCompatible(fbName, polyName) {
+		return true
+	}
+	// Basketball moneyline titles on Polymarket often abbreviate the team to
+	// its nickname, for example "Mavericks vs. Kings" while FB uses
+	// "Dallas Mavericks".  Treat a complete token suffix as the same side.
+	// The boundary and four-character guard keep short generic fragments from
+	// creating a false match.
+	if isBasketballCompetition(competition) && teamNameSuffixMatch(fbName, polyName) {
 		return true
 	}
 	if fbNorm == "" {
 		return false
 	}
 	return fbNorm == polyNorm || fbNorm == canonicalOutcomeNorm(appcommon.PlatformFB, foldFixtureName(polyTeam), "")
+}
+
+func isBasketballCompetition(competition string) bool {
+	c := strings.ToLower(strings.TrimSpace(competition))
+	return strings.Contains(c, "nba") || strings.Contains(c, "wnba") || strings.Contains(c, "basketball") || strings.Contains(c, "ncaa") || strings.Contains(c, "euroleague")
+}
+
+func teamNameSuffixMatch(a, b string) bool {
+	a = strings.TrimSpace(strings.ToLower(a))
+	b = strings.TrimSpace(strings.ToLower(b))
+	if len(a) < 4 || len(b) < 4 || a == b {
+		return a == b && len(a) >= 4
+	}
+	return strings.HasSuffix(a, " "+b) || strings.HasSuffix(b, " "+a)
 }

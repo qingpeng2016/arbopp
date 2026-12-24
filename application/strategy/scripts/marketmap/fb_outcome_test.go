@@ -101,6 +101,20 @@ func TestFBStrategyOutcomeKeyLooseNames(t *testing.T) {
 	}
 }
 
+func TestFBStrategyOutcomeKeyNBAAbbreviatedNickname(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	peers := []entity.MarketOutcome{{
+		Platform: "POLYMARKET", OutcomeType: "moneyline",
+		OutcomeName: ptr("Mavericks vs. Kings"),
+		Slug:        ptr("nba-dal-sac-2026-12-23"),
+		Competition: ptr("NBA"),
+	}}
+	key := "v1|NBA|nba-dal-sac-2026-12-23"
+	if got := FBStrategyOutcomeKey("Sacramento Kings vs Dallas Mavericks", key, 2, peers); got != key+"|mavericks" {
+		t.Fatalf("NBA nickname key = %q", got)
+	}
+}
+
 func TestFBStrategyOutcomeKeyRejectsWrongSide(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	peers := []entity.MarketOutcome{
