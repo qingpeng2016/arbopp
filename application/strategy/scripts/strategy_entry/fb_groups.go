@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
@@ -13,13 +14,17 @@ import (
 )
 
 func loadGroupOutcomes(ctx context.Context, repo persistentrepo.MarketOutcomeRepo, fixtures map[uint]persistententity.Market, keys map[string]struct{}) ([]persistententity.MarketOutcome, error) {
-	legacy, fb := make([]uint, 0, len(fixtures)), []uint{}
+	legacy, fbFootball, fbBasketball := make([]uint, 0, len(fixtures)), []uint{}, []uint{}
 	for id, fx := range fixtures {
 		if _, ok := keys[deref(fx.MapKey)]; !ok {
 			continue
 		}
 		if fx.Platform == appcommon.PlatformFB {
-			fb = append(fb, id)
+			if strings.EqualFold(deref(fx.SubCategory), "Basketball") {
+				fbBasketball = append(fbBasketball, id)
+			} else {
+				fbFootball = append(fbFootball, id)
+			}
 		} else {
 			legacy = append(legacy, id)
 		}
@@ -32,17 +37,31 @@ func loadGroupOutcomes(ctx context.Context, repo persistentrepo.MarketOutcomeRep
 		}
 		rows = part
 	}
-	if len(fb) > 0 {
-		// FB sync stores all plays in fb_odds. Load only regular-time soccer 1X2 for the watch.
+	loadFBMoneyline := func(ids []uint, marketType, period int) ([]persistententity.MarketOutcome, error) {
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		// FB sync stores every play in fb_odds. Keep only regular-time moneyline
+		// for the strategy. Football and basketball use different FB market IDs.
 		const cfg = "IF(JSON_VALID(config), config, '{}')"
 		_, part, err := repo.List(ctx, nil, map[string]interface{}{
-			"market_row_id IN ?": fb, "platform = ?": appcommon.PlatformFB, "outcome_type = ?": "fb_odds",
-			"JSON_EXTRACT(" + cfg + ", '$.market_type') = ?": 1005,
-			"JSON_EXTRACT(" + cfg + ", '$.period') = ?":      1001,
+			"market_row_id IN ?": ids, "platform = ?": appcommon.PlatformFB, "outcome_type = ?": "fb_odds",
+			"JSON_EXTRACT(" + cfg + ", '$.market_type') = ?": marketType,
+			"JSON_EXTRACT(" + cfg + ", '$.period') = ?":      period,
 		}, "id asc", "")
 		if err != nil {
 			return nil, err
 		}
+		return part, nil
+	}
+	if part, err := loadFBMoneyline(fbFootball, 1005, 1001); err != nil {
+		return nil, err
+	} else {
+		rows = append(rows, part...)
+	}
+	if part, err := loadFBMoneyline(fbBasketball, 3004, 3001); err != nil {
+		return nil, err
+	} else {
 		rows = append(rows, part...)
 	}
 	return rows, nil
@@ -62,7 +81,8 @@ func fbSelection(oc *persistententity.MarketOutcome) (httpentity.FBSelection, bo
 		UnavailableReason string `json:"unavailable_reason"`
 	}
 	if json.Unmarshal([]byte(*oc.Config), &c) != nil || c.MatchID <= 0 || c.MarketID <= 0 ||
-		c.MarketType != 1005 || c.Period != 1001 || c.Selection < 1 || c.Selection > 3 ||
+		!((c.MarketType == 1005 && c.Period == 1001) || (c.MarketType == 3004 && c.Period == 3001)) ||
+		c.Selection < 1 || c.Selection > 3 ||
 		c.Line != "" || c.UnavailableReason == "missing_from_snapshot" {
 		return httpentity.FBSelection{}, false
 	}

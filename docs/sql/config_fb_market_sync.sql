@@ -97,3 +97,18 @@ ON DUPLICATE KEY UPDATE
   concurrency = 1,
   config_json = JSON_SET(COALESCE(NULLIF(config_json, ''), '{"sport_id":1,"match_types":[3,4],"items":[]}'),
              '$.league_aliases', CAST(@fb_football_league_aliases AS JSON));
+
+-- FB Basketball/NBA market_sync。FB sport_id=3，NBA league_id=11274。
+-- 仅同步 NBA，包含滚球、今日和早盘，便于与 POLYMARKET NBA 场次对齐。
+INSERT INTO market_category
+  (sport_cn, sub_category, platform, concurrency, config_json, outcome_types_json, sort_no, is_enabled)
+VALUES
+  ('篮球', 'Basketball', 'FB', 2,
+   '{"sport_id":3,"match_types":[1,3,4],"items":[{"league_id":11274,"name":"NBA","name_en":"NBA"}]}',
+   '[]', 2, 1)
+ON DUPLICATE KEY UPDATE
+  concurrency = 2,
+  config_json = VALUES(config_json),
+  outcome_types_json = VALUES(outcome_types_json),
+  sort_no = VALUES(sort_no),
+  is_enabled = 1;
