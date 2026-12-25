@@ -17,7 +17,7 @@ import (
 const (
 	thresholdWatchCategories = "strategy_watch_categories"
 	legacyWatchSubCategories = "strategy_watch_sub_categories"
-	// config_strategy.strategy_entry.watch_categories。空=全部；逗号分隔 category 或 sub_category。
+	// 旧 config_strategy.strategy_entry.watch_categories 的兼容 key。
 	configKeyWatchCategories = "watch_categories"
 )
 
@@ -98,13 +98,25 @@ func legacyWatchCategoryValues(row persistententity.ConfigStrategyThreshold) []s
 	return values
 }
 
-// loadWatchCategoryNames 读 config_strategy.strategy_entry.watch_categories。
-// 没有这行、未启用、或值为空，都表示不限制分类。
-func loadWatchCategoryNames(ctx context.Context, repo persistentrepo.ConfigStrategyRepo) (map[string]struct{}, error) {
-	if repo == nil {
+// loadWatchCategoryNames 读 config_strategy_threshold.strategy_watch_categories。
+// 旧 config_strategy 仅作为没有迁移行时的兼容兜底，运行配置以 thresholdRepo 为准。
+func loadWatchCategoryNames(ctx context.Context, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo, legacyRepo persistentrepo.ConfigStrategyRepo) (map[string]struct{}, error) {
+	if thresholdRepo != nil {
+		// The structured strategy_watch_categories row is consumed by
+		// loadWatchCategoryFilter. This optional legacy row is only for old
+		// comma-separated values that were migrated without changing shape.
+		row, err := readWatchCategoryConfig(ctx, thresholdRepo, "legacy.strategy_entry.watch_categories")
+		if err != nil {
+			return nil, err
+		}
+		if row.Status == 1 && strings.TrimSpace(deref(row.ConfigText)) != "" {
+			return parseWatchCategoryNames(deref(row.ConfigText))
+		}
+	}
+	if legacyRepo == nil {
 		return nil, nil
 	}
-	row, err := repo.FindOne(ctx, nil, map[string]interface{}{
+	row, err := legacyRepo.FindOne(ctx, nil, map[string]interface{}{
 		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
 		"item_key = ?":   configKeyWatchCategories,
 		"is_enabled = ?": 1,

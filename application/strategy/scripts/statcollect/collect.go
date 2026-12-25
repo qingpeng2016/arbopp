@@ -143,8 +143,8 @@ func (c *Collect) Run(ctx context.Context) {
 		notification.SendErrorLog(ctx, "stat_collect-market_running_count-failed", zap.Error(preErr))
 		preRunnable = preEventRunnableStat{}
 	}
-	preMins := strategyentry.LoadPreEventScanMinutes(ctx, c.configStrategyRepo)
-	endMins := strategyentry.LoadEndEventScanMinutes(ctx, c.configStrategyRepo)
+	preMins := strategyentry.LoadPreEventScanMinutes(ctx, c.thresholdRepo)
+	endMins := strategyentry.LoadEndEventScanMinutes(ctx, c.thresholdRepo)
 	audit := mapKeyAudit{
 		Watchable:           int64(watchCounts.Watchable),
 		Matched:             int64(watchCounts.Matched),
@@ -379,8 +379,8 @@ func (c *Collect) countPreEventRunnableGroups(ctx context.Context) (preEventRunn
 	if err != nil {
 		return empty, err
 	}
-	preMins := strategyentry.LoadPreEventScanMinutes(ctx, c.configStrategyRepo)
-	endMins := strategyentry.LoadEndEventScanMinutes(ctx, c.configStrategyRepo)
+	preMins := strategyentry.LoadPreEventScanMinutes(ctx, c.thresholdRepo)
+	endMins := strategyentry.LoadEndEventScanMinutes(ctx, c.thresholdRepo)
 	empty.DescriptionJSON = preEventRunnableDescJSON(preMins, endMins, nil)
 	if len(fixtures) == 0 {
 		return empty, nil

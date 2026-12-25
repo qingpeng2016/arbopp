@@ -10,11 +10,11 @@ import (
 )
 
 // LoadVerifiedFixtures 按 watch_map_keys 加载各 map_key 下 status=ACTIVE 且 platform IN (ACTIVE 平台) 的场次。
-func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, cfgRepo persistentrepo.ConfigStrategyRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
+func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
 	if repo == nil {
 		return map[uint]persistententity.Market{}, nil
 	}
-	keys := watchMapKeysFromConfig(ctx, cfgRepo)
+	keys := watchMapKeysFromConfig(ctx, thresholdRepo)
 	if len(keys) == 0 {
 		return map[uint]persistententity.Market{}, nil
 	}
@@ -51,7 +51,7 @@ func LoadVerifiedFixtures(ctx context.Context, repo persistentrepo.MarketRepo, c
 }
 
 // LoadVerifiedFixturesNew 供策略和统计使用，取 ACTIVE 平台下已核对的场次。FB 当前只同步欧赔。
-func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo, _ persistentrepo.ConfigStrategyRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
+func LoadVerifiedFixturesNew(ctx context.Context, repo persistentrepo.MarketRepo, _ persistentrepo.ConfigStrategyThresholdRepo, platformRepo persistentrepo.PlatformRepo) (map[uint]persistententity.Market, error) {
 	return LoadVerifiedFixturesForStrategy(ctx, repo, platformRepo, false)
 }
 
@@ -153,19 +153,21 @@ func MapKeyGroupRunnable(rows []persistententity.Market) bool {
 	return MapKeyHasTwoPlatforms(rows)
 }
 
-func watchMapKeysFromConfig(ctx context.Context, cfgRepo persistentrepo.ConfigStrategyRepo) []string {
-	if cfgRepo == nil {
+func watchMapKeysFromConfig(ctx context.Context, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo) []string {
+	if thresholdRepo == nil {
 		return nil
 	}
-	row, err := cfgRepo.FindOne(ctx, nil, map[string]interface{}{
-		"group_name = ?": ConfigGroupStrategyEntry,
-		"item_key = ?":   ConfigKeyWatchMapKeys,
-		"is_enabled = ?": 1,
+	row, err := thresholdRepo.FindOne(ctx, nil, map[string]interface{}{
+		"config_key = ?": "legacy.strategy_entry.watch_map_keys",
+		"status = ?":     1,
 	}, "")
 	if err != nil {
 		return nil
 	}
-	return ParseWatchMapKeys(row.ItemValue)
+	if row.ConfigText == nil {
+		return nil
+	}
+	return ParseWatchMapKeys(*row.ConfigText)
 }
 
 // FilterOutcomesUnderVerifiedFixtures 保留父场次已核对且 map_key 非空的 ACTIVE 盘口。

@@ -865,8 +865,8 @@ func (e *Entry) flushMarketRunningCountStrategy(ctx context.Context, wantByKey m
 	}
 	entrystat.FlushMarketRunningCountStrategy(ctx, entrystat.MarketRunningOpts{
 		StatRepo:            e.statRepo,
-		PreEventScanMinutes: LoadPreEventScanMinutes(ctx, e.configStrategyRepo),
-		EndEventScanMinutes: LoadEndEventScanMinutes(ctx, e.configStrategyRepo),
+		PreEventScanMinutes: LoadPreEventScanMinutes(ctx, e.thresholdRepo),
+		EndEventScanMinutes: LoadEndEventScanMinutes(ctx, e.thresholdRepo),
 		Groups:              e.runningMarketGroupsForStat(wantByKey),
 	})
 }

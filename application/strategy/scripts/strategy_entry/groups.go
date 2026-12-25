@@ -58,6 +58,10 @@ const (
 	thresholdEnableHalf2Leg      = "strategy.enable_one_x2_vs_half_spread_2leg"
 	thresholdEnableHalf3Leg      = "strategy.enable_one_x2_vs_half_spread_3leg"
 	thresholdEnableNoHalf3Leg    = "strategy.enable_one_x2_no_vs_half_spread_3leg"
+	thresholdLegacyMaxGroups     = "legacy.strategy_entry.max_groups"
+	thresholdLegacyPreEvent      = "legacy.strategy_entry.pre_event_scan_minutes"
+	thresholdLegacyEndEvent      = "legacy.strategy_entry.end_event_scan_minutes"
+	thresholdLegacyWsStagger     = "legacy.strategy_entry.ws_connect_stagger_ms"
 	defaultMaxCost               = 0.95
 	defaultFBPolySerialMaxCost   = 1.01
 	default1X2YesMax             = 0.95
@@ -70,9 +74,7 @@ const (
 	defaultKalshiSports          = 0.07
 	defaultPredictSports         = 0.02
 	defaultSxbetSports           = 0.01
-	configKeyPreEventScanMinutes = "pre_event_scan_minutes"
 	defaultPreEventScanMinutes   = 30
-	configKeyEndEventScanMinutes = "end_event_scan_minutes"
 	defaultEndEventScanMinutes   = 180
 )
 
@@ -351,74 +353,67 @@ type group struct {
 	FBOutcomeKeys  map[uint]string
 }
 
-// LoadMaxGroups 读 config_strategy.strategy_entry.max_groups（与实盘一致）。
-func LoadMaxGroups(ctx context.Context, configStrategyRepo persistentrepo.ConfigStrategyRepo) int {
-	if configStrategyRepo == nil {
+// LoadMaxGroups 读 config_strategy_threshold 中迁移后的 strategy_entry 配置。
+func LoadMaxGroups(ctx context.Context, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo) int {
+	if thresholdRepo == nil {
 		return defaultMaxGroups
 	}
-	cfg, err := configStrategyRepo.FindOne(ctx, nil, map[string]interface{}{
-		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
-		"item_key = ?":   marketmap.ConfigKeyMaxGroups,
-		"is_enabled = ?": 1,
+	row, err := thresholdRepo.FindOne(ctx, nil, map[string]interface{}{
+		"config_key = ?": thresholdLegacyMaxGroups,
+		"status = ?":     1,
 	}, "")
 	if err != nil {
-		if err != gorm.ErrRecordNotFound {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			notification.SendErrorLog(ctx, "strategy_entry-max-groups-read-failed", zap.Error(err))
 		}
 		return defaultMaxGroups
 	}
-	return marketmap.ParseMaxGroups(cfg.ItemValue, defaultMaxGroups)
+	return parseThresholdInt(row, defaultMaxGroups, true)
 }
 
-// loadMaxGroups 读 config_strategy.strategy_entry.max_groups。
+// loadMaxGroups 读 config_strategy_threshold 中迁移后的 max_groups。
 func (e *Entry) loadMaxGroups(ctx context.Context) int {
-	return LoadMaxGroups(ctx, e.configStrategyRepo)
+	return LoadMaxGroups(ctx, e.thresholdRepo)
 }
 
-// LoadPreEventScanMinutes 读 config_strategy.strategy_entry.pre_event_scan_minutes。
-func LoadPreEventScanMinutes(ctx context.Context, configStrategyRepo persistentrepo.ConfigStrategyRepo) int {
-	preEventScanMinutes := defaultPreEventScanMinutes
-	if configStrategyRepo == nil {
-		return preEventScanMinutes
+// LoadPreEventScanMinutes 读 config_strategy_threshold 中迁移后的赛前扫描窗口。
+func LoadPreEventScanMinutes(ctx context.Context, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo) int {
+	return loadScanMinutes(ctx, thresholdRepo, thresholdLegacyPreEvent, defaultPreEventScanMinutes)
+}
+
+// LoadEndEventScanMinutes 读 config_strategy_threshold 中迁移后的赛后扫描窗口。
+func LoadEndEventScanMinutes(ctx context.Context, thresholdRepo persistentrepo.ConfigStrategyThresholdRepo) int {
+	return loadScanMinutes(ctx, thresholdRepo, thresholdLegacyEndEvent, defaultEndEventScanMinutes)
+}
+
+func loadScanMinutes(ctx context.Context, repo persistentrepo.ConfigStrategyThresholdRepo, key string, fallback int) int {
+	if repo == nil {
+		return fallback
 	}
-	cfg, err := configStrategyRepo.FindOne(ctx, nil, map[string]interface{}{
-		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
-		"item_key = ?":   configKeyPreEventScanMinutes,
-		"is_enabled = ?": 1,
+	row, err := repo.FindOne(ctx, nil, map[string]interface{}{
+		"config_key = ?": key,
+		"status = ?":     1,
 	}, "")
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			notification.SendErrorLog(ctx, "strategy_entry-pre-event-scan-minutes-read-failed", zap.Error(err))
+			notification.SendErrorLog(ctx, "strategy_entry-scan-window-read-failed", zap.String("config_key", key), zap.Error(err))
 		}
-		return preEventScanMinutes
+		return fallback
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(cfg.ItemValue))
-	if err != nil {
-		return preEventScanMinutes
-	}
-	return n
+	return parseThresholdInt(row, fallback, false)
 }
 
-// LoadEndEventScanMinutes 读 config_strategy.strategy_entry.end_event_scan_minutes。
-func LoadEndEventScanMinutes(ctx context.Context, configStrategyRepo persistentrepo.ConfigStrategyRepo) int {
-	endEventScanMinutes := defaultEndEventScanMinutes
-	if configStrategyRepo == nil {
-		return endEventScanMinutes
-	}
-	cfg, err := configStrategyRepo.FindOne(ctx, nil, map[string]interface{}{
-		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
-		"item_key = ?":   configKeyEndEventScanMinutes,
-		"is_enabled = ?": 1,
-	}, "")
-	if err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			notification.SendErrorLog(ctx, "strategy_entry-end-event-scan-minutes-read-failed", zap.Error(err))
+func parseThresholdInt(row persistententity.ConfigStrategyThreshold, fallback int, positiveOnly bool) int {
+	raw := strings.TrimSpace(row.ConfigValue.String())
+	if raw == "" || raw == "0" {
+		if !positiveOnly {
+			return 0
 		}
-		return endEventScanMinutes
+		return fallback
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(cfg.ItemValue))
-	if err != nil {
-		return endEventScanMinutes
+	n, err := strconv.Atoi(raw)
+	if err != nil || (positiveOnly && n <= 0) || n < 0 {
+		return fallback
 	}
 	return n
 }
@@ -439,14 +434,16 @@ func CountWatchGroups(ctx context.Context, d WatchGroupDeps) (WatchGroupCounts, 
 	return WatchGroupCounts{
 		Matched:   matched,
 		Watchable: len(list),
-		MaxGroups: LoadMaxGroups(ctx, d.ConfigStrategyRepo),
+		MaxGroups: LoadMaxGroups(ctx, d.ThresholdRepo),
 	}, nil
 }
 
 // WatchGroupDeps loadGroups 所需仓储。
 type WatchGroupDeps struct {
-	MarketRepo         persistentrepo.MarketRepo
-	OutcomeRepo        persistentrepo.MarketOutcomeRepo
+	MarketRepo  persistentrepo.MarketRepo
+	OutcomeRepo persistentrepo.MarketOutcomeRepo
+	// ConfigStrategyRepo is retained only for source compatibility with old callers.
+	// Runtime configuration is read from ThresholdRepo.
 	ConfigStrategyRepo persistentrepo.ConfigStrategyRepo
 	PlatformRepo       persistentrepo.PlatformRepo
 	ThresholdRepo      persistentrepo.ConfigStrategyThresholdRepo
@@ -548,16 +545,15 @@ func runnableKeysFromFixtures(ctx context.Context, fixtures map[uint]persistente
 	return runnableKeys
 }
 
-// loadWsStagger 读 config_strategy.strategy_entry.ws_connect_stagger_ms（毫秒）。
+// loadWsStagger 读 config_strategy_threshold 中迁移后的 WS 错峰配置（毫秒）。
 func (e *Entry) loadWsStagger(ctx context.Context) marketmap.WsStaggerMs {
 	def := marketmap.WsStaggerMs{MinMs: marketmap.DefaultWsStaggerMinMs, MaxMs: marketmap.DefaultWsStaggerMaxMs}
-	if e.configStrategyRepo == nil {
+	if e.thresholdRepo == nil {
 		return def
 	}
-	cfg, err := e.configStrategyRepo.FindOne(ctx, nil, map[string]interface{}{
-		"group_name = ?": marketmap.ConfigGroupStrategyEntry,
-		"item_key = ?":   marketmap.ConfigKeyWsConnectStaggerMs,
-		"is_enabled = ?": 1,
+	cfg, err := e.thresholdRepo.FindOne(ctx, nil, map[string]interface{}{
+		"config_key = ?": thresholdLegacyWsStagger,
+		"status = ?":     1,
 	}, "")
 	if err != nil {
 		if err != gorm.ErrRecordNotFound {
@@ -565,18 +561,17 @@ func (e *Entry) loadWsStagger(ctx context.Context) marketmap.WsStaggerMs {
 		}
 		return def
 	}
-	return marketmap.ParseWsStaggerMs(cfg.ItemValue)
+	return marketmap.ParseWsStaggerMs(deref(cfg.ConfigText))
 }
 
-// loadGroups 取出已核对场次，按成交额留下最多 max_groups 组（config_strategy）。
+// loadGroups 取出已核对场次，按成交额留下最多 max_groups 组。
 func (e *Entry) loadGroups(ctx context.Context) ([]group, int, error) {
 	d := WatchGroupDeps{
-		MarketRepo:         e.marketRepo,
-		OutcomeRepo:        e.outcomeRepo,
-		ConfigStrategyRepo: e.configStrategyRepo,
-		PlatformRepo:       e.platformRepo,
-		ThresholdRepo:      e.thresholdRepo,
-		IncludeFB:          e.fb != nil,
+		MarketRepo:    e.marketRepo,
+		OutcomeRepo:   e.outcomeRepo,
+		PlatformRepo:  e.platformRepo,
+		ThresholdRepo: e.thresholdRepo,
+		IncludeFB:     e.fb != nil,
 	}
 	return loadWatchGroups(ctx, d, true)
 }
@@ -586,7 +581,7 @@ func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) (
 	if err != nil {
 		return nil, 0, err
 	}
-	names, err := loadWatchCategoryNames(ctx, d.ConfigStrategyRepo)
+	names, err := loadWatchCategoryNames(ctx, d.ThresholdRepo, d.ConfigStrategyRepo)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -602,8 +597,8 @@ func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) (
 	if d.OutcomeRepo == nil || len(fixtures) == 0 {
 		return nil, 0, nil
 	}
-	preEventScanMinutes := LoadPreEventScanMinutes(ctx, d.ConfigStrategyRepo)
-	endEventScanMinutes := LoadEndEventScanMinutes(ctx, d.ConfigStrategyRepo)
+	preEventScanMinutes := LoadPreEventScanMinutes(ctx, d.ThresholdRepo)
+	endEventScanMinutes := LoadEndEventScanMinutes(ctx, d.ThresholdRepo)
 	runnableKeys := runnableKeysFromFixtures(ctx, fixtures, alertBadKeys, time.Now().UTC(), preEventScanMinutes, endEventScanMinutes)
 	raw, err := loadGroupOutcomes(ctx, d.OutcomeRepo, fixtures, runnableKeys)
 	if err != nil {
@@ -669,7 +664,7 @@ func loadWatchGroups(ctx context.Context, d WatchGroupDeps, alertBadKeys bool) (
 	}
 	sortGroups(list)
 	matched := len(list)
-	limit := LoadMaxGroups(ctx, d.ConfigStrategyRepo)
+	limit := LoadMaxGroups(ctx, d.ThresholdRepo)
 	if len(list) > limit {
 		list = list[:limit]
 	}
