@@ -81,12 +81,17 @@ func New(tokenURL, appBase string, client *http.Client, additionalBases ...strin
 
 func disableFBHTTP2(transport *http.Transport) {
 	transport.ForceAttemptHTTP2 = false
-	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	tlsConfig := transport.TLSClientConfig
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
 	} else {
 		tlsConfig = tlsConfig.Clone()
+	}
+	if tlsConfig.MinVersion == 0 {
+		tlsConfig.MinVersion = tls.VersionTLS12
+	}
+	if tlsConfig.MaxVersion == 0 {
+		tlsConfig.MaxVersion = tls.VersionTLS13
 	}
 	tlsConfig.NextProtos = []string{"http/1.1"}
 	transport.TLSClientConfig = tlsConfig
