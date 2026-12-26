@@ -3,6 +3,7 @@ package fb
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,16 +67,29 @@ func New(tokenURL, appBase string, client *http.Client, additionalBases ...strin
 	case nil:
 		if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
 			transport := defaultTransport.Clone()
-			transport.ForceAttemptHTTP2 = false
+			disableFBHTTP2(transport)
 			hc.Transport = transport
 		}
 	case *http.Transport:
 		transport := tr.Clone()
-		transport.ForceAttemptHTTP2 = false
+		disableFBHTTP2(transport)
 		hc.Transport = transport
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{tokenURL: token.String(), appBases: appBases, http: &hc, now: time.Now}, nil
+}
+
+func disableFBHTTP2(transport *http.Transport) {
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	tlsConfig := transport.TLSClientConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	} else {
+		tlsConfig = tlsConfig.Clone()
+	}
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	transport.TLSClientConfig = tlsConfig
 }
 
 func httpsURL(raw string) (*url.URL, error) {
