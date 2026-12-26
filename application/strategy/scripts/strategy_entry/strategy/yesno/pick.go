@@ -91,12 +91,15 @@ func (r *Runner) AllFilledPicks(group OutcomeGroup, lim Limits) (all []FilledPic
 			}
 			// 成本门槛通过即记入候选；份额是否可下由 CheckOrderSize 判定。
 			sizeInput := OrderSizeCheckInput{
-				Platforms:    []string{yes.Platform, no.Platform},
-				BestAsks:     []float64{yesAsk, noAsk},
-				AskSizes:     []float64{yesTopSz, noTopSz},
-				LegBuyYes:    []bool{true, false},
-				MaxOrderQty:  lim.MaxOrderQty,
-				AmountLimits: lim.AmountLimits,
+				Platforms:        []string{yes.Platform, no.Platform},
+				BestAsks:         []float64{yesAsk, noAsk},
+				AskSizes:         []float64{yesTopSz, noTopSz},
+				LegBuyYes:        []bool{true, false},
+				MaxOrderQty:      lim.MaxOrderQty,
+				AmountLimits:     lim.AmountLimits,
+				LegCosts:         []float64{yesCost, noCost},
+				PayoutMultiplier: 1,
+				AllowUnequalQty:  true,
 			}
 			if watchgroup.HasFB(yes.Platform, no.Platform) {
 				sizeInput.FBPolyEntryMaxShareMismatchPct = lim.FBPolyEntryMaxShareMismatchPct

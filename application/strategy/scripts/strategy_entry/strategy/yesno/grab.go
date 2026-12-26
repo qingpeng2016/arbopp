@@ -2,7 +2,6 @@ package yesno
 
 import (
 	"errors"
-	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,10 +27,10 @@ const fbMarketClosedWaitingQuote = "fb_market_closed_waiting_quote"
 
 // Fire 对 FB/Poly 先发 FB，确认成功后再发 Poly，其余组合并发发单。
 func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
-	return fire(snd, a, b, aBuyYes, bBuyYes, qty, 0, maxCombinedCost)
+	return fire(snd, a, b, aBuyYes, bBuyYes, qty, maxCombinedCost)
 }
 
-func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
+func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
 	if isFBPolyPair(a.Platform, b.Platform) {
 		fbSide, fbBuyYes, polySide, polyBuyYes := a, aBuyYes, b, bBuyYes
 		fbFirst := true
@@ -58,16 +57,16 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, plannedPolyQty,
 		// and size planner already produced the executable POLY plan, and the
 		// exchange must decide whether that order fills or rejects.
 		polyPx := SidePx(polySide.Side, polyBuyYes)
+		// The hedge quantity is the quantity FB actually confirmed.  The
+		// planner's quantity is only an entry estimate and must not cap a
+		// confirmed FB fill.  FB can round stake/payout slightly, so using the
+		// planned quantity here can leave an avoidable residual position.
 		polyQty := qty
-		if plannedPolyQty > 0 {
-			if fb.Fill > 0 {
-				polyQty = fb.Fill
-			}
-			// FAK can take partial liquidity when depth falls below the valid planned size.
-			polyQty = math.Min(polyQty, plannedPolyQty)
+		if fb.Fill > 0 {
+			polyQty = fb.Fill
 		}
 		poly, polyErr := snd.Send(polySide.Side, polyBuyYes, polyPx, polyQty)
-		if plannedPolyQty > 0 && poly.OrderedQty == 0 {
+		if poly.OrderedQty == 0 {
 			poly.OrderedQty = polyQty
 		}
 		if fbFirst {
@@ -317,7 +316,15 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				}
 				fireFn := func() {
 					snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
-					yesRes, noRes, yesErr, noErr = fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, tradePick.Qty, tradePick.SizeCheck.PolyQty, serialMaxCost(&r.w.Ops))
+					fbQty := tradePick.Qty
+					if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
+						if strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) {
+							fbQty = tradePick.SizeCheck.qtyForLeg(0, tradePick.Yes.Platform, tradePick.Qty)
+						} else {
+							fbQty = tradePick.SizeCheck.qtyForLeg(1, tradePick.No.Platform, tradePick.Qty)
+						}
+					}
+					yesRes, noRes, yesErr, noErr = fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, fbQty, serialMaxCost(&r.w.Ops))
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}

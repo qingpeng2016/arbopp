@@ -131,7 +131,26 @@ func TestFireTripleUsesFlexibleLegQuantities(t *testing.T) {
 		return watchgroup.SendResult{Fill: qty}, nil
 	}, pick)
 	sort.Float64s(got)
-	if !reflect.DeepEqual(got, []float64{8, 8, 8.68}) || errs[0] != nil || errs[1] != nil || errs[2] != nil {
+	if !reflect.DeepEqual(got, []float64{8.68, 8.68, 8.68}) || errs[0] != nil || errs[1] != nil || errs[2] != nil {
+		t.Fatalf("quantities=%v errors=%v", got, errs)
+	}
+}
+
+func TestFireTripleUsesActualFBFillForPolyHedge(t *testing.T) {
+	pick := sequencePick(appcommon.PlatformPolymarket, appcommon.PlatformFB, appcommon.PlatformPolymarket)
+	pick.QtyByLeg = [3]float64{8, 8, 8}
+	got := make(map[int]float64)
+	var mu sync.Mutex
+	_, errs, _ := fireTriple(func(index int, _ bool, _, qty float64, _ uint8) (watchgroup.SendResult, error) {
+		mu.Lock()
+		got[index] = qty
+		mu.Unlock()
+		if index == 1 {
+			return watchgroup.SendResult{Fill: 8.68}, nil
+		}
+		return watchgroup.SendResult{Fill: qty}, nil
+	}, pick)
+	if got[1] != 8 || got[0] != 8.68 || got[2] != 8.68 || errs[0] != nil || errs[1] != nil || errs[2] != nil {
 		t.Fatalf("quantities=%v errors=%v", got, errs)
 	}
 }

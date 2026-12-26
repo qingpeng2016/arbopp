@@ -504,9 +504,11 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 	}
 	arbNo := arbOppNoForHit(hit)
 	if !hit.DryRun && d.OrderRepo != nil && arbNo != "" {
+		aQty := hit.Pick.SizeCheck.qtyForLeg(0, a.Platform, qty)
+		bQty := hit.Pick.SizeCheck.qtyForLeg(1, b.Platform, qty)
 		orders := appendLocalGrabOrders(d, strategyTypeYesNo, mapKey, arbNo, hit.TimeListJSON, now,
-			a, aYes, qty, aPx, hit.YesFill, hit.YesErr, hit.YesSend,
-			b, bYes, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
+			a, aYes, aQty, aPx, hit.YesFill, hit.YesErr, hit.YesSend,
+			b, bYes, bQty, bPx, hit.NoFill, hit.NoErr, hit.NoSend)
 		if len(orders) == 0 {
 			// 两腿均 relay：仅对端写 RELAY_IN
 		} else if d.SimOrders {
@@ -565,7 +567,7 @@ func OrderForSide(d PersistGrab, strategyType string, backtestTaskID uint, mapKe
 
 func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo, timeListJSON string, sentAt time.Time,
 	a ExecSide, aYes bool, qty, aPx, aFill float64, aErr error, aSend watchgroup.SendResult,
-	b ExecSide, bYes bool, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
+	b ExecSide, bYes bool, bQty, bPx, bFill float64, bErr error, bSend watchgroup.SendResult) []*persistententity.ArbBinaryOrder {
 	var out []*persistententity.ArbBinaryOrder
 	if !d.SkipUnsentOrders || orderAttempted(aFill, aErr, aSend) {
 		if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 1, a, aYes, qty, aPx, aFill, aErr, aSend); o != nil {
@@ -573,7 +575,7 @@ func appendLocalGrabOrders(d PersistGrab, strategyType, mapKey, arbOppNo, timeLi
 		}
 	}
 	if !d.SkipUnsentOrders || orderAttempted(bFill, bErr, bSend) {
-		if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 2, b, bYes, qty, bPx, bFill, bErr, bSend); o != nil {
+		if o := orderForSide(d, strategyType, 0, mapKey, arbOppNo, timeListJSON, sentAt, 2, b, bYes, bQty, bPx, bFill, bErr, bSend); o != nil {
 			out = append(out, o)
 		}
 	}
@@ -880,8 +882,8 @@ func saveBacktestGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit 
 		return false
 	}
 	if d.BacktestOrderRepo != nil && row.ID > 0 {
-		yesQty := hit.Pick.SizeCheck.qtyForPlatform(a.Platform, qty)
-		noQty := hit.Pick.SizeCheck.qtyForPlatform(b.Platform, qty)
+		yesQty := hit.Pick.SizeCheck.qtyForLeg(0, a.Platform, qty)
+		noQty := hit.Pick.SizeCheck.qtyForLeg(1, b.Platform, qty)
 		yesFill, noFill := hit.YesFill, hit.NoFill
 		if yesFill <= 0 {
 			yesFill = yesQty

@@ -329,12 +329,12 @@ type serialAskSender struct {
 
 func (s *serialAskSender) LatestPolyAsk(string) (float64, float64, error) { return s.ask, s.size, nil }
 
-func TestFireFBPolyUsesPlannedQtyWithoutSecondQuote(t *testing.T) {
+func TestFireFBPolyUsesActualFBFillWithoutSecondQuote(t *testing.T) {
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .390625}}
 	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, NoPx: .53}, NoToken: "poly-no"}
-	for _, tt := range []struct{ depth, wantQty float64 }{{5, 5}, {10, 5}, {4, 5}} {
+	for _, tt := range []struct{ depth, wantQty float64 }{{5, 5.12}, {10, 5.12}, {4, 5.12}} {
 		snd := &serialAskSender{serialFireSender: &serialFireSender{fill: 5.12}, ask: .53, size: tt.depth}
-		polyResult, _, errPoly, errFB := fire(snd, poly, fb, false, true, 5.12, 5, 1.01)
+		polyResult, _, errPoly, errFB := fire(snd, poly, fb, false, true, 5.12, 1.01)
 		if errFB != nil || errPoly != nil || len(snd.calls) != 2 || snd.calls[0] != appcommon.PlatformFB ||
 			snd.quantities[0] != 5.12 || snd.quantities[1] != tt.wantQty || polyResult.OrderedQty != tt.wantQty {
 			t.Fatalf("depth=%g calls=%v qty=%v result=%+v errFB=%v errPoly=%v", tt.depth, snd.calls, snd.quantities, polyResult, errFB, errPoly)

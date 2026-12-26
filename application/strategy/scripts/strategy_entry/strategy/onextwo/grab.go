@@ -336,8 +336,16 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 	if send == nil {
 		return
 	}
+	hedgeQty := 0.0
 	sendOne := func(i int) {
-		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], pick.qtyAt(i), uint8(i+1))
+		qty := pick.qtyAt(i)
+		// Once all FB legs are confirmed, POLY must hedge the actual FB
+		// execution.  A three-leg opportunity can have multiple FB legs, so
+		// use the smallest confirmed FB fill as the common guaranteed hedge.
+		if strings.EqualFold(pick.Legs[i].Platform, appcommon.PlatformPolymarket) && hedgeQty > 0 {
+			qty = hedgeQty
+		}
+		res, err := send(pick.Legs[i].Index, pick.buyYesAt(i), pick.Prices[i], qty, uint8(i+1))
 		sends[i], fills[i], errs[i] = res, res.Fill, err
 	}
 	parallel := func(indices []int) {
@@ -372,6 +380,10 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 				errs[j] = fmt.Errorf("not sent: FB legs not confirmed filled")
 			}
 			return
+		}
+		fill := sends[i].Fill
+		if hedgeQty == 0 || fill < hedgeQty {
+			hedgeQty = fill
 		}
 	}
 	// Multiple POLY legs are independent after the FB barrier and are sent
