@@ -25,7 +25,7 @@ func (r *Runner) appendPublisherForTriple(sourceArbOppNo string, pick TriplePick
 			polyCount++
 		}
 	}
-	if fbCount != 1 || polyCount == 0 {
+	if fbCount == 0 || polyCount == 0 {
 		return nil
 	}
 	return func(fbIndex int, qty float64, _ watchgroup.SendResult) {
