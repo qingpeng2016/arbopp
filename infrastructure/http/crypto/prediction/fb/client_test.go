@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +87,35 @@ func TestSessionReuseAndAllowedHostRotation(t *testing.T) {
 	want := []string{"backup.example first-token", "backup.example first-token", "app.example second-token"}
 	if tokenCalls != 2 || !reflect.DeepEqual(details, want) {
 		t.Fatalf("unexpected requests, tokens=%d details=%v", tokenCalls, details)
+	}
+}
+
+func TestGetSessionUsesHTTP11ForFBTokenGateway(t *testing.T) {
+	var protocol atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocol.Store(int32(r.ProtoMajor))
+		fmt.Fprintf(w, `{"code":0,"data":{"token":"test-token","serverInfo":{"apiServerAddress":%q}}}`, server.URL)
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL+"/token", server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.GetSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Token != "test-token" {
+		t.Fatalf("unexpected token %q", session.Token)
+	}
+	transport, ok := client.http.Transport.(*http.Transport)
+	if !ok || transport.ForceAttemptHTTP2 {
+		t.Fatal("FB client transport must disable HTTP/2")
+	}
+	if got := protocol.Load(); got != 1 {
+		t.Fatalf("token request used HTTP/%d, want HTTP/1", got)
 	}
 }
 

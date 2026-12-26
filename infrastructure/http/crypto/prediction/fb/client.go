@@ -58,6 +58,22 @@ func New(tokenURL, appBase string, client *http.Client, additionalBases ...strin
 	}
 	// The Token and Authorization header are only sent to the configured URLs.
 	hc := *client
+	// The FB token gateway currently returns an HTML 404 for HTTP/2 requests
+	// while serving the same endpoint correctly over HTTP/1.1. Clone the
+	// standard/custom transport so this client stays on HTTP/1.1 without
+	// mutating a transport owned by its caller.
+	switch tr := client.Transport.(type) {
+	case nil:
+		if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport := defaultTransport.Clone()
+			transport.ForceAttemptHTTP2 = false
+			hc.Transport = transport
+		}
+	case *http.Transport:
+		transport := tr.Clone()
+		transport.ForceAttemptHTTP2 = false
+		hc.Transport = transport
+	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{tokenURL: token.String(), appBases: appBases, http: &hc, now: time.Now}, nil
 }
