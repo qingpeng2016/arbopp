@@ -143,6 +143,7 @@ func NewEntry(
 		appendRunner:       appendopp.New(nil),
 		watches:            map[string]*running{},
 		endedMapKeys:       map[string]struct{}{},
+		fbSaleGate:         &fbSaleGate{closed: map[string]bool{}, sminAlert: map[string]float64{}},
 		detectLatYesno:     NewDetectLatency(),
 		detectLatOnextwo:   NewDetectLatency(),
 		fireLatYesno:       NewDetectLatency(),
@@ -742,6 +743,12 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	if matched < 0 {
 		matched = 0
 	}
+	beforeFBSaleClosed := len(shouldGroups)
+	shouldGroups = e.omitFBSaleClosedGroups(shouldGroups)
+	matched -= beforeFBSaleClosed - len(shouldGroups)
+	if matched < 0 {
+		matched = 0
+	}
 	shouldN := len(shouldGroups)
 	shouldWS := expectedWSCounts(e, shouldGroups)
 	shouldMirror := expectedMirrorRelayCounts(e, shouldGroups)
@@ -761,6 +768,9 @@ func (e *Entry) notifyWSHeartbeat(ctx context.Context) {
 	fbListening := make(map[string]*fbHTTPStatus)
 	e.mu.Lock()
 	for key, rw := range e.watches {
+		if e.fbSaleClosedMapKey(rw.mapKey, wantByKey) {
+			continue
+		}
 		runningN++
 		if rw.ws != nil {
 			if status := rw.ws.fbHTTP.Load(); status != nil {
@@ -975,6 +985,51 @@ func (e *Entry) omitEndedGroups(groups []group) []group {
 		out = append(out, g)
 	}
 	return out
+}
+
+// omitFBSaleClosedGroups removes groups whose FB market is currently known to
+// be closed. Reconcile intentionally stops their watches, so they must not be
+// counted as expected live sessions in the heartbeat.
+func (e *Entry) omitFBSaleClosedGroups(groups []group) []group {
+	if e == nil || len(groups) == 0 || e.fbSaleGate == nil {
+		return groups
+	}
+	e.fbSaleGate.mu.Lock()
+	closed := make(map[string]struct{}, len(e.fbSaleGate.closed))
+	for mapKey, isClosed := range e.fbSaleGate.closed {
+		if isClosed {
+			closed[mapKey] = struct{}{}
+		}
+	}
+	e.fbSaleGate.mu.Unlock()
+	if len(closed) == 0 {
+		return groups
+	}
+	out := make([]group, 0, len(groups))
+	for _, g := range groups {
+		if _, isClosed := closed[g.MapKey]; isClosed && len(fbSelectionsForGroup(g)) > 0 {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+func (e *Entry) fbSaleClosedMapKey(mapKey string, wantByKey map[string]group) bool {
+	if e == nil || e.fbSaleGate == nil {
+		return false
+	}
+	g, ok := wantByKey[mapKey]
+	if !ok || len(fbSelectionsForGroup(g)) == 0 {
+		return false
+	}
+	e.fbSaleGate.mu.Lock()
+	closed := e.fbSaleGate.closed[mapKey]
+	e.fbSaleGate.mu.Unlock()
+	if !closed {
+		return false
+	}
+	return true
 }
 
 func (e *Entry) dropEndedFBMatch(w *watch, matchID int64) {

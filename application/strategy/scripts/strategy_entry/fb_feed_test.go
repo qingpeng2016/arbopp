@@ -387,3 +387,22 @@ func TestFBQuoteSelectionLimits(t *testing.T) {
 		t.Fatalf("closed odds created levels: %v", asks)
 	}
 }
+
+func TestOmitFBSaleClosedGroups(t *testing.T) {
+	config := `{"match_id":42,"market_id":100,"market_type":1005,"period":1001,"selection_type":1}`
+	closed := group{
+		MapKey: "v1|closed",
+		Outcomes: []entity.MarketOutcome{{
+			Platform:                "FB",
+			Config:                  &config,
+			PlatformMarketID:        "42",
+			PlatformMarketOutcomeID: "100:1",
+		}},
+	}
+	open := group{MapKey: "v1|open", Outcomes: closed.Outcomes}
+	e := &Entry{fbSaleGate: &fbSaleGate{closed: map[string]bool{closed.MapKey: true}}}
+	got := e.omitFBSaleClosedGroups([]group{closed, open})
+	if len(got) != 1 || got[0].MapKey != open.MapKey {
+		t.Fatalf("groups after filtering=%v", got)
+	}
+}
