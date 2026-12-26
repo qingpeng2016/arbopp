@@ -525,13 +525,13 @@ func SaveGrabHit(ctx context.Context, d PersistGrab, mapKey string, hit GrabHit)
 			if err := d.MonitorOrderRepo.BatchCreate(runCtx, nil, monitorOrders); err != nil {
 				notification.SendErrorLog(runCtx, "strategy_entry-MonitorOrderCreateFailed", zap.Error(err))
 			} else if d.OnOrdersWritten != nil {
-				d.OnOrdersWritten(watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo))
+				d.OnOrdersWritten(watchgroup.MatchLockKey(mapKey))
 			}
 		} else if err := d.OrderRepo.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "strategy_entry-OrderCreateFailed", zap.Error(err))
 		} else {
 			if d.OnOrdersWritten != nil {
-				d.OnOrdersWritten(watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo))
+				d.OnOrdersWritten(watchgroup.MatchLockKey(mapKey))
 			}
 		}
 	}

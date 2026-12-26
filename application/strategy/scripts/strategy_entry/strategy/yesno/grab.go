@@ -257,7 +257,7 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 
 	ctx := r.grabContext()
 	mapKey := r.w.MapKey
-	lockKey := watchgroup.StrategyLockKey(mapKey, strategyTypeYesNo)
+	lockKey := watchgroup.MatchLockKey(mapKey)
 	persist := r.grabPersist()
 	orderBlockSource := OrderBlockSource(&r.w.Ops, lockKey)
 	simOn := persist.SimOrders

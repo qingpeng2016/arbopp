@@ -310,12 +310,12 @@ func saveLive(ctx context.Context, d persistDeps, mapKey string, hit GrabHit) bo
 			if err := d.monitor.BatchCreate(runCtx, nil, monitorOrders); err != nil {
 				notification.SendErrorLog(runCtx, "onextwo-MonitorOrderCreateFailed", zap.Error(err))
 			} else if d.onOrdersWritten != nil {
-				d.onOrdersWritten(watchgroup.StrategyLockKey(mapKey, strat))
+				d.onOrdersWritten(watchgroup.MatchLockKey(mapKey))
 			}
 		} else if err := d.order.BatchCreate(runCtx, nil, orders); err != nil {
 			notification.SendErrorLog(runCtx, "onextwo-OrderCreateFailed", zap.Error(err))
 		} else if d.onOrdersWritten != nil {
-			d.onOrdersWritten(watchgroup.StrategyLockKey(mapKey, strat))
+			d.onOrdersWritten(watchgroup.MatchLockKey(mapKey))
 		}
 	}
 	return true

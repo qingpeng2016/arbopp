@@ -15,7 +15,8 @@ import (
 
 const strategyLockSeparator = "\x1f"
 
-// StrategyLockKey scopes execution protection to one strategy within a match.
+// StrategyLockKey is retained for decoding legacy strategy-scoped pins.
+// Current live order protection uses MatchLockKey.
 // The separator is kept out of persisted map_key values and is only used for
 // the in-memory lock and open-order cache.
 func StrategyLockKey(mapKey, strategyType string) string {
@@ -25,6 +26,13 @@ func StrategyLockKey(mapKey, strategyType string) string {
 		return mapKey
 	}
 	return mapKey + strategyLockSeparator + strategyType
+}
+
+// MatchLockKey scopes live order protection to one match.  FB applies burst
+// limits at the account level, so different strategies on the same match must
+// share one in-flight/cooldown key before they send any FB leg.
+func MatchLockKey(mapKey string) string {
+	return strings.TrimSpace(mapKey)
 }
 
 // SplitStrategyLockKey decodes a key created by StrategyLockKey.

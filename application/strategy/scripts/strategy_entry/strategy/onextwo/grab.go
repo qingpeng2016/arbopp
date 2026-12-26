@@ -110,7 +110,7 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 	if !tradeOK {
 		bestBlocked = bestBlockedPickIndex(all)
 	}
-	lockKey := watchgroup.StrategyLockKey(mapKey, strategyType)
+	lockKey := watchgroup.MatchLockKey(mapKey)
 	orderBlockSource := yesno.OrderBlockSource(&r.w.Ops, lockKey)
 
 	r.noteDetectLatency(platform, start, computeStart)

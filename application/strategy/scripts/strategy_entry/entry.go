@@ -275,13 +275,10 @@ func (e *Entry) TryConsumeOrderSlot() bool {
 func (e *Entry) refreshOpenOrderKeys(ctx context.Context) {
 	out := map[string]struct{}{}
 	if e.orderRepo != nil {
-		var keys []string
-		var err error
-		if scoped, ok := e.orderRepo.(strategyLockOrderRepo); ok {
-			keys, err = scoped.ListNonTerminalStrategyKeys(ctx)
-		} else {
-			keys, err = e.orderRepo.ListNonTerminalMapKeys(ctx)
-		}
+		// Live execution uses one match-wide lock for every strategy.  Reconcile
+		// raw map keys so a non-terminal order from any strategy blocks the whole
+		// match after restart.
+		keys, err := e.orderRepo.ListNonTerminalMapKeys(ctx)
 		if err != nil {
 			notification.SendErrorLog(ctx, "strategy_entry-ListNonTerminalMapKeysFailed", zap.Error(err))
 			if v := e.openOrderKeysBox.Load(); v != nil {

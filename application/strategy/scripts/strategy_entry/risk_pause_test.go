@@ -69,17 +69,17 @@ func TestReleaseMapKeyFirePreservesDatabaseProtection(t *testing.T) {
 	}
 }
 
-func TestStrategyLocksAllowDifferentStrategiesOnSameMatch(t *testing.T) {
+func TestMatchLockBlocksDifferentStrategiesOnSameMatch(t *testing.T) {
 	e := &Entry{mapKeyPins: map[string]time.Time{}}
-	binaryKey := watchgroup.StrategyLockKey("match", "BINARY_YES_NO")
-	oneXTwoKey := watchgroup.StrategyLockKey("match", "ONE_X2_YES_TRIPLE")
+	binaryKey := watchgroup.MatchLockKey("match")
+	oneXTwoKey := watchgroup.MatchLockKey("match")
 	if !e.TryAcquireMapKeyFire(binaryKey) {
-		t.Fatal("binary strategy should acquire its own lock")
+		t.Fatal("first strategy should acquire the match lock")
 	}
-	if !e.TryAcquireMapKeyFire(oneXTwoKey) {
-		t.Fatal("different strategy on the same match must acquire independently")
+	if e.TryAcquireMapKeyFire(oneXTwoKey) {
+		t.Fatal("different strategies on the same match must share one lock")
 	}
 	if e.TryAcquireMapKeyFire(binaryKey) {
-		t.Fatal("same match and strategy must remain blocked")
+		t.Fatal("same match must remain blocked")
 	}
 }
