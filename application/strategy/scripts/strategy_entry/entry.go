@@ -78,8 +78,12 @@ type Entry struct {
 	fireLatYesno     *DetectLatency
 	fireLatOnextwo   *DetectLatency
 	fbPrewarmMu      sync.Mutex
-	fbPrewarmAt      map[int64]time.Time // match_id → last prewarm
-	endedMapKeys     map[string]struct{} // FB ms=0，已结束，不再纳入策略
+	// fbSubmitMu serializes account-level FB submissions and spaces them to avoid
+	// the exchange burst limit shared by all watched map keys.
+	fbSubmitMu   sync.Mutex
+	fbLastSubmit time.Time
+	fbPrewarmAt  map[int64]time.Time // match_id → last prewarm
+	endedMapKeys map[string]struct{} // FB ms=0，已结束，不再纳入策略
 	// fbUserBox 登录 user-token + api_base。只在 reconcile 从 platform.user_token 刷新，下单热路径只读这里。
 	fbUserBox atomic.Value
 	// fbSaleGate 封盘状态。正在盯的场在 20s reconcile 里后台复检，发单路径不查开盘状态。

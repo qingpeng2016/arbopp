@@ -95,6 +95,9 @@ func (w *watch) sendFBLeg(outcomeIndex int, buyYes bool, px, qty float64, dryRun
 	if !sess.Ready() {
 		return watchgroup.SendResult{}, errors.New("FB user token is not ready")
 	}
+	if err := w.entry.waitFBSubmitTurn(context.Background()); err != nil {
+		return watchgroup.SendResult{}, err
+	}
 	w.recordPreAPI(appcommon.PlatformFB)
 	res, err := broker.SendFBUser(
 		context.Background(),

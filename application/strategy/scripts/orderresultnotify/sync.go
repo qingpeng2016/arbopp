@@ -73,6 +73,7 @@ type result struct {
 	worst     float64
 	best      float64
 	outcomes  []float64
+	complete  bool
 }
 
 type leg struct {
@@ -144,6 +145,13 @@ func buildResult(rows []*persistententity.ArbBinaryOrder) (result, bool) {
 		}
 		legs = append(legs, &leg{sideNo: uint8(i), label: legLabel(row), fill: qtyBySide[uint8(i)], platform: strings.ToUpper(strings.TrimSpace(row.Platform))})
 	}
+	complete := true
+	for _, item := range legs {
+		if item.fill <= 0 {
+			complete = false
+			break
+		}
+	}
 	outcomes := make([]float64, len(legs))
 	for i, item := range legs {
 		if persistententity.StrategyPayoutMultiplier(strategy) == 2 {
@@ -167,7 +175,7 @@ func buildResult(rows []*persistententity.ArbBinaryOrder) (result, bool) {
 		platformList = append(platformList, p)
 	}
 	sort.Strings(platformList)
-	return result{mapKey: first.MapKey, arbOppNo: first.ArbOppNo, strategy: strategy, platforms: platformList, legs: legs, cost: cost, worst: worst, best: best, outcomes: outcomes}, true
+	return result{mapKey: first.MapKey, arbOppNo: first.ArbOppNo, strategy: strategy, platforms: platformList, legs: legs, cost: cost, worst: worst, best: best, outcomes: outcomes, complete: complete}, true
 }
 
 func fallbackResult(rows []*persistententity.ArbBinaryOrder, strategy string, platforms map[string]struct{}, platformQty map[string]float64, cost float64) (result, bool) {
@@ -198,7 +206,12 @@ func fallbackResult(rows []*persistententity.ArbBinaryOrder, strategy string, pl
 }
 
 func (r result) fields() []notification.FieldPair {
+	status := "部分成交"
+	if r.complete {
+		status = "各腿均有成交"
+	}
 	fields := []notification.FieldPair{
+		{Key: "成交状态", Value: status},
 		{Key: "map_key", Value: r.mapKey},
 		{Key: "arb_opp_no", Value: r.arbOppNo},
 		{Key: "strategy", Value: r.strategy},

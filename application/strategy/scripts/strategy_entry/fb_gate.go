@@ -14,7 +14,35 @@ import (
 	"go.uber.org/zap"
 )
 
-const fbSaleGateTimeout = 8 * time.Second
+const (
+	fbSaleGateTimeout   = 8 * time.Second
+	fbSubmitMinInterval = 1500 * time.Millisecond
+)
+
+// waitFBSubmitTurn applies one in-memory account-wide pacing gate. FB's burst
+// limit is shared across map keys, so a per-match cooldown is insufficient.
+func (e *Entry) waitFBSubmitTurn(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	e.fbSubmitMu.Lock()
+	defer e.fbSubmitMu.Unlock()
+	wait := time.Duration(0)
+	if !e.fbLastSubmit.IsZero() {
+		wait = fbSubmitMinInterval - time.Since(e.fbLastSubmit)
+	}
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	e.fbLastSubmit = time.Now()
+	return nil
+}
 
 // fbSaleProbeTimeout 单场报价超时。卡住的一场不能把下一轮拖到整段 8s。
 const fbSaleProbeTimeout = 2 * time.Second

@@ -77,8 +77,13 @@ func (r *Runner) grabCross(_ uint, platform string, start time.Time) {
 			if deps.simOrders {
 				sender = r.w.Ops.SendMockOnOutcome
 			}
+			publishAppend := r.appendPublisherForTriple(arbID, *best, sender, start)
 			fire := func() {
-				fills, errs, sends = fireCross(sender, *best)
+				if publishAppend == nil {
+					fills, errs, sends = fireCross(sender, *best)
+				} else {
+					fills, errs, sends = fireTripleWithHook(sender, *best, publishAppend)
+				}
 				if r.w.Ops.FireTimeListJSON != nil {
 					fireJSON = r.w.Ops.FireTimeListJSON()
 				}
