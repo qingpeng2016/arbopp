@@ -22,6 +22,8 @@ type ArbBinaryOrderRepo interface {
 	FindLatestRoutedPeer(ctx context.Context, mapKey, platform string) (*entity.ArbBinaryOrder, error)
 	// ListByArbOppNo 按内存业务单号聚合各腿。
 	ListByArbOppNo(ctx context.Context, arbOppNo string) ([]*entity.ArbBinaryOrder, error)
+	// ListAllByArbOppNo 按机会号聚合原始腿和 LEG_REPAIR 补腿。
+	ListAllByArbOppNo(ctx context.Context, arbOppNo string) ([]*entity.ArbBinaryOrder, error)
 	// HasNonTerminalByMapKey 该 map_key 是否仍有未终态订单（阻塞新开仓）。
 	HasNonTerminalByMapKey(ctx context.Context, mapKey string) (bool, error)
 	// ListNonTerminalMapKeys 所有仍有未终态订单的 map_key（reconcile 刷入内存，WS 热路径只读内存）。
@@ -29,6 +31,10 @@ type ArbBinaryOrderRepo interface {
 	ListArbOppNosPendingNotify(ctx context.Context, limit int) ([]string, error)
 	MarkNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error
 	MarkNotifySentByID(ctx context.Context, id uint) error
+	// ListArbOppNosPendingSuccessNotify 查找尚未发送双平台成交结果的机会号。
+	ListArbOppNosPendingSuccessNotify(ctx context.Context, limit int) ([]string, error)
+	// MarkSuccessNotifySentByArbOppNo 标记机会号的成功结果已经发送。
+	MarkSuccessNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error
 	// UpdateAppendArbOppNo links an append opportunity back to its original orders.
 	UpdateAppendArbOppNo(ctx context.Context, sourceArbOppNo, appendArbOppNo string) error
 	// BackfillTradeAmount 有成交份额但 trade_amount/trade_price 为空时用限价回填（含 is_sim）。

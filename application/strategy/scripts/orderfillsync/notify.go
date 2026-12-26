@@ -20,6 +20,24 @@ const strategyTypeBinary = "BINARY_YES_NO"
 const strategyTypeYesTriple = "ONE_X2_YES_TRIPLE"
 const strategyTypeNoTriple = "ONE_X2_NO_TRIPLE"
 
+func hasCrossPlatformFill(orders []*persistententity.ArbBinaryOrder) bool {
+	platforms := make(map[string]struct{}, 2)
+	for _, order := range orders {
+		if order == nil || order.TradeQty.InexactFloat64() <= 0 {
+			continue
+		}
+		platform := strings.ToUpper(strings.TrimSpace(order.Platform))
+		if platform == "" {
+			continue
+		}
+		platforms[platform] = struct{}{}
+		if len(platforms) >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
 // SendArbOppOrderResultAlert 同一 arb_opp 下 orders 均已终态：按 trade_qty 对齐判定并发 Lark（含模拟盘）。
 func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.ArbBinaryOrder, mismatchPct float64, settle time.Time) error {
 	if len(orders) == 0 {
@@ -27,6 +45,10 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 	}
 	sort.Slice(orders, func(i, j int) bool { return orders[i].SideNo < orders[j].SideNo })
 	if !allOrdersTerminal(orders) {
+		return nil
+	}
+	// 双平台成交结果由独立扫描器统一汇总，避免原始腿先发一次、补腿后再发一次。
+	if hasCrossPlatformFill(orders) {
 		return nil
 	}
 	strat := strings.TrimSpace(orders[0].StrategyType)
@@ -94,7 +116,9 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 		fields = append(fields, notification.FieldPair{Key: "风险", Value: "仍有敞口，请核对后续补腿回报"})
 		if err := notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields); err != nil {
 			notification.SendErrorLog(ctx, "order_fill_sync-risk-alert", zap.Error(err))
+			return err
 		}
+		return nil
 	} else if strat == strategyTypeBinary && len(fills) == 2 && fills[0] > 0 && fills[1] > 0 {
 		var rangeFields []notification.FieldPair
 		title, rangeFields = binaryFillRangeAlert(orders)
@@ -113,7 +137,7 @@ func SendArbOppOrderResultAlert(ctx context.Context, orders []*persistententity.
 			notification.FieldPair{Key: "最坏赛果盈亏", Value: strconv.FormatFloat(est, 'f', -1, 64)},
 		)
 	}
-	if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
+	if err := notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields); err != nil {
 		return err
 	}
 	logger.GetLogger().Info("order_fill_sync-order-notify",
@@ -291,22 +315,11 @@ func SendRepairResultAlert(ctx context.Context, in RepairNotify) error {
 	if in.Reason != "" {
 		fields = append(fields, notification.FieldPair{Key: "原因", Value: in.Reason})
 	}
-	if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, title, fields); err != nil {
-		return err
-	}
-	if in.Pending || in.Fill <= 0 || len(in.PnLFields) == 0 {
+	if in.Success {
+		// 成功补腿由 order_result_notify 与原始腿一起汇总，只发一条机会结果通知。
 		return nil
 	}
-	note := "补腿后的盈亏"
-	if !in.Success {
-		note = "补腿部分成交后的盈亏，未补满的份额仍有敞口"
-	}
-	pnl := append([]notification.FieldPair{
-		{Key: "map_key", Value: in.MapKey},
-		{Key: "arb_opp_no", Value: in.ArbOppNo},
-		{Key: "说明", Value: note},
-	}, in.PnLFields...)
-	return notification.GetGlobalNotificationManager().SendOrderAlert(ctx, arbPnLTitle, pnl)
+	return notification.GetGlobalNotificationManager().SendErrorAlertWithOrder(ctx, title, fields)
 }
 
 // RepairNotify 补腿结果通知。

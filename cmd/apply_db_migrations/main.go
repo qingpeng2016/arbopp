@@ -38,7 +38,9 @@ func main() {
 		{"orders.arb_opp_no", ensureOrdersArbOppNo},
 		{"orders.time_list", ensureOrdersTimeList},
 		{"orders.notify_sent", ensureOrdersNotifySent},
+		{"orders.success_notify_sent", ensureOrdersSuccessNotifySent},
 		{"bot order_fill_sync", ensureBotOrderFillSync},
+		{"bot order_result_notify", ensureBotOrderResultNotify},
 		{"arb_opp_profit_amount", ensureArbOppProfitAmount},
 		{"node_config.drop_shared_mysql", ensureNodeConfigDropSharedMysql},
 		{"bot_schedule.run_platform", ensureBotScheduleRunPlatform},
@@ -424,6 +426,18 @@ INSERT INTO bot_schedule_config (module, task_name, interval_seconds, exe_sort, 
 VALUES ('less_one', 'order_fill_sync', 30, 45, 1, '回查 Poly/Predict/SX 成交，补全 orders.trade_qty/trade_price/trade_amount/status/fee', 1, 1, 0)`).Error
 }
 
+// ensureBotOrderResultNotify 注册独立的成交结果扫描任务，默认每秒检查一次。
+func ensureBotOrderResultNotify(db *gorm.DB) error {
+	var n int64
+	db.Raw(`SELECT COUNT(*) FROM bot_schedule_config WHERE module='less_one' AND task_name='order_result_notify'`).Scan(&n)
+	if n > 0 {
+		return nil
+	}
+	return db.Exec(`
+INSERT INTO bot_schedule_config (module, task_name, interval_seconds, exe_sort, concurrency, description, is_enabled, is_strategy_enabled, is_primary_machine_run)
+VALUES ('less_one', 'order_result_notify', 1, 46, 1, '扫描双平台成交结果并发送套利盈亏通知', 1, 1, 0)`).Error
+}
+
 func ensureArbOppProfitAmount(db *gorm.DB) error {
 	for _, table := range []string{"arb_binary_opportunity", "backtest_arb_binary_opportunity"} {
 		if !hasTable(db, table) {
@@ -686,6 +700,31 @@ func ensureOrdersNotifySent(db *gorm.DB) error {
 			return nil
 		}
 		if err := db.Exec(q).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureOrdersSuccessNotifySent 为双平台成交结果建立独立幂等标志，补腿追加新行时仍能避免重复通知。
+func ensureOrdersSuccessNotifySent(db *gorm.DB) error {
+	if !hasTable(db, "orders") {
+		return nil
+	}
+	after := "notify_sent"
+	if !hasColumn(db, "orders", "notify_sent") {
+		after = "node"
+	}
+	if !hasColumn(db, "orders", "success_notify_sent") {
+		if err := db.Exec(`ALTER TABLE orders
+  ADD COLUMN success_notify_sent tinyint(1) NOT NULL DEFAULT 0
+    COMMENT '1=双平台成交后的套利结果 order_webhook 已发送'
+    AFTER ` + after).Error; err != nil {
+			return err
+		}
+	}
+	if !hasIndex(db, "orders", "idx_orders_success_notify_pending") {
+		if err := db.Exec(`ALTER TABLE orders ADD KEY idx_orders_success_notify_pending (success_notify_sent, arb_opp_no)`).Error; err != nil {
 			return err
 		}
 	}

@@ -39,9 +39,10 @@ type ArbBinaryOrder struct {
 	Fee                     decimal.Decimal `gorm:"column:fee;type:decimal(20,8);not null;default:0"`
 	Status                  string          `gorm:"column:status;type:varchar(32);not null"`
 	OrderTrigger            string          `gorm:"column:order_trigger;type:varchar(16);not null;default:LOCAL"`
-	IsSim                   int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"`      // 1=模拟盘，order_fill_sync 不回查交易所
-	Node                    string          `gorm:"column:node;type:varchar(16);not null;default:''"`      // 写单节点 --node
-	NotifySent              int             `gorm:"column:notify_sent;type:tinyint(1);not null;default:0"` // 1=套利结果 Lark 已发
+	IsSim                   int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"`              // 1=模拟盘，order_fill_sync 不回查交易所
+	Node                    string          `gorm:"column:node;type:varchar(16);not null;default:''"`              // 写单节点 --node
+	NotifySent              int             `gorm:"column:notify_sent;type:tinyint(1);not null;default:0"`         // 1=套利结果 Lark 已发
+	SuccessNotifySent       int             `gorm:"column:success_notify_sent;type:tinyint(1);not null;default:0"` // 1=双平台成交后的套利结果 Lark 已发
 	ErrMsg                  string          `gorm:"column:err_msg;type:varchar(1024);not null;default:''"`
 	SentAt                  time.Time       `gorm:"column:sent_at;type:datetime;not null"`
 	CreatedAt               time.Time       `gorm:"column:created_at;type:datetime;not null;default:CURRENT_TIMESTAMP"`

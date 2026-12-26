@@ -17,6 +17,7 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderfillsync"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderresultnotify"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/statcollect"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/taskalert"
@@ -52,6 +53,7 @@ type Scheduler struct {
 	statCollect          *statcollect.Collect
 	wsBookFlush          *wsbookflush.Flush
 	orderFillSync        *orderfillsync.Sync
+	orderResultNotify    *orderresultnotify.Sync
 	legRepair            *legrepair.Sync
 	manualEventReplay    *manualevent.Runner
 	botScheduleRepo      persistentrepo.BotScheduleConfigRepo
@@ -74,6 +76,7 @@ func NewScheduler(
 	statCollect *statcollect.Collect,
 	wsBookFlush *wsbookflush.Flush,
 	orderFillSync *orderfillsync.Sync,
+	orderResultNotify *orderresultnotify.Sync,
 	legRepair *legrepair.Sync,
 	manualEventReplay *manualevent.Runner,
 	botScheduleRepo persistentrepo.BotScheduleConfigRepo,
@@ -90,6 +93,7 @@ func NewScheduler(
 		statCollect:          statCollect,
 		wsBookFlush:          wsBookFlush,
 		orderFillSync:        orderFillSync,
+		orderResultNotify:    orderResultNotify,
 		legRepair:            legRepair,
 		manualEventReplay:    manualEventReplay,
 		botScheduleRepo:      botScheduleRepo,
@@ -349,6 +353,12 @@ func (s *Scheduler) getHandleFunc(module, taskName string) func() {
 		return func() {
 			if s.orderFillSync != nil {
 				s.orderFillSync.Run(context.Background())
+			}
+		}
+	case orderresultnotify.TaskName:
+		return func() {
+			if s.orderResultNotify != nil {
+				s.orderResultNotify.Run(context.Background())
 			}
 		}
 	case legrepair.TaskName:

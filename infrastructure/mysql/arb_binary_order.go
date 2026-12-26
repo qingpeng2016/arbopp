@@ -276,6 +276,20 @@ func (r *ArbBinaryOrderImpl) ListByArbOppNo(ctx context.Context, arbOppNo string
 	return list, err
 }
 
+// ListAllByArbOppNo 按机会号读取原始腿和 LEG_REPAIR 补腿，供最终套利结果计算使用。
+func (r *ArbBinaryOrderImpl) ListAllByArbOppNo(ctx context.Context, arbOppNo string) ([]*entity.ArbBinaryOrder, error) {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
+		return nil, nil
+	}
+	var list []*entity.ArbBinaryOrder
+	err := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("arb_opp_no = ?", arbOppNo).
+		Order("side_no asc, strategy_type asc, id asc").
+		Find(&list).Error
+	return list, err
+}
+
 // 终态：FAK/IOC 路径下成交完成或明确失败；其余（含空串）视为未终态。
 var orderTerminalStatuses = []string{"FILLED", "PARTIAL", "NO_FILL", "ERROR"}
 
@@ -390,6 +404,38 @@ func (r *ArbBinaryOrderImpl) MarkNotifySentByID(ctx context.Context, id uint) er
 	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
 		Where("id = ?", id).
 		Update("notify_sent", 1).Error
+}
+
+// ListArbOppNosPendingSuccessNotify 返回存在成交、且整组尚未发送成功结果的机会号。
+func (r *ArbBinaryOrderImpl) ListArbOppNosPendingSuccessNotify(ctx context.Context, limit int) ([]string, error) {
+	q := r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Select("DISTINCT arb_opp_no").
+		Where("arb_opp_no <> '' AND trade_qty > 0").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM orders sent
+			WHERE sent.arb_opp_no = orders.arb_opp_no
+			  AND sent.success_notify_sent = 1
+		)`).
+		Order("arb_opp_no asc")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var nos []string
+	if err := q.Pluck("arb_opp_no", &nos).Error; err != nil {
+		return nil, err
+	}
+	return nos, nil
+}
+
+// MarkSuccessNotifySentByArbOppNo 标记机会号已有双平台成交结果，后续补腿不会重复通知。
+func (r *ArbBinaryOrderImpl) MarkSuccessNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
+		return nil
+	}
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("arb_opp_no = ?", arbOppNo).
+		Update("success_notify_sent", 1).Error
 }
 
 func (r *ArbBinaryOrderImpl) UpdateAppendArbOppNo(ctx context.Context, sourceArbOppNo, appendArbOppNo string) error {
