@@ -91,7 +91,9 @@ func disableFBHTTP2(transport *http.Transport) {
 		tlsConfig.MinVersion = tls.VersionTLS12
 	}
 	if tlsConfig.MaxVersion == 0 {
-		tlsConfig.MaxVersion = tls.VersionTLS13
+		// This gateway intermittently returns its HTML 404 page for Go TLS 1.3
+		// handshakes. TLS 1.2 is stable for the token endpoint.
+		tlsConfig.MaxVersion = tls.VersionTLS12
 	}
 	tlsConfig.NextProtos = []string{"http/1.1"}
 	transport.TLSClientConfig = tlsConfig
