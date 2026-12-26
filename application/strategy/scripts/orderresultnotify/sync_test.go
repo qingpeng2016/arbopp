@@ -78,4 +78,23 @@ func TestBuildResultReportsCrossPlatformPartialTriple(t *testing.T) {
 	if got.legs[1].fill != 0 {
 		t.Fatalf("expected the unfilled leg to remain visible: %#v", got.legs)
 	}
+	if got.complete {
+		t.Fatal("partial triple must not be marked complete")
+	}
+}
+
+func TestBuildResultDistinguishesUnbalancedFullFills(t *testing.T) {
+	rows := []*entity.ArbBinaryOrder{
+		filledOrder("ONE_X2_YES_TRIPLE", "FB", 1, 25.32, 6.7),
+		filledOrder("ONE_X2_YES_TRIPLE", "POLYMARKET", 2, 24.691357, 4.9),
+		filledOrder("ONE_X2_YES_TRIPLE", "POLYMARKET", 3, 34.482759, 6.9),
+	}
+	got, ok := buildResult(rows)
+	if !ok || !got.complete || got.aligned {
+		t.Fatalf("expected complete but unbalanced fills, got ok=%v complete=%v aligned=%v", ok, got.complete, got.aligned)
+	}
+	fields := got.fields()
+	if fields[0].Key != "成交状态" || fields[0].Value != "各腿均有成交，份额不一致" {
+		t.Fatalf("unexpected status field: %#v", fields[0])
+	}
 }
