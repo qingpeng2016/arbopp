@@ -154,3 +154,28 @@ func TestFireTripleUsesActualFBFillForPolyHedge(t *testing.T) {
 		t.Fatalf("quantities=%v errors=%v", got, errs)
 	}
 }
+
+func TestFireTripleAppendHookRunsBetweenFBAndPoly(t *testing.T) {
+	pick := sequencePick(appcommon.PlatformPolymarket, appcommon.PlatformFB, appcommon.PlatformPolymarket)
+	var calls []string
+	var mu sync.Mutex
+	_, errs, _ := fireTripleWithHook(func(index int, _ bool, _, qty float64, _ uint8) (watchgroup.SendResult, error) {
+		mu.Lock()
+		calls = append(calls, "send:"+pick.Legs[index].Platform)
+		mu.Unlock()
+		return watchgroup.SendResult{Fill: qty}, nil
+	}, pick, func(index int, qty float64, result watchgroup.SendResult) {
+		if index != 1 || qty != 1 || result.Fill != 1 {
+			t.Fatalf("unexpected append hook: index=%d qty=%v result=%+v", index, qty, result)
+		}
+		mu.Lock()
+		calls = append(calls, "append")
+		mu.Unlock()
+	})
+	if len(calls) != 4 || calls[0] != "send:FB" || calls[1] != "append" || calls[2] != "send:POLYMARKET" || calls[3] != "send:POLYMARKET" {
+		t.Fatalf("call order = %#v", calls)
+	}
+	if errs[0] != nil || errs[1] != nil || errs[2] != nil {
+		t.Fatalf("unexpected errors: %#v", errs)
+	}
+}

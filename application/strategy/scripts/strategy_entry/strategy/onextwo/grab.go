@@ -136,8 +136,13 @@ func (r *Runner) grabOneLocked(_ uint, platform string, start time.Time) {
 				if tradeMock || simOn {
 					sender = r.w.Ops.SendMockOnOutcome
 				}
+				publishAppend := r.appendPublisherForTriple(arbID, tradePick, sender, start)
 				fireFn := func() {
-					fills, fillErrs, sends = fireTriple(sender, tradePick)
+					if publishAppend == nil {
+						fills, fillErrs, sends = fireTriple(sender, tradePick)
+					} else {
+						fills, fillErrs, sends = fireTripleWithHook(sender, tradePick, publishAppend)
+					}
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}
@@ -333,6 +338,12 @@ func predictTripleBookDetail(p TriplePick) (ok bool, snap map[string]any) {
 }
 
 func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
+	return fireTripleWithHook(send, pick, nil)
+}
+
+// fireTripleWithHook runs the optional callback after all FB legs are fully
+// confirmed and immediately before any POLY hedge is sent.
+func fireTripleWithHook(send watchgroup.LegSender, pick TriplePick, beforePoly func(fbIndex int, qty float64, result watchgroup.SendResult)) (fills [3]float64, errs [3]error, sends [3]watchgroup.SendResult) {
 	if send == nil {
 		return
 	}
@@ -385,6 +396,10 @@ func fireTriple(send watchgroup.LegSender, pick TriplePick) (fills [3]float64, e
 		if hedgeQty == 0 || fill < hedgeQty {
 			hedgeQty = fill
 		}
+	}
+	if beforePoly != nil && len(fb) > 0 {
+		fbIndex := fb[0]
+		beforePoly(fbIndex, pick.qtyAt(fbIndex), sends[fbIndex])
 	}
 	// Multiple POLY legs are independent after the FB barrier and are sent
 	// concurrently to reduce the chance of losing the second book level.
