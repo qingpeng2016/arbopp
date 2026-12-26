@@ -12,6 +12,7 @@ import (
 	"time"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/appendopp"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketmap"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/distributed"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/persist"
@@ -48,6 +49,7 @@ type Entry struct {
 	sxbet              httprepo.SxbetRepo
 	fb                 httprepo.FBRepo
 	fbExecutor         httprepo.FBExecutorRepo
+	appendRunner       *appendopp.Runner
 	distributed        *distributed.Runtime
 
 	mu      sync.Mutex
@@ -138,6 +140,7 @@ func NewEntry(
 		sxbet:              sxbet,
 		fb:                 fb,
 		fbExecutor:         fbExecutor,
+		appendRunner:       appendopp.New(nil),
 		watches:            map[string]*running{},
 		endedMapKeys:       map[string]struct{}{},
 		detectLatYesno:     NewDetectLatency(),
@@ -156,7 +159,41 @@ func NewEntry(
 	e.credBox.Store(creds{})
 	e.wsStaggerBox.Store(marketmap.WsStaggerMs{MinMs: marketmap.DefaultWsStaggerMinMs, MaxMs: marketmap.DefaultWsStaggerMaxMs})
 	e.fbUserBox.Store(FBUserSession{})
+	if e.appendRunner != nil {
+		e.appendRunner.SetOnSuccess(e.markAppendArbOppNo)
+	}
 	return e
+}
+
+// AppendRunner is exposed to the scheduler as a separate script task. The
+// worker itself remains owned by strategy_entry so callbacks can use the live
+// watch and its in-memory credentials without crossing package boundaries.
+func (e *Entry) AppendRunner() *appendopp.Runner {
+	if e == nil {
+		return nil
+	}
+	return e.appendRunner
+}
+
+func (e *Entry) markAppendArbOppNo(sourceArbOppNo, appendArbOppNo string) {
+	if e == nil || e.orderRepo == nil || strings.TrimSpace(sourceArbOppNo) == "" || strings.TrimSpace(appendArbOppNo) == "" {
+		return
+	}
+	// The original SaveGrabHit is asynchronous. Retry briefly so the linkage is
+	// applied whether append wins the race with the original order insert or not.
+	go func() {
+		for _, delay := range []time.Duration{0, 50 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second} {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := e.orderRepo.UpdateAppendArbOppNo(ctx, sourceArbOppNo, appendArbOppNo)
+			cancel()
+			if err != nil {
+				continue
+			}
+		}
+	}()
 }
 
 func (e *Entry) wsStaggerBounds() marketmap.WsStaggerMs {
@@ -513,6 +550,9 @@ func (e *Entry) Run(context.Context) {
 func (e *Entry) Stop() {
 	if e == nil {
 		return
+	}
+	if e.appendRunner != nil {
+		e.appendRunner.Stop()
 	}
 	e.mu.Lock()
 	stop := e.stop

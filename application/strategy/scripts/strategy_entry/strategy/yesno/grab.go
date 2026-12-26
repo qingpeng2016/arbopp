@@ -31,6 +31,15 @@ func Fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty float64, maxComb
 }
 
 func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, maxCombinedCost float64) (ra, rb watchgroup.SendResult, errA, errB error) {
+	return fireWithAppend(snd, a, b, aBuyYes, bBuyYes, qty, maxCombinedCost, nil)
+}
+
+// appendPublisher is called at the FB→POLY barrier. The callback must only
+// enqueue an in-memory request. It must not perform the append synchronously,
+// otherwise the original POLY hedge would be delayed.
+type appendPublisher func(fb Side, fbBuyYes, polyBuyYes bool, poly Side, qty float64, fbResult watchgroup.SendResult)
+
+func fireWithAppend(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, maxCombinedCost float64, publish appendPublisher) (ra, rb watchgroup.SendResult, errA, errB error) {
 	if isFBPolyPair(a.Platform, b.Platform) {
 		fbSide, fbBuyYes, polySide, polyBuyYes := a, aBuyYes, b, bBuyYes
 		fbFirst := true
@@ -51,6 +60,9 @@ func fire(snd Sender, a, b ExecSide, aBuyYes, bBuyYes bool, qty, maxCombinedCost
 				errA = errFBNotFilled
 			}
 			return
+		}
+		if publish != nil {
+			publish(fbSide.Side, fbBuyYes, polyBuyYes, polySide.Side, qty, fb)
 		}
 		// FB confirmation is the only barrier. Do not perform another POLY
 		// quote request or local serial-cost rejection here. The book snapshot
@@ -314,17 +326,18 @@ func (r *Runner) grabOneLocked(outcomeID uint, platform string, start time.Time)
 				if tradeMock || simOn {
 					sender = r.w.Ops.SendMockOnOutcome
 				}
+				fbQty := tradePick.Qty
+				if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
+					if strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) {
+						fbQty = tradePick.SizeCheck.qtyForLeg(0, tradePick.Yes.Platform, tradePick.Qty)
+					} else {
+						fbQty = tradePick.SizeCheck.qtyForLeg(1, tradePick.No.Platform, tradePick.Qty)
+					}
+				}
+				publishAppend := r.appendPublisher(arbID, tradePick, sender, fbQty, serialMaxCost(&r.w.Ops), start)
 				fireFn := func() {
 					snd := outcomeSender{r: r, send: sender, notifyLegs: !isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform)}
-					fbQty := tradePick.Qty
-					if isFBPolyPair(tradePick.Yes.Platform, tradePick.No.Platform) {
-						if strings.EqualFold(tradePick.Yes.Platform, appcommon.PlatformFB) {
-							fbQty = tradePick.SizeCheck.qtyForLeg(0, tradePick.Yes.Platform, tradePick.Qty)
-						} else {
-							fbQty = tradePick.SizeCheck.qtyForLeg(1, tradePick.No.Platform, tradePick.Qty)
-						}
-					}
-					yesRes, noRes, yesErr, noErr = fire(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, fbQty, serialMaxCost(&r.w.Ops))
+					yesRes, noRes, yesErr, noErr = fireWithAppend(snd, tradePick.Yes, tradePick.No, tradePick.YesBuyYes, tradePick.NoBuyYes, fbQty, serialMaxCost(&r.w.Ops), publishAppend)
 					if r.w.Ops.FireTimeListJSON != nil {
 						fireTimeListJSON = r.w.Ops.FireTimeListJSON()
 					}

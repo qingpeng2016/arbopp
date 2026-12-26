@@ -29,6 +29,8 @@ type ArbBinaryOrderRepo interface {
 	ListArbOppNosPendingNotify(ctx context.Context, limit int) ([]string, error)
 	MarkNotifySentByArbOppNo(ctx context.Context, arbOppNo string) error
 	MarkNotifySentByID(ctx context.Context, id uint) error
+	// UpdateAppendArbOppNo links an append opportunity back to its original orders.
+	UpdateAppendArbOppNo(ctx context.Context, sourceArbOppNo, appendArbOppNo string) error
 	// BackfillTradeAmount 有成交份额但 trade_amount/trade_price 为空时用限价回填（含 is_sim）。
 	BackfillTradeAmount(ctx context.Context, limit int) (int64, error)
 	// SumTradeQtyByPlatformOrder 汇总该平台单号已落库的成交份额，重启回补时用来扣掉已经对冲过的部分（按 strategy_mode 或旧 strategy_type 过滤）。

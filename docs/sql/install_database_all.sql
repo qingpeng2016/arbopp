@@ -336,6 +336,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `strategy_type` varchar(32) NOT NULL DEFAULT 'BINARY_YES_NO' COMMENT '必然事件套利策略常量',
   `strategy_mode` varchar(32) NOT NULL DEFAULT 'WS_TAKER' COMMENT '执行模式：WS_TAKER|MAKER_ARB',
   `arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT 'arb_binary_opportunity.arb_opp_no',
+  `append_arb_opp_no` varchar(64) NOT NULL DEFAULT '' COMMENT '由该订单触发的追加机会 arb_opp_no',
   `time_list` text NULL COMMENT 'ordertimelist.TimeList JSON',
   `map_key` varchar(192) NOT NULL,
   `side_no` tinyint unsigned NOT NULL COMMENT '组合腿序号 1..3',

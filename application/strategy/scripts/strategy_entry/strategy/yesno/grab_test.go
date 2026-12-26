@@ -299,6 +299,25 @@ func TestFireFBPolySerialSuccess(t *testing.T) {
 	}
 }
 
+func TestFireFBPolyPublishesAppendBeforePoly(t *testing.T) {
+	snd := &serialFireSender{fill: 2}
+	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}
+	poly := ExecSide{Platform: appcommon.PlatformPolymarket, Side: Side{Index: 2, YesPx: .5}}
+	var callbackCalls int
+	var callsAtPublish int
+	_, _, errA, errB := fireWithAppend(snd, fb, poly, true, true, 2, 1.01,
+		func(_ Side, _ bool, _ bool, _ Side, _ float64, result watchgroup.SendResult) {
+			callbackCalls++
+			callsAtPublish = len(snd.calls)
+			if result.Fill != 2 {
+				t.Fatalf("callback FB fill=%v", result.Fill)
+			}
+		})
+	if errA != nil || errB != nil || callbackCalls != 1 || callsAtPublish != 1 {
+		t.Fatalf("callback=%d calls_at_publish=%d calls=%v errA=%v errB=%v", callbackCalls, callsAtPublish, snd.calls, errA, errB)
+	}
+}
+
 func TestFireFBPolyFailureSkipsPoly(t *testing.T) {
 	snd := &serialFireSender{fill: 0, err: errors.New("fb rejected")}
 	fb := ExecSide{Platform: appcommon.PlatformFB, Side: Side{Index: 1, YesPx: .4}}

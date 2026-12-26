@@ -114,6 +114,10 @@ type Ops struct {
 	WithFireArbID FireWindow
 	// FireTimeListJSON Fire 窗口结束后的 orders.time_list JSON（发起方多平台 key）。
 	FireTimeListJSON func() string
+	// PublishAppend stores the FB append request in the in-memory append worker.
+	// The callback is invoked after the original FB leg is fully confirmed and
+	// before the original POLY hedge is sent.
+	PublishAppend func(sourceArbOppNo, mapKey string, fbOutcomeIndex int, fbBuyYes bool, fbPrice, fbQty float64, execute func() (string, bool))
 	// SimOrdersEnabled 当前是否模拟下单（写 monitor_order）。
 	SimOrdersEnabled func() bool
 	OppRepo          func() persistentrepo.ArbBinaryOpportunityRepo

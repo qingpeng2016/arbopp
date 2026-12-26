@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	appcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/common"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/appendopp"
 	obcommon "github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/orderbook/common"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/book"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/strategy_entry/broker"
@@ -287,6 +288,20 @@ func newWatch(ctx context.Context, e *Entry, g group) *watch {
 		},
 		BookAgeMs:        w.bookAgeMs,
 		FireTimeListJSON: w.fireTimeListJSON,
+		PublishAppend: func(sourceArbOppNo, mapKey string, fbOutcomeIndex int, fbBuyYes bool, fbPrice, fbQty float64, execute func() (string, bool)) {
+			if w.entry == nil || w.entry.appendRunner == nil {
+				return
+			}
+			w.entry.appendRunner.Publish(appendopp.Signal{
+				SourceArbOppNo: sourceArbOppNo,
+				MapKey:         mapKey,
+				FBOutcomeIndex: fbOutcomeIndex,
+				FBBuyYes:       fbBuyYes,
+				FBPrice:        fbPrice,
+				FBQty:          fbQty,
+				Execute:        execute,
+			})
+		},
 		SimOrdersEnabled: func() bool {
 			if w.entry == nil {
 				return false

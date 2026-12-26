@@ -392,6 +392,17 @@ func (r *ArbBinaryOrderImpl) MarkNotifySentByID(ctx context.Context, id uint) er
 		Update("notify_sent", 1).Error
 }
 
+func (r *ArbBinaryOrderImpl) UpdateAppendArbOppNo(ctx context.Context, sourceArbOppNo, appendArbOppNo string) error {
+	sourceArbOppNo = strings.TrimSpace(sourceArbOppNo)
+	appendArbOppNo = strings.TrimSpace(appendArbOppNo)
+	if r == nil || r.db == nil || sourceArbOppNo == "" || appendArbOppNo == "" {
+		return nil
+	}
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).
+		Where("arb_opp_no = ?", sourceArbOppNo).
+		Update("append_arb_opp_no", appendArbOppNo).Error
+}
+
 func (r *ArbBinaryOrderImpl) SumTradeQtyByPlatformOrder(ctx context.Context, strategyModeOrType, platform, platformOrderID string) (float64, error) {
 	platformOrderID = strings.TrimSpace(platformOrderID)
 	if r == nil || r.db == nil || platformOrderID == "" {

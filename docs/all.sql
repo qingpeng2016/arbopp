@@ -339,6 +339,7 @@ INSERT INTO `bot_schedule_config` (`module`, `task_name`, `interval_seconds`, `e
   ('less_one', 'market_map', 3600, 20, 1, '维护 market.map_key / map_verified', 0, 1, 0),
   ('less_one', 'orderbook_sync', 60, 30, 1, '拉盘口写入 market_order_book', 0, 1, 0),
   ('less_one', 'strategy_entry', 20, 40, 1, '已核对场次 WebSocket 盘口，二元 YES+NO 全覆盖', 1, 1, 0),
+  ('less_one', 'append_arb_opp', 1, 41, 1, 'FB 足额成交后的内存追加下单 worker', 1, 1, 0),
   ('less_one', 'order_fill_sync', 30, 45, 1, '回查 Poly/Predict/SX 成交，补全 orders.trade_qty/trade_price/trade_amount/status/fee', 1, 1, 0),
   ('less_one', 'trade_execute', 5, 60, 1, '下单与内嵌敞口处理', 0, 1, 0),
   ('less_one', 'task_alert', 300, 70, 1, '机会/敞口/拒单率告警', 0, 1, 0),

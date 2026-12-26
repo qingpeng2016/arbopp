@@ -20,6 +20,7 @@ type ArbBinaryOrder struct {
 	StrategyType            string          `gorm:"column:strategy_type;type:varchar(32);not null;default:''"`
 	StrategyMode            string          `gorm:"column:strategy_mode;type:varchar(32);not null;default:WS_TAKER"`
 	ArbOppNo                string          `gorm:"column:arb_opp_no;type:varchar(64);not null;default:''"`
+	AppendArbOppNo          string          `gorm:"column:append_arb_opp_no;type:varchar(64);not null;default:''"`
 	TimeList                string          `gorm:"column:time_list;type:text;not null;default:''"`
 	MapKey                  string          `gorm:"column:map_key;type:varchar(192);not null"`
 	SideNo                  uint8           `gorm:"column:side_no;type:tinyint unsigned;not null"`
@@ -32,14 +33,14 @@ type ArbBinaryOrder struct {
 	Action                  string          `gorm:"column:action;type:varchar(16);not null;default:BUY"`
 	Price                   decimal.Decimal `gorm:"column:price;type:decimal(20,8);not null"`
 	Qty                     decimal.Decimal `gorm:"column:qty;type:decimal(20,8);not null"`
-	TradeQty                decimal.Decimal `gorm:"column:trade_qty;type:decimal(20,8);not null;default:0"`     // 实际成交份额（fill sync 回填）
-	TradePrice              decimal.Decimal `gorm:"column:trade_price;type:decimal(20,8);not null;default:0"`   // 实际成交均价
+	TradeQty                decimal.Decimal `gorm:"column:trade_qty;type:decimal(20,8);not null;default:0"`    // 实际成交份额（fill sync 回填）
+	TradePrice              decimal.Decimal `gorm:"column:trade_price;type:decimal(20,8);not null;default:0"`  // 实际成交均价
 	TradeAmount             decimal.Decimal `gorm:"column:trade_amount;type:decimal(20,8);not null;default:0"` // trade_price*trade_qty
 	Fee                     decimal.Decimal `gorm:"column:fee;type:decimal(20,8);not null;default:0"`
 	Status                  string          `gorm:"column:status;type:varchar(32);not null"`
 	OrderTrigger            string          `gorm:"column:order_trigger;type:varchar(16);not null;default:LOCAL"`
-	IsSim                   int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"` // 1=模拟盘，order_fill_sync 不回查交易所
-	Node                    string          `gorm:"column:node;type:varchar(16);not null;default:''"`    // 写单节点 --node
+	IsSim                   int             `gorm:"column:is_sim;type:tinyint(1);not null;default:0"`      // 1=模拟盘，order_fill_sync 不回查交易所
+	Node                    string          `gorm:"column:node;type:varchar(16);not null;default:''"`      // 写单节点 --node
 	NotifySent              int             `gorm:"column:notify_sent;type:tinyint(1);not null;default:0"` // 1=套利结果 Lark 已发
 	ErrMsg                  string          `gorm:"column:err_msg;type:varchar(1024);not null;default:''"`
 	SentAt                  time.Time       `gorm:"column:sent_at;type:datetime;not null"`

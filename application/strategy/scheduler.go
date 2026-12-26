@@ -141,6 +141,9 @@ func (s *Scheduler) Handle() {
 			if jobName == scheduleModule+"-orderbook" && s.orderBook != nil {
 				s.orderBook.StopPoll()
 			}
+			if jobName == scheduleModule+"-append_arb_opp" && s.strategyEntry != nil && s.strategyEntry.AppendRunner() != nil {
+				s.strategyEntry.AppendRunner().Stop()
+			}
 			s.ns.RemoveByTags(jobName)
 			delete(s.jobMap, jobName)
 			delete(s.configMap, jobName)
@@ -358,6 +361,12 @@ func (s *Scheduler) getHandleFunc(module, taskName string) func() {
 		return func() {
 			if s.manualEventReplay != nil {
 				s.manualEventReplay.Run(context.Background())
+			}
+		}
+	case "append_arb_opp":
+		return func() {
+			if s.strategyEntry != nil && s.strategyEntry.AppendRunner() != nil {
+				s.strategyEntry.AppendRunner().Run()
 			}
 		}
 	default:
