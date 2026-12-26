@@ -57,7 +57,7 @@ func (s *Sync) Run(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, "strategy_entry 套利成交结果", result.fields()); err != nil {
+		if err := notification.GetGlobalNotificationManager().SendOrderAlert(ctx, "strategy_entry 订单成交结果", result.fields()); err != nil {
 			notification.SendErrorLog(ctx, "order_result_notify-send", zap.String("arb_opp_no", no), zap.Error(err))
 			continue
 		}
