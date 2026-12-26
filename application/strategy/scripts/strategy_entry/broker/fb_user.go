@@ -204,7 +204,12 @@ func SendFBUser(ctx context.Context, apiBase, token string, oc *persistententity
 }
 
 // 前台只等短窗口，超时由 order_fill_sync 接手，不重新投注。
-const fbConfirmWait = 8 * time.Second
+const (
+	fbConfirmWait       = 8 * time.Second
+	fbConfirmFastPoll   = 100 * time.Millisecond
+	fbConfirmFastWindow = 1200 * time.Millisecond
+	fbConfirmPoll       = 400 * time.Millisecond
+)
 
 func fbOrderTerminal(st int) bool {
 	return st == 2 || st == 3 || st == 4 || st == 5
@@ -248,6 +253,7 @@ func LookupFBOrder(ctx context.Context, apiBase, token, orderID string, history 
 func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (FBOrderHit, bool) {
 	cctx, cancel := context.WithTimeout(ctx, fbConfirmWait)
 	defer cancel()
+	started := time.Now()
 	var tick *time.Timer
 	for {
 		if hit, ok := LookupFBOrder(cctx, apiBase, token, orderID, false); ok {
@@ -256,10 +262,16 @@ func fbUserPollOrder(ctx context.Context, apiBase, token, orderID string) (FBOrd
 		if cctx.Err() != nil {
 			return FBOrderHit{}, false
 		}
+		// 下单接口已经返回订单号时，前 1.2 秒用短间隔确认，减少“已被平台终态拒绝但本地仍持有锁”的窗口。
+		// 超过快速窗口后恢复原来的间隔，避免长时间 pending 时对 FB 查询接口造成额外压力。
+		interval := fbConfirmPoll
+		if time.Since(started) < fbConfirmFastWindow {
+			interval = fbConfirmFastPoll
+		}
 		if tick == nil {
-			tick = time.NewTimer(400 * time.Millisecond)
+			tick = time.NewTimer(interval)
 		} else {
-			tick.Reset(400 * time.Millisecond)
+			tick.Reset(interval)
 		}
 		select {
 		case <-cctx.Done():
