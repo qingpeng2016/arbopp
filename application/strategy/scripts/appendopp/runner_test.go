@@ -1,6 +1,7 @@
 package appendopp
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,5 +55,35 @@ func TestRunnerKeepsNewestPendingSignal(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("latest signal was not consumed")
+	}
+}
+
+func TestRunnerRemovesSignalBeforeExecuteAndRunsOnce(t *testing.T) {
+	var runs atomic.Int32
+	var enteredOnce sync.Once
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := New(nil)
+	r.Publish(Signal{SourceArbOppNo: "source", Execute: func() (string, bool) {
+		runs.Add(1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return "append", true
+	}})
+	r.Run()
+	defer r.Stop()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("append execution did not start")
+	}
+	if r.Pending() {
+		t.Fatal("signal remained pending while append execution was running")
+	}
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("append execution ran %d times", got)
 	}
 }
