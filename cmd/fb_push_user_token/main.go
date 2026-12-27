@@ -16,8 +16,9 @@ import (
 	"time"
 
 	"github.com/gph-tech/fgmm-strategy-bitfinex/conf"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/infrastructure/mysql"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func main() {
@@ -34,7 +35,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	db := mysql.GetDBClient()
+	db, err := openMasterDB()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
 	if err := ensureColumn(db); err != nil {
 		fmt.Fprintln(os.Stderr, "加列失败")
 		os.Exit(1)
@@ -57,6 +62,32 @@ func main() {
 		}
 	}
 	fmt.Println("更新成功")
+}
+
+func openMasterDB() (*gorm.DB, error) {
+	source := conf.GetMysqlMasterConf()
+	if source == nil {
+		return nil, fmt.Errorf("未读到 db 配置")
+	}
+	dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s?charset=utf8&parseTime=True&loc=UTC",
+		source.User, source.Password, source.Host, source.DbName)
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("数据库连接失败（host=%s）：%w", source.Host, err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("数据库连接失败：%w", err)
+	}
+	sqlDB.SetConnMaxLifetime(time.Hour)
+	sqlDB.SetMaxOpenConns(source.MaxOpenConn)
+	sqlDB.SetMaxIdleConns(source.MaxIdleConn)
+	if err := sqlDB.Ping(); err != nil {
+		return nil, fmt.Errorf("数据库连接失败（host=%s）：%w", source.Host, err)
+	}
+	return db, nil
 }
 
 func readLocalSession(base string) (token, apiBase string, err error) {
