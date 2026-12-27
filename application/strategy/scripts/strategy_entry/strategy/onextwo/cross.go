@@ -1,7 +1,6 @@
 package onextwo
 
 import (
-	"encoding/json"
 	"math"
 	"regexp"
 	"strconv"
@@ -21,14 +20,6 @@ type crossPolyLeg struct {
 	idx  int
 	team string
 	draw bool
-}
-
-type crossHandicap struct {
-	idx     int
-	yesTeam string
-	yesLine float64
-	noTeam  string
-	noLine  float64
 }
 
 // crossSpread is a single Polymarket spread outcome.  A -0.5 YES means the
@@ -227,65 +218,6 @@ func (r *Runner) TryCrossPicks() []TriplePick {
 	return r.crossPicks()
 }
 
-func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSide, sxBuy bool, polyBuyYes bool, polys []crossPolyLeg, kind string, payout float64) TriplePick {
-	p := TriplePick{Kind: kind, LegCount: 1 + len(polys), BuyYes: payout < 1.5, At: at}
-	p.BuyYesByLeg[0] = sxBuy
-	p.Legs[0] = sx
-	p.Prices[0], p.LegSizes[0], _ = sx.TopAskSz(sxBuy)
-	p.Costs[0], _, _ = sx.PayoutQuote(sxBuy, at)
-	for i, pl := range polys {
-		j := i + 1
-		side, ok := yesno.QuoteExecSide(r.w, view, pl.idx)
-		if !ok {
-			return TriplePick{}
-		}
-		p.BuyYesByLeg[j] = polyBuyYes
-		p.Legs[j] = side
-		p.Prices[j], p.LegSizes[j], _ = side.TopAskSz(polyBuyYes)
-		p.Costs[j], _, _ = side.PayoutQuote(polyBuyYes, at)
-	}
-	var sum float64
-	for i := 0; i < p.count(); i++ {
-		sum += p.Costs[i]
-	}
-	p.Per = sum
-	p.Qty = math.Inf(1)
-	platforms := make([]string, p.count())
-	asks := make([]float64, p.count())
-	sizes := make([]float64, p.count())
-	for i := 0; i < p.count(); i++ {
-		platforms[i] = p.Legs[i].Platform
-		asks[i] = p.Prices[i]
-		sizes[i] = p.LegSizes[i]
-		if p.LegSizes[i] < p.Qty {
-			p.Qty = p.LegSizes[i]
-		}
-	}
-	maxCost := r.limits().YesTripleMax
-	if payout >= 1.5 {
-		maxCost = r.limits().NoTripleMax
-	}
-	if maxCost <= 0 || p.Per >= maxCost {
-		return TriplePick{}
-	}
-	legBuyYes := make([]bool, p.count())
-	minQty := make([]float64, p.count())
-	for i := range legBuyYes {
-		legBuyYes[i] = p.buyYesAt(i)
-		minQty[i] = p.Legs[i].MinPayoutQty(legBuyYes[i])
-	}
-	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, LegBuyYes: legBuyYes, LegMinQty: minQty, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits,
-		LegCosts: append([]float64(nil), p.Costs[:p.count()]...), PayoutMultiplier: payout, AllowUnequalQty: true})
-	p.SizeCheckOK = p.SizeCheck.OK
-	if len(p.SizeCheck.LegQty) > 0 {
-		copy(p.QtyByLeg[:], p.SizeCheck.LegQty)
-	}
-	if p.SizeCheckOK {
-		p.Qty = p.SizeCheck.Qty
-	}
-	return p
-}
-
 func (r *Runner) makeFBPolyCrossPick(view book.Snapshot, at time.Time, fbLegs []crossPolyLeg, fbBuyYes []bool, spread yesno.ExecSide, spreadBuyYes bool, kind string, payout float64) TriplePick {
 	p := TriplePick{Kind: kind, LegCount: 1 + len(fbLegs), BuyYes: payout < 1.5, At: at}
 	for i, leg := range fbLegs {
@@ -375,30 +307,6 @@ func crossTeamName(oc *persistententity.MarketOutcome) (string, bool) {
 	}
 	return strings.Trim(n, " ?."), false
 }
-func parseCrossHandicap(oc *persistententity.MarketOutcome) (crossHandicap, bool) {
-	var b struct {
-		YesLabel string `json:"yes_label"`
-		NoLabel  string `json:"no_label"`
-	}
-	yes, no := "", ""
-	if oc.Config != nil {
-		_ = json.Unmarshal([]byte(*oc.Config), &b)
-		yes, no = strings.TrimSpace(b.YesLabel), strings.TrimSpace(b.NoLabel)
-	}
-	if yes == "" || no == "" {
-		parts := strings.Split(strings.TrimSpace(derefCross(oc.OutcomeName)), " vs ")
-		if len(parts) == 2 {
-			yes, no = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-		}
-	}
-	y, yl, ok := splitCrossLine(yes)
-	if !ok {
-		return crossHandicap{}, false
-	}
-	n, nl, ok := splitCrossLine(no)
-	return crossHandicap{yesTeam: y, yesLine: yl, noTeam: n, noLine: nl}, ok && math.Abs(yl+nl) < 1e-6
-}
-
 func parsePolySpread(oc *persistententity.MarketOutcome) (string, float64, bool) {
 	if oc == nil || oc.OutcomeName == nil {
 		return "", 0, false
@@ -416,14 +324,6 @@ func parsePolySpread(oc *persistententity.MarketOutcome) (string, float64, bool)
 	team := strings.TrimSpace(strings.TrimSuffix(s[:m[0]], "("))
 	team = strings.TrimSpace(strings.TrimSuffix(team, ")"))
 	return team, line, team != ""
-}
-func splitCrossLine(s string) (string, float64, bool) {
-	m := crossTrailingLine.FindStringSubmatchIndex(strings.TrimSpace(s))
-	if m == nil {
-		return "", 0, false
-	}
-	v, e := strconv.ParseFloat(s[m[2]:m[3]], 64)
-	return strings.TrimSpace(s[:m[0]]), v, e == nil
 }
 func matchCrossTeams(ts []crossPolyLeg, a, b string) (int, int, bool) {
 	for i := range ts {
