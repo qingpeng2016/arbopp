@@ -11,6 +11,7 @@ type ArbBinaryOrderRepo interface {
 	// ClaimRepairs locks and revalidates every original leg before reserving the entire repair batch.
 	ClaimRepairs(ctx context.Context, legs, repairs []*entity.ArbBinaryOrder) (bool, error)
 	ListRepairSources(ctx context.Context) ([]*entity.ArbBinaryOrder, error)
+	MarkRepairBlockedByArbOppNo(ctx context.Context, arbOppNo, reason string) error
 	ListRepairs(ctx context.Context, source string) ([]*entity.ArbBinaryOrder, error)
 	BatchCreate(ctx context.Context, tx *gorm.DB, list []*entity.ArbBinaryOrder) error
 	DeleteWhere(ctx context.Context, tx *gorm.DB, where map[string]interface{}) error

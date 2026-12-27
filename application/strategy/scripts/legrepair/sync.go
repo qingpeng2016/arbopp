@@ -138,6 +138,9 @@ func (s *Sync) Run(ctx context.Context) {
 			delay := 5 * time.Second
 			if errors.Is(err, errBookGone) {
 				delay = 5 * time.Minute
+				if markErr := s.orders.MarkRepairBlockedByArbOppNo(ctx, source, err.Error()); markErr != nil {
+					notification.SendErrorLog(ctx, "leg-repair-block-mark-failed", zap.String("arb_opp_no", source), zap.Error(markErr))
+				}
 			}
 			s.retryAfter[source] = now.Add(delay)
 			if !now.Before(s.alertAfter[source]) {

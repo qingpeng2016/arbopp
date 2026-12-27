@@ -174,9 +174,15 @@ func TestMakerTickAndLimits(t *testing.T) {
 
 type fakeOrders struct {
 	repository.ArbBinaryOrderRepo
-	claims int
-	result string
-	fill   float64
+	claims  int
+	result  string
+	fill    float64
+	blocked string
+}
+
+func (f *fakeOrders) MarkRepairBlockedByArbOppNo(ctx context.Context, no, reason string) error {
+	f.blocked = no + ":" + reason
+	return nil
 }
 
 func (f *fakeOrders) ClaimRepairs(ctx context.Context, l, r []*order) (bool, error) {

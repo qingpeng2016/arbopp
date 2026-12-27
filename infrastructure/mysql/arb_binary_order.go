@@ -26,11 +26,26 @@ func (r *ArbBinaryOrderImpl) ListRepairSources(ctx context.Context) ([]*entity.A
 	// Read complete groups only. A previous reservation, including a pending
 	// ack, owns the entire group. A definitive tick rejection gets one retry.
 	groups := r.db.WithContext(ctx).Table("orders o").Select("o.arb_opp_no").
-		Where("o.strategy_mode=? AND o.is_sim=0 AND o.order_trigger=? AND o.time_list LIKE ?", entity.StrategyModeWSTaker, entity.OrderTriggerLocal, `%"repair_version":2%`).
+		Where("o.strategy_mode=? AND o.is_sim=0 AND o.order_trigger=? AND o.time_list LIKE ? AND o.repair_blocked=0", entity.StrategyModeWSTaker, entity.OrderTriggerLocal, `%"repair_version":2%`).
 		Where("o.arb_opp_no <> ''").
 		Group("o.arb_opp_no").Having("MAX(o.trade_qty) > MIN(o.trade_qty) AND COUNT(*) IN (2,3) AND SUM(o.status NOT IN ?) = 0", orderTerminalStatuses)
 	err := r.db.WithContext(ctx).Where("arb_opp_no IN (?)", groups).Order("id ASC").Find(&rows).Error
 	return rows, err
+}
+
+func (r *ArbBinaryOrderImpl) MarkRepairBlockedByArbOppNo(ctx context.Context, arbOppNo, reason string) error {
+	arbOppNo = strings.TrimSpace(arbOppNo)
+	if arbOppNo == "" {
+		return nil
+	}
+	updates := map[string]interface{}{"repair_blocked": 1}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		if len(reason) > 1000 {
+			reason = reason[:1000]
+		}
+		updates["err_msg"] = gorm.Expr("CASE WHEN err_msg = '' THEN ? ELSE err_msg END", "repair blocked: "+reason)
+	}
+	return r.db.WithContext(ctx).Model(&entity.ArbBinaryOrder{}).Where("arb_opp_no = ?", arbOppNo).Updates(updates).Error
 }
 
 func (r *ArbBinaryOrderImpl) ListRepairs(ctx context.Context, source string) ([]*entity.ArbBinaryOrder, error) {

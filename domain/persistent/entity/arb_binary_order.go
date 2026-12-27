@@ -43,6 +43,7 @@ type ArbBinaryOrder struct {
 	Node                    string          `gorm:"column:node;type:varchar(16);not null;default:''"`              // 写单节点 --node
 	NotifySent              int             `gorm:"column:notify_sent;type:tinyint(1);not null;default:0"`         // 1=套利结果 Lark 已发
 	SuccessNotifySent       int             `gorm:"column:success_notify_sent;type:tinyint(1);not null;default:0"` // 1=双平台成交后的套利结果 Lark 已发
+	RepairBlocked           int             `gorm:"column:repair_blocked;type:tinyint(1);not null;default:0"`      // 1=补腿遇到终态异常，停止继续尝试
 	ErrMsg                  string          `gorm:"column:err_msg;type:varchar(1024);not null;default:''"`
 	SentAt                  time.Time       `gorm:"column:sent_at;type:datetime;not null"`
 	CreatedAt               time.Time       `gorm:"column:created_at;type:datetime;not null;default:CURRENT_TIMESTAMP"`
