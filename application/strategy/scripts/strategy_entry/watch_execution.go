@@ -32,6 +32,9 @@ func (w *watch) bindExecution() {
 // sendLocalLeg is the shared exchange boundary for ALL and legs owned by this node.
 func (w *watch) sendLocalLeg(outcomeIndex int, platform string, buyYes bool, px, qty float64) (watchgroup.SendResult, error) {
 	oc := &w.Outcomes[outcomeIndex]
+	if strings.EqualFold(platform, appcommon.PlatformSxbet) {
+		return watchgroup.SendResult{}, errors.New("SXBET execution disabled: only FB and POLYMARKET are allowed")
+	}
 	if w.Ops.SimOrdersEnabled != nil && w.Ops.SimOrdersEnabled() {
 		return w.sendMockLeg(outcomeIndex, buyYes, px, qty, 0)
 	}

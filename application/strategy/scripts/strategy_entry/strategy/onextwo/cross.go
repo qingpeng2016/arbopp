@@ -31,6 +31,14 @@ type crossHandicap struct {
 	noLine  float64
 }
 
+// crossSpread is a single Polymarket spread outcome.  A -0.5 YES means the
+// named team wins, while a +0.5 YES means the named team does not lose.
+type crossSpread struct {
+	idx  int
+	team string
+	line float64
+}
+
 func (r *Runner) OnCrossMarketUpdate(outcomeID uint, platform string, start time.Time) {
 	if r == nil || r.w == nil || r.w.Ops.BacktestMode {
 		return
@@ -121,33 +129,32 @@ func (r *Runner) crossPicks() []TriplePick {
 		return nil
 	}
 	view, at := r.w.StrategySnapshot()
-	var poly []crossPolyLeg
-	var handicaps []crossHandicap
+	var fb []crossPolyLeg
+	var spreads []crossSpread
 	for i := 0; i < r.w.OutcomeCount(); i++ {
 		oc := r.w.OutcomeAt(i)
 		if oc == nil {
 			continue
 		}
 		typ := strings.ToLower(strings.TrimSpace(oc.OutcomeType))
-		if typ == "moneyline" && strings.EqualFold(strings.TrimSpace(oc.Platform), appcommon.PlatformPolymarket) {
+		if typ == "moneyline" && strings.EqualFold(strings.TrimSpace(oc.Platform), appcommon.PlatformFB) {
 			team, draw := crossTeamName(oc)
 			if team != "" || draw {
-				poly = append(poly, crossPolyLeg{idx: i, team: team, draw: draw})
+				fb = append(fb, crossPolyLeg{idx: i, team: team, draw: draw})
 			}
 		}
-		if typ == "handicap" && strings.EqualFold(strings.TrimSpace(oc.Platform), appcommon.PlatformSxbet) {
-			if h, ok := parseCrossHandicap(oc); ok && math.Abs(math.Abs(h.yesLine)-0.5) < 1e-6 {
-				h.idx = i
-				handicaps = append(handicaps, h)
+		if typ == "handicap" && strings.EqualFold(strings.TrimSpace(oc.Platform), appcommon.PlatformPolymarket) {
+			if team, line, ok := parsePolySpread(oc); ok && math.Abs(math.Abs(line)-0.5) < 1e-6 {
+				spreads = append(spreads, crossSpread{idx: i, team: team, line: line})
 			}
 		}
 	}
-	if len(poly) < 3 || len(handicaps) == 0 {
+	if len(fb) < 3 || len(spreads) == 0 {
 		return nil
 	}
 	draw := crossPolyLeg{idx: -1}
 	var teams []crossPolyLeg
-	for _, p := range poly {
+	for _, p := range fb {
 		if p.draw {
 			draw = p
 		} else {
@@ -158,36 +165,57 @@ func (r *Runner) crossPicks() []TriplePick {
 		return nil
 	}
 	var out []TriplePick
-	for _, h := range handicaps {
-		minus, plus := h.yesTeam, h.noTeam
-		sxMinusYes := h.yesLine < 0
-		if !sxMinusYes {
-			minus, plus = h.noTeam, h.yesTeam
+	for _, h := range spreads {
+		minus, plus := h.team, ""
+		if h.line > 0 {
+			minus, plus = "", h.team
+		}
+		for _, p := range teams {
+			if p.team != h.team {
+				if minus == "" {
+					minus = p.team
+				}
+				if plus == "" {
+					plus = p.team
+				}
+			}
+		}
+		if minus == "" || plus == "" {
+			continue
 		}
 		mi, oi, ok := matchCrossTeams(teams, minus, plus)
 		if !ok {
 			continue
 		}
-		sx, sok := yesno.QuoteExecSide(r.w, view, h.idx)
+		spread, sok := yesno.QuoteExecSide(r.w, view, h.idx)
 		if !sok {
 			continue
 		}
-		// -0.5 side. SX YES means minus team wins. The opposite orientation uses SX NO.
-		sxBuyMinus := sxMinusYes
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, false, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyMinus, true, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_VS_HALF_SPREAD_3LEG", 1))
-		// +0.5 side. SX NO means minus team does not win.
-		sxBuyPlus := !sxBuyMinus
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, true, []crossPolyLeg{teams[mi]}, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
-		out = append(out, r.makeCrossPick(view, at, sx, sxBuyPlus, false, []crossPolyLeg{draw, teams[oi]}, "ONE_X2_NO_VS_HALF_SPREAD_3LEG", 2))
+		// FB is always the first leg.  POLY is sent only after every FB leg is confirmed.
+		if h.line < 0 {
+			out = append(out, r.makeFBPolyCrossPick(view, at, []crossPolyLeg{teams[mi]}, []bool{false}, spread, true, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
+			out = append(out, r.makeFBPolyCrossPick(view, at, []crossPolyLeg{draw, teams[oi]}, []bool{true, true}, spread, true, "ONE_X2_VS_HALF_SPREAD_3LEG", 1))
+		} else {
+			out = append(out, r.makeFBPolyCrossPick(view, at, []crossPolyLeg{teams[mi]}, []bool{true}, spread, false, "ONE_X2_VS_HALF_SPREAD_2LEG", 1))
+			out = append(out, r.makeFBPolyCrossPick(view, at, []crossPolyLeg{draw, teams[oi]}, []bool{true, true}, spread, true, "ONE_X2_NO_VS_HALF_SPREAD_3LEG", 2))
+		}
 	}
 	filtered := out[:0]
 	for _, p := range out {
-		if len(validCrossLegs(p)) == p.count() {
+		if len(validCrossLegs(p)) == p.count() && crossFBOrdersExecutable(p) {
 			filtered = append(filtered, p)
 		}
 	}
 	return filtered
+}
+
+func crossFBOrdersExecutable(p TriplePick) bool {
+	for i := 0; i < p.count(); i++ {
+		if strings.EqualFold(p.Legs[i].Platform, appcommon.PlatformFB) && !p.buyYesAt(i) {
+			return false
+		}
+	}
+	return true
 }
 
 // TryCrossPicks returns the currently valid §5.3 combinations without firing
@@ -258,6 +286,60 @@ func (r *Runner) makeCrossPick(view book.Snapshot, at time.Time, sx yesno.ExecSi
 	return p
 }
 
+func (r *Runner) makeFBPolyCrossPick(view book.Snapshot, at time.Time, fbLegs []crossPolyLeg, fbBuyYes []bool, spread yesno.ExecSide, spreadBuyYes bool, kind string, payout float64) TriplePick {
+	p := TriplePick{Kind: kind, LegCount: 1 + len(fbLegs), BuyYes: payout < 1.5, At: at}
+	for i, leg := range fbLegs {
+		side, ok := yesno.QuoteExecSide(r.w, view, leg.idx)
+		if !ok {
+			return TriplePick{}
+		}
+		buyYes := i >= len(fbBuyYes) || fbBuyYes[i]
+		p.BuyYesByLeg[i] = buyYes
+		p.Legs[i] = side
+		p.Prices[i], p.LegSizes[i], _ = side.TopAskSz(buyYes)
+		p.Costs[i], _, _ = side.PayoutQuote(buyYes, at)
+	}
+	j := len(fbLegs)
+	p.BuyYesByLeg[j] = spreadBuyYes
+	p.Legs[j] = spread
+	p.Prices[j], p.LegSizes[j], _ = spread.TopAskSz(spreadBuyYes)
+	p.Costs[j], _, _ = spread.PayoutQuote(spreadBuyYes, at)
+	var sum float64
+	p.Qty = math.Inf(1)
+	platforms := make([]string, p.count())
+	asks := make([]float64, p.count())
+	sizes := make([]float64, p.count())
+	for i := 0; i < p.count(); i++ {
+		sum += p.Costs[i]
+		platforms[i], asks[i], sizes[i] = p.Legs[i].Platform, p.Prices[i], p.LegSizes[i]
+		if sizes[i] < p.Qty {
+			p.Qty = sizes[i]
+		}
+	}
+	p.Per = sum
+	maxCost := r.limits().YesTripleMax
+	if payout >= 1.5 {
+		maxCost = r.limits().NoTripleMax
+	}
+	if maxCost <= 0 || p.Per >= maxCost {
+		return TriplePick{}
+	}
+	legBuyYes := make([]bool, p.count())
+	minQty := make([]float64, p.count())
+	for i := range legBuyYes {
+		legBuyYes[i], minQty[i] = p.buyYesAt(i), p.Legs[i].MinPayoutQty(p.buyYesAt(i))
+	}
+	p.SizeCheck = yesno.CheckOrderSize(yesno.OrderSizeCheckInput{Platforms: platforms, BestAsks: asks, AskSizes: sizes, LegBuyYes: legBuyYes, LegMinQty: minQty, MaxOrderQty: r.limits().MaxOrderQty, AmountLimits: r.limits().AmountLimits, LegCosts: append([]float64(nil), p.Costs[:p.count()]...), PayoutMultiplier: payout, AllowUnequalQty: true})
+	p.SizeCheckOK = p.SizeCheck.OK
+	if len(p.SizeCheck.LegQty) > 0 {
+		copy(p.QtyByLeg[:], p.SizeCheck.LegQty)
+	}
+	if p.SizeCheckOK {
+		p.Qty = p.SizeCheck.Qty
+	}
+	return p
+}
+
 func validCrossLegs(p TriplePick) []yesno.ExecSide {
 	out := make([]yesno.ExecSide, 0, p.count())
 	for i := 0; i < p.count(); i++ {
@@ -315,6 +397,25 @@ func parseCrossHandicap(oc *persistententity.MarketOutcome) (crossHandicap, bool
 	}
 	n, nl, ok := splitCrossLine(no)
 	return crossHandicap{yesTeam: y, yesLine: yl, noTeam: n, noLine: nl}, ok && math.Abs(yl+nl) < 1e-6
+}
+
+func parsePolySpread(oc *persistententity.MarketOutcome) (string, float64, bool) {
+	if oc == nil || oc.OutcomeName == nil {
+		return "", 0, false
+	}
+	s := strings.TrimSpace(*oc.OutcomeName)
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "Spread:"), "spread:"))
+	m := crossTrailingLine.FindStringSubmatchIndex(s)
+	if m == nil {
+		return "", 0, false
+	}
+	line, err := strconv.ParseFloat(s[m[2]:m[3]], 64)
+	if err != nil {
+		return "", 0, false
+	}
+	team := strings.TrimSpace(strings.TrimSuffix(s[:m[0]], "("))
+	team = strings.TrimSpace(strings.TrimSuffix(team, ")"))
+	return team, line, team != ""
 }
 func splitCrossLine(s string) (string, float64, bool) {
 	m := crossTrailingLine.FindStringSubmatchIndex(strings.TrimSpace(s))

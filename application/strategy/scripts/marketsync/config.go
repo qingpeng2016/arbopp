@@ -7,8 +7,8 @@ import (
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/kalshi"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leaguecfg"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/leagueopt"
-	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/predict"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/polymarket"
+	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/predict"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/application/strategy/scripts/marketsync/sxbet"
 	"github.com/gph-tech/fgmm-strategy-bitfinex/common/dederi/logger"
 	cryptoPredictionEnum "github.com/gph-tech/fgmm-strategy-bitfinex/common/enum/crypto/prediction"
@@ -23,7 +23,7 @@ const (
 	configKeyPolymarketSports = "polymarket_sports"
 	configKeyPredictSports    = "predict_sports"
 	configKeySxbetLeagues     = "sxbet_leagues"
-	configKeyConcurrency = "concurrency"
+	configKeyConcurrency      = "concurrency"
 )
 
 // resolveSyncPlatforms 使用 platform 表中 status=ACTIVE 的 slug；仅保留已实现拉数的平台
@@ -250,7 +250,6 @@ func marketSyncSupportedPlatforms() map[string]struct{} {
 		string(cryptoPredictionEnum.PlatformPolymarket): {},
 		string(cryptoPredictionEnum.PlatformKalshi):     {},
 		string(cryptoPredictionEnum.PlatformPredict):    {},
-		string(cryptoPredictionEnum.PlatformSxbet):      {},
 		string(cryptoPredictionEnum.PlatformFB):         {},
 	}
 }
